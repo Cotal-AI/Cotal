@@ -323,6 +323,7 @@ export class AgentOwner {
         mediatedChannels: () => ep().mediatedChannels,
         channelFrontier: (channel) => ep().channelFrontier(channel),
         recallChannel: (channel, sinceSeq) => ep().recallChannel(channel, sinceSeq),
+        channelPosts: (channel, options) => ep().channelPosts(channel, options),
         maxPayload: () => ep().maxPayload,
       },
       call: {
@@ -356,7 +357,7 @@ const ASYNC_MEMBERS = new Set([
   "presence.setStatus", "presence.setActivity", "presence.setCondition", "presence.setCardModel", "presence.setCardCwd",
   "presence.setCardMeta", "presence.setAttention", "presence.setChannelModes", "presence.republish",
   "read.readRoster", "read.refreshChannels", "read.listChannels", "read.memberships", "read.deliveryLease",
-  "read.deliveryLeaseHolder", "read.chatFrontier", "read.channelFrontier", "read.recallChannel",
+  "read.deliveryLeaseHolder", "read.chatFrontier", "read.channelFrontier", "read.recallChannel", "read.channelPosts",
   "call.readPluginMentionHistory", "call.joinChannel", "call.leaveChannel", "call.invokeService", "call.followServiceGoal",
   "call.listEndpoints", "call.describeService", "call.displayLabels",
   "call.askLiveRight", "call.invokeLiveArtifact",

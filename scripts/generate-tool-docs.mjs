@@ -63,6 +63,12 @@ const ANNOTATIONS = {
     notes:
       "One call carries at most a receivable window; what does not fit stays buffered, is named in the reply, and comes back on the next call. A message larger than the window comes back in parts, one per call, and is cleared with its last part. A message with an empty id is tracked as itself, so it is held, named and read in parts like any other. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent, automatic traffic remains connector-owned: without `peek`, the call returns and clears only buffered quiet ambient. In focus mode, normal channel recall is also shown read-only (replay-gated) and is never cleared by the read; an oversized recall message comes back in parts the same way, and later recall waits behind it until its last part goes out. When `reply_to` names a recent message this session sent, the delivery can show an excerpt and the original send time. For a DM, only a DM from the original recipient shows the excerpt.",
   },
+  cotal_history: {
+    effect: "read-only",
+    availability: "always, within your read ACL (`allowSubscribe`)",
+    notes:
+      "One reply shows up to 50 posts and gives the number that asks for the page before them. A post longer than one reply is cut, and the reply says by how much. A channel whose replay is off shows none, and a replay window ends the pages where it ends a join's catch-up. Plugin channels are refused. In a space that reads channels through its delivery service, only the newest page is available.",
+  },
   cotal_send: {
     effect: "publishes to a channel",
     availability: "always (the broker enforces your post ACL)",
@@ -255,7 +261,7 @@ lines.push("");
 lines.push(
   "These annotations apply when the conversation MCP gateway offers the tool, including in the personal Codex plugin. The gateway marks `cotal_docs`, `cotal_spawn`, `cotal_run` and `cotal_invoke` with `openWorldHint: true`. Docs refresh reaches the public documentation site, spawned agents and workflow runs can act with the access their host allows, and endpoint commands can act outside the mesh.",
   "",
-  "* Read-only: `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`, `cotal_endpoints` and `cotal_describe`.",
+  "* Read-only: `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_history`, `cotal_channel_info`, `cotal_channels`, `cotal_personas`, `cotal_endpoints` and `cotal_describe`.",
   "* Non-destructive writes: `cotal_join` and `cotal_reconnect`.",
   "* Destructive writes: `cotal_connect`, `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` and `cotal_invoke`.",
   "",

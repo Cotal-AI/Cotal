@@ -157,6 +157,7 @@ export const GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   OVERVIEW,
   "cotal_docs",
   "cotal_inbox",
+  "cotal_history",
   "cotal_send",
   "cotal_dm",
   "cotal_anycast",
@@ -221,6 +222,7 @@ const GATEWAY_ANNOTATIONS: Readonly<Record<string, ToolAnnotations>> = {
   // Refreshing a page can fetch it from the public documentation site.
   cotal_docs: { ...READ_ONLY, openWorldHint: true },
   cotal_inbox: UPDATING,
+  cotal_history: READ_ONLY,
   cotal_send: UPDATING,
   cotal_dm: UPDATING,
   cotal_anycast: UPDATING,

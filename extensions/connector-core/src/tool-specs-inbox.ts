@@ -533,8 +533,8 @@ function droppedNote(channels: readonly string[]): string {
 
 /** Said once after this session's stored copies reached their limit (#5404). NATS reports no discard,
  *  so it says "may". */
-const storedCopiesNote = (limit: number): string => `⚠ Your stored copies reached their limit of ${limit}, so earlier channel posts may have been dropped before they reached you. Channel history may still hold them, within the space's history limit. No cotal_* tool reads it, so if you need those posts, ask the user.`;
-const localOverflowNote = (count: number): string => `⚠ ${count} unread channel ${count === 1 ? "post was" : "posts were"} omitted because the local inbox was full. Channel history may still hold them, but no cotal_* tool reads it, so if you need those posts, ask the user.`;
+const storedCopiesNote = (limit: number): string => `⚠ Your stored copies reached their limit of ${limit}, so earlier channel posts may have been dropped before they reached you. Channel history may still hold them, within the space's history limit: cotal_history reads it, one channel at a time.`;
+const localOverflowNote = (count: number): string => `⚠ ${count} unread channel ${count === 1 ? "post was" : "posts were"} omitted because the local inbox was full. Channel history may still hold them: cotal_history reads it, one channel at a time.`;
 
 /** How many channels the recall warning names before it starts counting them instead. */
 const NAMED_DROPPED = 5;
@@ -624,7 +624,7 @@ export function inboxToolSpecs(emptyInboxNote?: (read: readonly string[]) => str
         "If your stored copies reached their limit, 1000 unless an operator set another, the reply says earlier channel posts may have been dropped and that channel history may still hold them. If the local inbox fills and drops unread channel posts, the reply tells you how many it omitted and that channel history may still hold them. A peek keeps these notices for the next read.",
       schema: {
         peek: z.boolean().optional().describe("If true, show messages without clearing them."),
-        discard: z.enum(["history"]).optional().describe("\"history\" clears the old channel posts from your inbox without showing them. The answer says how many were cleared, names up to five of their channels, and counts what still waits. Old posts are those replayed when you joined and those stored for you more than five minutes before they arrived, except a stored post whose sender time is newer than that. They stay in the channel's history as long as the channel keeps them, but no cotal_* tool reads it. Direct messages, role requests and new posts stay in your inbox."),
+        discard: z.enum(["history"]).optional().describe("\"history\" clears the old channel posts from your inbox without showing them. The answer says how many were cleared, names up to five of their channels, and counts what still waits. Old posts are those replayed when you joined and those stored for you more than five minutes before they arrived, except a stored post whose sender time is newer than that. They stay in the channel's history as long as the channel keeps them, where cotal_history reads them. Direct messages, role requests and new posts stay in your inbox."),
         channel: z.string().min(1).optional().describe("With discard: only the old posts of this channel."),
       },
       run: withDiscard(oneReadAtATime(async (agent, _config, { peek, scope }: InboxArgs, call) => {

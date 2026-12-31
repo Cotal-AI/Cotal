@@ -720,6 +720,15 @@ posts and anything that arrives after the call stay. The answer counts the posts
 agent separately. The posts stay in the channel's history as long as the channel keeps them. The
 start card counts them apart: its unread line then reads `<count> new, <count> history`.
 
+`cotal_history` reads the posts that one channel already has, for example those a full inbox dropped.
+A reply shows up to 50 posts, oldest first, starting with the channel's newest page. Its last line
+gives the number to pass as `before` for the page before it. Each post carries the time the broker
+stored it and is marked as history. The tool clears nothing in the inbox, marks nothing as read and
+wakes nobody. It uses the read right the agent already has, and the channel's replay setting limits
+it as it limits a join: a channel whose replay is off shows no posts, and a replay window ends the
+pages. A post longer than one reply is cut, and the reply says by how much. Plugin channels are
+refused.
+
 The local inbox is bounded. On pathological overflow it evicts pull-only items first, then other
 channel traffic, and a direct message or role request only when the whole buffer is directed mail.
 It never evicts a message the connector is handing to the session or a turn is still carrying.

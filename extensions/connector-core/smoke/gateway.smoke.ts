@@ -771,7 +771,7 @@ try {
   // ---- the offered surface ----
   const tools = (await a.listTools()).tools;
   const names = new Set(tools.map((t) => t.name));
-  const readOnly = new Set(["cotal_orientation", "cotal_connection_status", "cotal_roster", "cotal_overview", "cotal_docs", "cotal_channel_info", "cotal_channels"]);
+  const readOnly = new Set(["cotal_orientation", "cotal_connection_status", "cotal_roster", "cotal_overview", "cotal_docs", "cotal_history", "cotal_channel_info", "cotal_channels"]);
   const additive = new Set(["cotal_join"]);
   const destructive = new Set(["cotal_connect", "cotal_disconnect", "cotal_wait", "cotal_inbox", "cotal_send", "cotal_dm", "cotal_anycast", "cotal_status", "cotal_channel_mode", "cotal_leave"]);
   check(
@@ -817,7 +817,7 @@ try {
   const routed = tools.filter((t) => t.name !== "cotal_connect");
   check(
     "every routed tool requires connection_id on a host without a viewer, overview included",
-    routed.length === 17 && routed.some((t) => t.name === "cotal_overview") && routed.every((t) => (t.inputSchema.required ?? []).includes("connection_id")),
+    routed.length === 18 && routed.some((t) => t.name === "cotal_overview") && routed.every((t) => (t.inputSchema.required ?? []).includes("connection_id")),
     routed.map((t) => t.name),
   );
 

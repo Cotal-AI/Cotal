@@ -57,7 +57,8 @@ import type { DeliveryLeaseInfo, ManagerLeaseInfo } from "./lease.js";
 import { protectedConnection } from "./broker-protected.js";
 import { EndpointDeliveryLease } from "./endpoint-delivery-lease.js";
 import { EndpointDeliveryPlane, type MaybePromise } from "./endpoint-delivery-plane.js";
-import { LiveChannelReader, readLiveChannelHistory } from "./live-channel-client.js";
+import { LiveChannelReader, readLiveChannelHistory, readLiveChannelPosts } from "./live-channel-client.js";
+import type { ChannelPostsOptions, ChannelPostsPage } from "./channel-posts.js";
 import { EndpointControlPlane } from "./endpoint-control-plane.js";
 import { EndpointMessaging, type MulticastOptions } from "./endpoint-messaging.js";
 import { EndpointDurableBackstop } from "./endpoint-durable-backstop.js";
@@ -1131,11 +1132,12 @@ export class CotalEndpoint extends EventEmitter {
     return this.history.retainedChannelAfter(channel, after, limit);
   }
 
-  /** Read one concrete channel using this lifecycle's single-filter CHAT grant (SPEC §8/§9).
-   *  No observer authority, presence or delivery ACL mirror is required. Returns the newest page,
-   *  oldest-first, including this caller's own sends. `complete` says no older valid row remains.
-   *  Reads have a ten-second budget, shortened by `signal`. Concurrent connections sharing this
-   *  lifecycle wait for native consumer inactivity cleanup; they never delete another reader. */
+  /** One page of a channel's retained posts, as far back as the channel replays: see {@link readChannelPosts}. */
+  async channelPosts(channel: string, options: ChannelPostsOptions): Promise<ChannelPostsPage> {
+    return this.liveChannels ? readLiveChannelPosts(this, channel, options) : this.history.channelPosts(channel, options);
+  }
+
+  /** The newest page of one concrete channel, oldest first. See {@link EndpointHistory.channelHistoryPage}. */
   async channelHistoryPage(
     channel: string,
     opts?: ChannelHistoryPageOptions,
