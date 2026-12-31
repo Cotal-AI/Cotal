@@ -460,9 +460,11 @@ async function executeCustodiedMove(
     try { await d.generationCall(child, attempt, "abort"); d.retries.settle(child, attempt); }
     catch { d.retries.keep(child, attempt); }
     if (l.child && l.child !== child) return;
-    l.stopping = false;
+    // A space that was turned off meanwhile stays off: its removal set `stopping` and stops the Manager.
+    const hosted = existsSync(d.intent(space));
+    if (hosted) l.stopping = false;
     d.resume();
-    if (!l.child && !l.starting && !l.timer && !d.closed() && !d.held()) d.schedule(l);
+    if (hosted && !l.child && !l.starting && !l.timer && !d.closed() && !d.held()) d.schedule(l);
   };
   let finished!: () => void;
   const prepareMark = () => { l.moving ??= new Promise<void>(resolve => { finished = resolve; }); };
