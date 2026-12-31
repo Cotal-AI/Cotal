@@ -8,7 +8,6 @@ import {
   type CleanupFailure, type DeprovisionResourceAccounting, type Identity, type RuntimeReference,
   type dialerFor,
 } from "@cotal-ai/core";
-import { EndingNote } from "@cotal-ai/seat";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, userAuthStateDir } from "@cotal-ai/workspace";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
@@ -19,7 +18,7 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { PendingRetirements } from "./pending-retirement.js";
 import { readSeatRecord, removeProvedReleasedSeatReference, type ReleasedSeatReference } from "./resume.js";
-import { matchingSeatEnding, seatEndingOf, stopSeatRun } from "./seat-ending.js";
+import { matchingSeatEnding, requestStop, seatEndingOf, stopSeatRun } from "./seat-ending.js";
 
 /** What the teardown chain (trackDeprovision → deprovision → driveDeprovision →
  *  driveStaticRetirement) needs to tear one incarnation down. Each hop passes the value on as a
@@ -285,7 +284,7 @@ export class Retirement {
         const instance = this.state.managerInstanceId;
         const ending = seatEndingOf(a.delegatedHandle) ?? (instance ?
           matchingSeatEnding(this.config.workspaceRoot, this.config.space, a.name, instance, a.lifecycleUid)?.target : undefined);
-        stopSeatRun(a.delegatedHandle, EndingNote.requested(ending, "delegated-retirement"), true);
+        stopSeatRun(a.delegatedHandle, requestStop(ending, "delegated-retirement"), true);
         await this.awaitHandleExit(a.delegatedHandle);
       }
       // THE LOCAL FAMILY IS THIS PARTICIPANT'S, not the host's (#3055). The hosted enrollment wrote

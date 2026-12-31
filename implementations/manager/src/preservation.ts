@@ -22,7 +22,7 @@ import { launchEvidence, processHost, processHostRefusal, recordedProcessExited,
 import { RetainedAgentRefusalError } from "./remote-authority.js";
 import { HostedPtyRuntime } from "./runtime/hosted-pty.js";
 import { runningCustody } from "./running-custody.js";
-import { beginSeatEnding, bindSeatEnding, matchingSeatEnding, seatEndingOf, stopSeatRun, trackSeatEnding, UNSAVED_STOP } from "./seat-ending.js";
+import { beginSeatEnding, bindSeatEnding, matchingSeatEnding, reopenSeatEnding, seatEndingOf, stoppedForGood, stopSeatRun, trackSeatEnding, UNSAVED_STOP } from "./seat-ending.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { ReleaseOutcome } from "@cotal-ai/seat";
 import { requireRuntimeReap } from "./runtime/index.js";
@@ -53,6 +53,9 @@ interface ReleasedAdoption {
   /** The last unexpected error, so that the same one is said once. */
   error?: string;
 }
+
+/** Why a seat that no Manager holds is ended and not taken back. */
+type EndedForGood = RemoteRetainedAgentRefusalReason | "stop-asked";
 
 interface TakeoverCandidate {
   reference: RuntimeReference;
@@ -1114,6 +1117,10 @@ export class Preservation {
     const runtime = await this.deps.recordedRuntime(reference.kind);
     if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return "done";
     if (running) return this.takeBackRunningSeat(runtime, current, identity, running, text, refused?.reason);
+    // A note never holds up a refused seat. If it asks for a stop, the custodian ends the program at the claim.
+    const stop = refused ? "none" : this.recordedStop(name, identity.lifecycleUid, reference);
+    if (stop === "unsettled") return "retry";
+    const end: EndedForGood | undefined = refused?.reason ?? (stop === "final" ? "stop-asked" : undefined);
     let handle: AgentHandle;
     try {
       handle = await runtime.adopt(reference);
@@ -1123,7 +1130,7 @@ export class Preservation {
         return "retry";
       }
       const exited = observedCustodyExit(reference, { name, space: this.config.space, instanceId: this.managerInstanceId });
-      if (!refused && current.launchBoot && !custodyStopWasRequested(reference) &&
+      if (!end && current.launchBoot &&
           await (exited ? this.deps.keepAdoptedExit(current, exited) : this.deps.recoverStoppedLaunch(current))) return "done";
       try {
         const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, name, this.managerInstanceId, identity.lifecycleUid);
@@ -1145,8 +1152,18 @@ export class Preservation {
         attach: () => { throw new Error(`released seat ${name} has exited`); },
       };
     }
-    if (!refused && current.launchBoot && handle.status() === "exited" && await this.deps.keepAdoptedExit(current, handle)) return "done";
-    return this.finishReleasedSeatAdoption(current, identity, handle, refused?.reason);
+    if (!end && current.launchBoot && handle.status() === "exited" && await this.deps.keepAdoptedExit(current, handle)) return "done";
+    return this.finishReleasedSeatAdoption(current, identity, handle, end);
+  }
+
+  /** Whether a seat's stop was meant for good. It is asked before the seat is claimed. The note of any other stop, such as
+   *  a sleep that did not complete, is reopened, so its agent is taken back like one that nobody stopped. */
+  private recordedStop(name: string, lifecycleUid: string, reference: RuntimeReference): "final" | "none" | "unsettled" {
+    const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, name, this.managerInstanceId, lifecycleUid);
+    // The custodian does not replace the cause in the note, so only custody knows that a person ended a held seat.
+    if (custodyStopWasRequested(reference) || (ending && stoppedForGood(ending.row))) return "final";
+    if (ending?.row.state !== "requested") return "none";
+    return reopenSeatEnding(ending.target) ? "none" : "unsettled";
   }
 
   private retireEndedRelease(record: SeatRecord, identity: Extract<ManagerResumeAgent["identity"], { mode: "user" }>, pointer: ReleasedSeatReference, seatPath: string): ReleasedAdoptionOutcome {
@@ -1182,6 +1199,7 @@ export class Preservation {
         observed.custodianStart === running.custodianStart && observed.token === running.token;
     };
     if (readOwnedPrivateFile(path) !== text || this.deps.retirementPending(identity.lifecycleUid) || !exactCustody() || !pointerStillAbsent()) return "retry";
+    if (!refused && this.recordedStop(name, identity.lifecycleUid, { kind: "pty", id: running.id }) === "unsettled") return "retry";
     const handle = await runtime.claimRunning(running);
     let superseded = false;
     const unsubscribe = handle.onSuperseded(() => { superseded = true; });
@@ -1205,13 +1223,13 @@ export class Preservation {
     record: SeatRecord,
     identity: Extract<ManagerResumeAgent["identity"], { mode: "user" }>,
     handle: AgentHandle,
-    refused: RemoteRetainedAgentRefusalReason | undefined,
+    end: EndedForGood | undefined,
     canPlace?: () => boolean,
   ): Promise<ReleasedAdoptionOutcome> {
     const { name, launch } = record.agent;
     const root = this.config.workspaceRoot, space = this.config.space;
     // Both connector moves and stopping a live adopted conversation require its control proof.
-    const adoptedControl = refused ? undefined : await adoptRetainedControlEndpoint({
+    const adoptedControl = end ? undefined : await adoptRetainedControlEndpoint({
       root: this.config.workspaceRoot,
       space: this.config.space,
       name,
@@ -1221,7 +1239,8 @@ export class Preservation {
     });
     if (canPlace && !canPlace()) return "done";
     const currentEnding = matchingSeatEnding(root, space, name, this.managerInstanceId, identity.lifecycleUid);
-    if (currentEnding?.row.state === "requested") {
+    const stopNoted = currentEnding?.row.state === "requested";
+    if (stopNoted && canPlace) {
       stopSeatRun(handle, EndingNote.requested(currentEnding.target, "takeover-stop"), true);
       await this.awaitHandleExit(handle);
       return "done";
@@ -1275,10 +1294,10 @@ export class Preservation {
         ...recordedKeptLaunch(this.config.workspaceRoot, this.managerInstanceId, record.agent),
       },
     };
-    const ending = currentEnding?.row.state === "running" ? currentEnding.target : (handle.status() === "running" && !currentEnding
+    const ending = stopNoted || currentEnding?.row.state === "running" ? currentEnding?.target : (handle.status() === "running" && !currentEnding
       ? beginSeatEnding(root, space, this.managerInstanceId, identity.lifecycleUid, false) : undefined);
     trackSeatEnding(handle, ending);
-    if (refused) return this.endRefusedSeat(agent, refused);
+    if (end) return this.endSeatForGood(agent, end);
     this.agents.set(name, agent);
     const { state: _state, ...live } = record;
     try {
@@ -1302,22 +1321,23 @@ export class Preservation {
     return "done";
   }
 
-  /** Stop a seat whose lifecycle the service refused for good. It is never listed as an agent of this Manager.
-   *  Until its exit is proved both of its records stay, so the next check finds the same seat again. After that
-   *  nothing is left to check. */
-  private async endRefusedSeat(a: ManagedAgent, reason: RemoteRetainedAgentRefusalReason): Promise<ReleasedAdoptionOutcome> {
+  /** End a released seat whose lifecycle the service refused for good, or whose stop was asked for while no Manager
+   *  held it. It is never listed as an agent of this Manager. Until its exit is proved both of its records stay, so
+   *  the next check finds the same seat again. After that nothing is left to check. */
+  private async endSeatForGood(a: ManagedAgent, reason: EndedForGood): Promise<ReleasedAdoptionOutcome> {
+    const seat = reason === "stop-asked" ? "stopped seat" : "refused seat";
     const unstopped = this.stopHandle(a, true, { kind: "stopped-shutdown" });
     try {
       if (unstopped !== undefined) throw new Error(unstopped);
       await this.awaitHandleExit(a.handle);
     } catch (e) {
       a.handle.release?.();
-      console.error(`! ${a.name}: the refused seat's exit is not proved (${rejectionText(e)}); its record stays and the Manager tries again`);
+      console.error(`! ${a.name}: the ${seat}'s exit is not proved (${rejectionText(e)}); its record stays and the Manager tries again`);
       return "retry";
     }
     const target = this.parts.seatStop.teardownTarget(a);
-    // A revoked lifecycle can still be active at the service. The other reasons say that nothing is left to retire.
-    const owed = reason === "revoked";
+    // A stopped or revoked lifecycle can still be active at the service. The other reasons say that nothing is left to retire.
+    const owed = reason === "stop-asked" || reason === "revoked";
     // From here the retirement goes on by itself. Only a record whose retirement could not be written down stays.
     if (!owed || this.deps.recordPendingRetirement(target, true)) this.dropSeatRecord(a);
     this.logSeatReaped(a, { kind: "stopped-shutdown" });
@@ -1329,7 +1349,7 @@ export class Preservation {
     const failure = await this.deprovision(target).then(() => undefined, rejectionText);
     const left = [unshredded.length ? describeCleanupFailures(unshredded) : undefined, failure].filter(Boolean).join("; ");
     if (left)
-      console.error(`! ${a.name}: the refused seat ended, but the cleanup of its lifecycle ${a.lifecycleUid} did not finish (${left}); it is ${owed ? "" : "not "}tried again`);
+      console.error(`! ${a.name}: the ${seat} ended, but the cleanup of its lifecycle ${a.lifecycleUid} did not finish (${left}); it is ${owed ? "" : "not "}tried again`);
     return "done";
   }
 }

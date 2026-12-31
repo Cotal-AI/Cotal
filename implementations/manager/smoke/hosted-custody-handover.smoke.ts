@@ -14,7 +14,9 @@
  *  - stand-in, without it: the user bus variables are removed before any Manager starts, so the seat runs in
  *    the first Manager's process and that Manager's stop ends it. No scope is started.
  *  - abrupt exit, with `--real-user-manager --manager-crash`: kills only the first fixture Manager
- *    in a separate process and checks that its live seat is taken over without a second launch.
+ *    in a separate process and checks that its live seat is taken over without a second launch. With `--sleep-cut` the
+ *    seat's note names a sleep that did not complete, and it is taken over all the same; with `--requested-cut` the note
+ *    names a stop that a person asked for, and the seat is ended.
  *
  * Lines, live form:
  *  - L0 control: this process runs in a unit of this login's user service manager;
@@ -198,9 +200,10 @@ assert.ok(stopCase === undefined || (["plain", "legacy-record", "requested", "re
 const workerCase = crash || stopCase !== undefined;
 const stopCell = stopCase === undefined ? crashCell : `manager-stop-${stopCase}`;
 const stopCut = process.argv.includes("--requested-cut");
+const noteCut = stopCut ? "stopped-requested" : process.argv.includes("--sleep-cut") ? "sleep" : undefined;
 const unreadable = process.argv.includes("--unreadable-sign-in");
 assert.ok(!crash || live, "--manager-crash requires --real-user-manager on an isolated Linux test machine");
-assert.ok(!(stopCut && unreadable) && (crash || (!stopCut && !unreadable)));
+assert.ok(!(noteCut && unreadable) && (crash || (!noteCut && !unreadable)));
 const repoRoot = resolve(import.meta.dirname, "../../..");
 const piBinDir = process.env.COTAL_SMOKE_PI_BIN_DIR ?? join(repoRoot, "extensions", "pi", "node_modules", ".bin");
 process.env.DO_NOT_TRACK = "1";
@@ -516,9 +519,9 @@ async function checkCrashTakeover(args: HostedStart, initial: { instanceId: stri
   assert.equal(before.seatRecord.instanceId, initial.instanceId);
   assert.equal(before.launchCount, 1);
   assert.ok(before.endings.some((ending) => ending.recordDigestMatches && ending.state === "running"), "the launch the Manager is about to lose must have a bound running record");
-  if (stopCut) {
+  if (noteCut) {
     const ending = matchingSeatEnding(args.root, args.space, name, initial.instanceId, seat.lifecycleUid);
-    assert.ok(ending?.row.state === "running" && EndingNote.requested(ending.target, "fixture-stop-cut").confirmed);
+    assert.ok(ending?.row.state === "running" && EndingNote.requested(ending.target, noteCut).confirmed);
     const saved = snapshot();
     assert.ok(saved.endings.some((note) => note.recordDigestMatches && note.state === "requested"));
     crashEvidence("confirmed-stop-before-kill", saved);

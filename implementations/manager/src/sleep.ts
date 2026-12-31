@@ -27,7 +27,7 @@ import {
 import { canonicalSleepSessionFile, claudeSleepFolderRefusal, inspectSleepSessionFile } from "./sleep-session-file.js";
 import { launchEvidence, originalProcessGroup, processHost, recordedProcessExited, stoppedOnEarlierBoot, stoppedProcessRefusal, stoppedScopeRefusal, UNRECORDED_SCOPE_END } from "./runtime/stopped-processes.js";
 import { EndingNote } from "@cotal-ai/seat";
-import { bindSeatEnding, matchingSeatEnding, seatEndingOf, stopSeatRun, UNSAVED_STOP } from "./seat-ending.js";
+import { bindSeatEnding, matchingSeatEnding, requestStop, seatEndingOf, stopSeatRun, UNSAVED_STOP } from "./seat-ending.js";
 import { trackHeadlessGroup, UnverifiedHeadlessGroup } from "./runtime/headless-group-stop.js";
 import { custodyStopWasRequested } from "./runtime/custodial-pty.js";
 import { ChangedRetainedAuthority } from "./preserved-resume.js";
@@ -1284,7 +1284,7 @@ export class ManagerSleep {
     if (!refusal) return undefined;
     if (!handle) return this.holdUnverifiedGroup(entry, refusal);
     const ending = seatEndingOf(handle);
-    const note = EndingNote.requested(ending, "asleep-seat-stop");
+    const note = requestStop(ending, "asleep-seat-stop");
     try {
       stopSeatRun(handle, note, graceful);
       await this.m["awaitHandleExit"](handle);
