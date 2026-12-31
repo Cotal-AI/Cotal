@@ -130,6 +130,8 @@ The task ends in one of these ways:
 - The helper ends its turn or calls `cotal_yield`. The task succeeds and the helper is stopped. A
   Claude Code, OpenCode or Jcode turn that ended on an error, such as a model the provider does
   not serve, yields `blocked` with a fixed sentence for the failure in its note.
+  A Claude Code, OpenCode 2 or Jcode helper that ends its turn while a command it started still runs in
+  the background keeps the task open for the result, as in a [run](workflow-effects.mdx#turn-relay).
 - The deadline passes. It is one hour unless the spawn passes `deadline`, and `-1` sets none. The
   task fails with `turn-deadline` and the helper is stopped.
 - The helper answers in time, but the manager cannot save the answer. Five minutes after the deadline

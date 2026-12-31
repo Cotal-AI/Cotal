@@ -38,7 +38,7 @@ import { applyAgentHandoff, exportAgentHandoff } from "./agent-handoff.js";
 import { AgentSupervision } from "./agent-supervision.js";
 import { AgentChannels } from "./agent-channels.js";
 import { AgentMessaging, type DmOptions } from "./agent-messaging.js";
-import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
+import { AgentTurns, untold, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
 import { AgentOwner } from "./agent-owner.js";
@@ -1005,7 +1005,7 @@ export class MeshAgent extends EventEmitter {
     if (this.quiesced) return 0;
     // An unsurfaced run turn is directed-strength: it wakes regardless of attention, exactly like
     // a DM — a run is waiting on this seat, and holding it costs the run its deadline.
-    const turns = [...this.activeTurns.values()].filter((t) => !t.surfaced && this.offerable(t)).length;
+    const turns = [...this.activeTurns.values()].filter((t) => untold(t) || (!t.surfaced && this.offerable(t))).length;
     return turns + this.inboxWake(skip);
   }
 
@@ -1221,7 +1221,7 @@ export class MeshAgent extends EventEmitter {
   claimTurns(goalIds: readonly string[]): boolean {
     // A once task settled since the caller's peek is still a once task: its handoff has ended, and
     // it takes no permit.
-    return claimOnceHandoff(this.onceUid(), goalIds.filter((id) => (this.activeTurns.get(id) ?? this.settledTurns.get(id))?.once !== undefined));
+    return claimOnceHandoff(this.onceUid(), goalIds.filter((id) => (this.activeTurns.get(id) ?? this.settledTurns.get(id))?.once !== undefined && !this.activeTurns.get(id)?.outlived));
   }
 
   // ---- presence ------------------------------------------------------------
@@ -1428,7 +1428,7 @@ export class MeshAgent extends EventEmitter {
   private readonly turns = new AgentTurns({
     _connected: () => this._connected,
     _stopping: () => this._stopping,
-    quiesced: () => this.quiesced,
+    quiesced: () => this.quiesced, drainedAt: () => this.lastInboxDrainedAt,
     activeTurns: () => this.activeTurns,
     claimTurns: (...args) => this.claimTurns(...args),
     config: () => this.config,
@@ -1482,11 +1482,11 @@ export class MeshAgent extends EventEmitter {
     config: () => this.config,
     presence: () => this.logicPort.presence,
     requireConnected: (...args) => this.requireConnected(...args),
-    endTurn: (...args) => this.turns.endTurn(...args),
+    endTurn: (...args) => this.turns.endTurn(...args), keepTurn: (...args) => this.turns.keepTurn(...args),
   });
   private inOrder(write: () => Promise<void>, forDeparture = false): Promise<void> { return this.presence.inOrder(write, forDeparture); }
   abandonPresenceWrites(): void { return this.presence.abandonPresenceWrites(); }
-  async setStatus(status: PresenceStatus, activity?: string, failure?: string, turns?: readonly string[]): Promise<void> { return this.presence.setStatus(status, activity, failure, turns); }
+  async setStatus(status: PresenceStatus, activity?: string, failure?: string, turns?: readonly string[] | "kept"): Promise<void> { return this.presence.setStatus(status, activity, failure, turns); }
   shownTurns(): string[] { return this.presence.shownTurns(); }
   async resetStatus(status: PresenceStatus, activity?: string): Promise<void> { return this.presence.resetStatus(status, activity); }
   endRunTurns(goalIds: readonly string[], failure?: string): void { return this.presence.endRunTurns(goalIds, failure); }

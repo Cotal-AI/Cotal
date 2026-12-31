@@ -124,6 +124,11 @@ function backgroundOf({ background_tasks: tasks, session_crons: crons }: HookEve
   return crons.every((cron: { recurring?: unknown } | null) => cron?.recurring === true) ? "schedule" : "wake-up";
 }
 
+/** What this turn end means for the run turns it was shown: `kept` when a `Stop` reports work after which Claude begins
+ *  another turn by itself. */
+export const claudeTurnEnd = (ev: HookEvent): "kept" | undefined =>
+  ev.hook_event_name === "Stop" && ["command", "task", "wake-up"].includes(backgroundOf(ev)) ? "kept" : undefined;
+
 const BACKGROUND_WORK: Partial<Record<ClaudeBackground, string>> = {
   command: "a background command is running",
   task: "a background task is running",

@@ -457,6 +457,7 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); },
   });
   let inFlight = 1;
@@ -491,6 +492,7 @@ function deletionSeat() {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async (st: string) => { published.push(st); }, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); },
   });
   let inFlight = 0;
@@ -585,6 +587,7 @@ function boundarySeat() {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st, note }) => { yielded.push([goalId, st, note].filter(Boolean).join(":")); turns.delete(goalId); },
   });
   let inFlight = 1;
@@ -707,6 +710,7 @@ async function submittedSeat() {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async (st: string) => { if (st === "offline") atOffline = [...yielded]; published.push(st); }, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); turns.delete(goalId); },
   });
   let inFlight = 1;
@@ -820,6 +824,7 @@ function deliverySeat() {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); turns.delete(goalId); },
   });
   let inFlight = 1;
@@ -924,6 +929,44 @@ function deliverySeat() {
   check("control: a later end's write does not run that waiter again", ran === 1, ran);
 }
 
+// ── an end whose meaning is still being asked ──
+{
+  const written: string[] = [];
+  let inFlight = 0, answer!: (turns: "kept" | undefined) => void, asked = 0;
+  const gate = new IdleGate(() => inFlight, async (failure, turns) => { written.push(failure ?? turns ?? "ended"); }, async (st) => { written.push(st); },
+    () => { asked++; return new Promise((resolve) => { answer = resolve; }); });
+  void gate.turnEnded();
+  let ran = 0;
+  const held = gate.holdsEnd(() => { ran++; });
+  await settleAll();
+  check("an end whose meaning is asked is held and not written", held && asked === 1 && written.length === 0, { held, asked, written });
+  answer("kept");
+  await settleAll();
+  check("...the answer writes it with what it means, and its waiter runs once", written.join() === "kept" && ran === 1 && !gate.holdsEnd(() => {}), { written, ran });
+
+  void gate.turnEnded();
+  inFlight = 1;
+  gate.acquired(undefined);
+  answer(undefined);
+  await settleAll();
+  check("an answer that comes while a send is in flight writes nothing yet", written.join() === "kept,working", written);
+  inFlight = 0;
+  gate.settled(undefined);
+  await settleAll();
+  answer("kept");
+  await settleAll();
+  check("...and the end goes out after the send, with what it means then", written.join() === "kept,working,kept" && asked === 3, { written, asked });
+
+  await gate.turnEnded("refused");
+  check("a failed end is written without asking", written.at(-1) === "refused" && asked === 3, { written, asked });
+
+  void gate.turnEnded();
+  void gate.sessionGone();
+  answer("kept");
+  await settleAll();
+  check("a session that is gone writes the asked end at once, and once", written.join() === "kept,working,kept,refused,ended", written);
+}
+
 // ── a delivered prompt is sent, whatever its POST answer (Z3) ──
 {
   // As plugin2's commit: the delivery clears the boot text or the mention flag of the prompt it sent.
@@ -956,6 +999,7 @@ function deliverySeat() {
     // The idle write is held until `open()`.
     presence: () => ({ setStatus: async (st: string) => { if (st === "idle") await held; }, setCondition: async () => {} }) as never,
     requireConnected: async () => {},
+    keepTurn: () => false,
     endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); turns.delete(goalId); },
   });
   let inFlight = 1;

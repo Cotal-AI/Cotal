@@ -42,6 +42,7 @@ import {
   type InboxItem,
 } from "@cotal-ai/connector-core";
 import { jcodeJournalPath } from "./agui-source.js";
+import { jcodeTurnEnd } from "./background-work.js";
 import { createJcodeEventPlane } from "./event-plane.js";
 import {
   TUI_STOP_GRACE_MS,
@@ -672,7 +673,7 @@ export async function runJcodeHost(): Promise<void> {
     const live = new Set(pending.map((item) => item.recvKey));
     for (const key of receivedAt.keys()) if (!live.has(key)) receivedAt.delete(key);
     const queued = pending.length;
-    if (queued === 0) return agent.setStatus(sessionBusy() ? "working" : "idle", "").catch(() => {});
+    if (queued === 0) return (sessionBusy() ? agent.setStatus("working", "") : agent.setStatus("idle", "", undefined, jcodeTurnEnd(agent, hostState.sessionId))).catch(() => {});
     let oldest: number | undefined;
     for (const item of pending) {
       const at = receivedAt.get(item.recvKey);

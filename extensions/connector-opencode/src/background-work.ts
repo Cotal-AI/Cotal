@@ -1,5 +1,7 @@
-import type { BackgroundWork } from "@cotal-ai/connector-core";
+import { askBackgroundWork, type BackgroundWork, type MeshAgent } from "@cotal-ai/connector-core";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { OpenCodeApi } from "./opencode2-http.js";
+import type { OpenCode2Event } from "./opencode2-types.js";
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -29,6 +31,38 @@ export async function opencode2BackgroundWork(api: OpenCodeApi, sessionID: strin
   const own = running.filter((_, i) => belongs[i]);
   if (own.length > 0) return own.some((job) => job?.kind === "shell") ? "command" : "task";
   return belongs.includes(undefined) ? "unknown" : "none";
+}
+
+/** What OpenCode 2 queued for the seat's session and did not hand over yet. */
+export class QueuedItems {
+  private readonly ids = new Set<unknown>();
+  constructor(private readonly session: () => string | undefined) {}
+  event(ev: OpenCode2Event): void {
+    if (ev.data?.sessionID === undefined || ev.data.sessionID !== this.session()) return;
+    if (ev.type === "session.inbox.enqueued") this.ids.add(ev.data.inboxID);
+    else if (ev.type === "session.inbox.delivered" || ev.type === "session.inbox.cancelled") this.ids.delete(ev.data.inboxID);
+  }
+  get waiting(): boolean {
+    return this.ids.size > 0;
+  }
+}
+
+/** How long a turn end waits for the execution that a queued item starts. */
+const QUEUED_START_MS = 2_000;
+
+/** What a turn that ends now means for the run turns it was shown: `kept` when OpenCode 2 begins another by itself, as it
+ *  does when such a shell or subagent ends. Undefined when it was shown none, and nothing is asked then.
+ *
+ *  OpenCode queues the result of such work before it lists it as ended, and starts an execution for it some milliseconds
+ *  later. The answer waits for that start, which replaces this end. */
+export function opencode2TurnEnd(api: OpenCodeApi, agent: Pick<MeshAgent, "shownTurns">, sessionID: string | undefined, queued: QueuedItems): Promise<"kept" | undefined> | undefined {
+  if (sessionID === undefined || agent.shownTurns().length === 0) return undefined;
+  return (async () => {
+    const work = await askBackgroundWork(() => opencode2BackgroundWork(api, sessionID));
+    if (work === "command" || work === "task") return "kept";
+    for (const until = Date.now() + QUEUED_START_MS; queued.waiting && Date.now() < until;) await sleep(50);
+    return undefined;
+  })();
 }
 
 /** OpenCode 1 leaves no command running after a turn. A subagent in the background is another busy session of its server. */

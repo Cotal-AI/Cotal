@@ -90,7 +90,27 @@ export interface ActiveTurn {
   /** Set when the turn was shown to one conversation of several that share this seat. Only
    *  `endRunTurns` ends it: the seat going idle says nothing of that conversation. */
   endsApart?: true;
+  /** Set once a host turn that showed it ended while work the agent started went on, so it stayed open.
+   *  `note` is what the agent is told about that, once: the work is `running`, or it is `over` and ended
+   *  during a host turn about something else. `handed` is what this seat had handed over by the last end
+   *  that left such work ({@link AgentTurns.keepTurn}). */
+  outlived?: { note: "running" | "over"; told?: boolean; handed?: string };
 }
+
+/** Whether the agent still has to be told that its own work keeps this turn open. A turn that has its result, or whose
+ *  deadline has passed, takes nothing more from it. */
+export const untold = (t: ActiveTurn): boolean =>
+  t.outlived !== undefined && !t.outlived.told && t.result === undefined && (t.deadlineAt === undefined || t.deadlineAt > Date.now());
+
+/** What an agent is told about the run turns that stay open after its host turn. */
+const outlivedNote = (note: "running" | "over", goalIds: readonly string[]): string => {
+  const one = goalIds.length === 1;
+  if (note === "over")
+    return `⏳ Cotal: the work you left running in the background has ended, and ${one ? `turn ${goalIds[0]} is` : `these turns are: ${goalIds.join(", ")}. They are`} still open for its result.\n`
+      + `(Read that result and finish the work now. Ending your turn then yields "done"; call cotal_yield to report anything else.)`;
+  return `⏳ Cotal: you ended your turn while work you started was still running in the background, so ${one ? `turn ${goalIds[0]} stays` : `these turns stay: ${goalIds.join(", ")}. They stay`} open for its result.\n`
+    + `(To wait for it, end your turn: you go on when that work has ended. If ${one ? "the turn does" : "a turn does"} not depend on it, call cotal_yield now with status "done"${one ? "" : " and that turn"}.)`;
+};
 
 /** Whether a relayed turn carries an unexpired `ask` or `checkpoint` pause token. */
 export function hasOpenPauseToken(turn: Pick<ActiveTurn, "payload" | "deadlineAt">, now = Date.now()): boolean {
@@ -176,6 +196,7 @@ export interface AgentTurnsDeps {
   _connected: () => MeshAgent["_connected"];
   _stopping: () => MeshAgent["_stopping"];
   quiesced: () => boolean;
+  drainedAt: () => MeshAgent["lastInboxDrainedAt"];
   activeTurns: () => MeshAgent["activeTurns"];
   claimTurns: (...args: Parameters<MeshAgent["claimTurns"]>) => ReturnType<MeshAgent["claimTurns"]>;
   config: () => MeshAgent["config"];
@@ -516,7 +537,10 @@ export class AgentTurns {
     if (this.quiesced) return undefined;
     if (this.config.turnRelay === false && !this.nativeTurnLeaseValid()) return undefined;
     const waiting = this.unshownTurns().filter((turn) => includeManaged || !isManagedParticipantTurn(turn.payload));
-    if (!waiting.length) return undefined;
+    const outlived = [...this.activeTurns.values()].filter(untold);
+    const about = (note: "running" | "over"): string[] => outlived.filter((t) => t.outlived!.note === note).map((t) => t.goalId);
+    const notes = (["running", "over"] as const).filter((note) => about(note).length > 0).map((note) => outlivedNote(note, about(note)));
+    if (!waiting.length) return notes.length === 0 ? undefined : { text: notes.join("\n\n"), goalIds: outlived.map((t) => t.goalId) };
     // A once seat holds its task and nothing else (the manager refuses it any other turn).
     const once = waiting.find((t) => t.once !== undefined);
     if (once !== undefined) return { text: renderOnceTask({ goalId: once.goalId, payload: once.payload, spawner: once.once?.spawner, deadlineAt: once.deadlineAt }), goalIds: [once.goalId], once: true };
@@ -539,7 +563,7 @@ export class AgentTurns {
       `${blocks.join("\n")}\n` +
       `(Do the work now with your own tools. ${asked ? "An ask must be answered through its native route above before ending your host turn. " : ""}` +
       `For ordinary turns, ending your turn yields "done" automatically; call cotal_yield when blocked or handing off an ordinary turn.)`;
-    return { text, goalIds: waiting.map((t) => t.goalId) };
+    return { text: [text, ...notes].join("\n\n"), goalIds: [...waiting, ...outlived].map((t) => t.goalId) };
   }
 
   /** Mark peeked turns as surfaced — the second phase, called once their injection verifiably
@@ -547,8 +571,10 @@ export class AgentTurns {
    *  turn never committed re-surfaces on a later frame instead of yielding a lie. */
   commitSurfacedTurns(goalIds: readonly string[], opts: { endsApart?: true } = {}): void {
     if (this.config.turnRelay === false && !this.nativeTurnLeaseValid()) return;
+    if (goalIds.length > 0) this.surfacings++;
     for (const id of goalIds) {
       const t = this.activeTurns.get(id);
+      if (t?.outlived !== undefined) { t.outlived.told = true; continue; }
       // A sealed once task is not surfaced: its handoff ended unconfirmed and has been reported.
       if (t?.once !== undefined && !confirmOnceHandoff(this.onceUid(), id)) continue;
       if (!t) continue;
@@ -563,6 +589,7 @@ export class AgentTurns {
   unsurfaceTurns(goalIds: readonly string[]): void {
     for (const id of goalIds) {
       const t = this.activeTurns.get(id);
+      if (t?.outlived?.told) { t.outlived.told = false; continue; }
       if (t && t.once === undefined) {
         t.surfaced = false;
         t.result = undefined;
@@ -710,6 +737,25 @@ export class AgentTurns {
     if (t.result !== undefined) return;
     t.result = result;
     this.sendResult(t);
+  }
+
+  /** How often run turns or notes about them were handed to the agent. */
+  private surfacings = 0;
+
+  /** The host turn that a run turn was shown in is over: whether the run turn stays open all the same.
+   *
+   *  It does while work the agent started `goesOn` and the harness begins another host turn when that
+   *  ends. It also does for one more host turn when that work ended during a host turn in which this seat
+   *  handed the agent something else, a message or a run turn: the agent may not have read the result yet.
+   *
+   *  Never for a turn that has a result, that waits for an answer, or that no manager's own seat holds. */
+  keepTurn(goalId: string, goesOn: boolean): boolean {
+    const t = this.activeTurns.get(goalId);
+    if (!t?.surfaced || t.result !== undefined || hasOpenPauseToken(t) || this.config.turnRelay === false || isManagedParticipantTurn(t.payload)) return false;
+    const handed = `${this.surfacings}/${this.deps.drainedAt() ?? ""}`;
+    if (!goesOn && (t.outlived?.handed === undefined || t.outlived.handed === handed)) return false;
+    t.outlived = goesOn ? { note: "running", told: t.outlived?.told, handed } : { note: "over" };
+    return true;
   }
 
   /** Yield the result a turn has. It stays with the turn until the manager takes it. A refusal that

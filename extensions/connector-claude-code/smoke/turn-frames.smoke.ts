@@ -12,6 +12,9 @@
  *   3. `PreToolUse`, `Notification` and `Stop` never surface an ordinary run turn.
  *   4. A turn that ends on `StopFailure` yields `blocked`, never `done`. The note and the presence condition name
  *      claude's kind of error and hold none of its text.
+ *   5. A `Stop` that leaves work claude comes back for keeps the run turn open, and the agent is asked once whether
+ *      the turn waits for it. Where that work ended during a turn about something else, the run turn stays open for
+ *      one more, because claude brings the result back only after it.
  *
  * No broker and no relay process: the shipped handle + onReply are driven directly with
  * synthesized frames over a scripted endpoint. Run: pnpm smoke:claude-turn-frames
@@ -151,6 +154,105 @@ console.log("4 — a turn that ends on StopFailure yields blocked with claude's 
   check("...and a sentence without that status stays a plain failure", unnamed === "failed: The turn failed.", unnamed);
 }
 
+console.log("5 — work that goes on after a Stop keeps the run turn open");
+{
+  const seat = createClaudeHandle();
+  const command = { id: "b1", type: "shell", status: "running" }, cron = { id: "c1", recurring: false };
+  const give = async (goalId: string, extra: Record<string, unknown> = {}): Promise<void> => {
+    pending = [...pending, { goalId, payload: JSON.stringify({ run: "r1", step: `/turn:${goalId}#0`, context: `do ${goalId}`, noticeIds: [], ...extra }), acceptedAt: Date.now(), deadlineAt: Date.now() + 300_000 }];
+    await (agent as unknown as { pollTurns(): Promise<void> }).pollTurns();
+    await prompt();
+  };
+  const prompt = async (delivered = true): Promise<string> => {
+    const ev = frame("UserPromptSubmit"), text = contextOf(await seat.handle(agent, ev));
+    seat.onReply(ev, delivered);
+    return text;
+  };
+  const stop = async (tasks: unknown[], crons: unknown[] = [], event = "Stop"): Promise<void> => {
+    await seat.handle(agent, { ...frame(event), background_tasks: tasks, session_crons: crons });
+    await tick();
+  };
+  const of = (goalId: string) => yields.filter((y) => y.goalId === goalId).map((y) => `${y.status}:${y.note ?? ""}`).join(",");
+
+  await give("w1");
+  await stop([command]);
+  check("a Stop with a running command yields nothing, reads idle and wakes the agent once more", of("w1") === "" && statuses.at(-1)?.status === "idle" && agent.pendingWake() === 1, { yields: of("w1"), wake: agent.pendingWake() });
+  const lost = await prompt(false), asked = await prompt();
+  check("the next prompt asks about that turn and does not hand its work out again", asked.includes("turn w1 stays open") && asked.includes("cotal_yield") && !asked.includes("do w1"), asked);
+  check("...and a prompt that never arrived did not count", lost === asked, lost);
+  await stop([command]);
+  check("the same turn is asked about once", of("w1") === "" && agent.pendingWake() === 0 && !(await prompt()).includes("w1"), { yields: of("w1"), wake: agent.pendingWake() });
+  await stop([]);
+  check("the first Stop that leaves no work yields done", of("w1") === "done:", of("w1"));
+
+  await give("w2");
+  await stop([{ ...command, type: "subagent" }]);
+  const found = await agent.yieldTurn("blocked", { note: "two tests failed" });
+  await prompt();
+  await stop([]);
+  check("what the agent reports for an open turn is its one result", found.ok && of("w2") === "blocked:two tests failed", { found, yields: of("w2") });
+
+  await give("w3");
+  await stop([], [cron]);
+  check("a wake-up that fires once keeps the turn open too", of("w3") === "" && agent.pendingWake() === 1, of("w3"));
+  await prompt();
+  await stop([command], [], "StopFailure");
+  check("a turn that failed yields blocked whatever still runs", of("w3").startsWith("blocked:"), of("w3"));
+
+  await give("w4");
+  await stop([], [{ ...cron, recurring: true }]);
+  check("a repeating wake-up alone keeps nothing open", of("w4") === "done:", of("w4"));
+
+  await give("w5", { ask: { token: "t", schema: { ok: "boolean" }, attempt: 1, attempts: 1 } });
+  await stop([command]);
+  check("a turn that waits for an answer stays open and is not asked about", of("w5") === "" && agent.pendingWake() === 0, { yields: of("w5"), wake: agent.pendingWake() });
+  await agent.yieldTurn("done");
+
+  await give("w6");
+  await stop([command]);
+  await prompt();
+  await stop([]);
+  check("work that ended while the agent answered the question keeps the turn open once more", of("w6") === "" && agent.pendingWake() === 1, { yields: of("w6"), wake: agent.pendingWake() });
+  const ended = await prompt();
+  check("...and the agent is told that the work is over, without its task again", ended.includes("has ended, and turn w6 is still open") && !ended.includes("do w6"), ended);
+  await stop([]);
+  check("...and the next Stop yields done", of("w6") === "done:" && agent.pendingWake() === 0, of("w6"));
+
+  await give("w7");
+  await stop([command]);
+  await prompt();
+  await stop([command]);
+  await give("w8");
+  await stop([]);
+  check("work that ended during another step keeps its own turn open and not that step's", of("w7") === "" && of("w8") === "done:" && agent.pendingWake() === 1, { w7: of("w7"), w8: of("w8"), wake: agent.pendingWake() });
+  await prompt(false);
+  await stop([command]);
+  check("...and work started since keeps it open again", of("w7") === "" && agent.pendingWake() === 1, { yields: of("w7"), wake: agent.pendingWake() });
+  await prompt(false);
+  await stop([]);
+  check("...until a turn that was handed nothing leaves none", of("w7") === "done:" && agent.pendingWake() === 0, of("w7"));
+
+  await give("w9");
+  await stop([command]);
+  await prompt();
+  await stop([command]);
+  await prompt();
+  (agent as unknown as { inboxState: { _lastInboxDrainedAt: number } }).inboxState._lastInboxDrainedAt = Date.now();
+  await stop([]);
+  check("work that ended while the agent read a message keeps the turn open once more", of("w9") === "" && agent.pendingWake() === 1, { yields: of("w9"), wake: agent.pendingWake() });
+  await prompt(false);
+  await stop([]);
+  check("...and claude's own next turn ends it", of("w9") === "done:" && agent.pendingWake() === 0, of("w9"));
+
+  await give("w10");
+  await stop([command]);
+  const open10 = (agent as unknown as { activeTurns: Map<string, { deadlineAt?: number; result?: unknown }> }).activeTurns.get("w10")!;
+  const wakes = (change: object): boolean => { const was = { ...open10 }; Object.assign(open10, change); const n = agent.pendingWake(), text = agent.peekPendingTurns()?.text; Object.assign(open10, { result: undefined, ...was }); return n > 0 || text !== undefined; };
+  check("a turn that has its result, or whose deadline has passed, is not asked about", wakes({}) && !wakes({ result: { status: "done" } }) && !wakes({ deadlineAt: Date.now() - 1 }));
+  await prompt();
+  await agent.yieldTurn("done");
+}
+
 // A turn end settled after its hook was answered, as a linked conversation's is. A fault while it
 // is settled must not leave the run open, the seat busy or the queue waiting.
 {
@@ -188,7 +290,7 @@ console.log("4 — a turn that ends on StopFailure yields blocked with claude's 
   rmSync(dir, { recursive: true, force: true });
 }
 
-const EXPECTED_CELLS = 23;
+const EXPECTED_CELLS = 42;
 const ran = pass + fail;
 console.log(`\nturn-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
