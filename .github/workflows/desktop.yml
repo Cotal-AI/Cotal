@@ -409,6 +409,11 @@ jobs:
           }
           $args = @('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', '${{ matrix.bundles }}')
           if ($env:WINDOWS_SIGNING_CONFIG) { $args += @('--config', $env:WINDOWS_SIGNING_CONFIG) }
+          if ($env:RUNNER_OS -eq 'Windows') {
+            & node desktop/scripts/msi-version.mjs
+            if ($LASTEXITCODE -ne 0) { throw 'This version has no Windows Installer number.' }
+            $args += @('--config', 'src-tauri/msi-version.json')
+          }
           if ($env:RUNNER_OS -eq 'macOS' -and $env:SIGNED_BUILD -ne 'true') {
             # Without a certificate the bundle is signed ad hoc. A linker-signed binary alone leaves the
             # bundle's resources unsealed, and macOS reports a downloaded copy as damaged.
