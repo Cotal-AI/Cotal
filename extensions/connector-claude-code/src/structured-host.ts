@@ -6,6 +6,7 @@ import {
   MeshAgent, briefing, configFromEnv, launchConsent, controlFromEnv, eventPlaneArmed, registerOnceExit, scrubLaunchMaterial, startControlServer,
   type AgentCommand, type AgentTurn, type CommandDispatcher, type McpDispatcher, type NativeDispatcher,
 } from "@cotal-ai/connector-core";
+import { recordAnsweredFork } from "./carried.js";
 import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, structuredSystemText, type StructuredLaunchPlan } from "./structured-launch.js";
 import { ClaudeStructuredTransport, StructuredRefused, record, structuredHandshakeRefusal } from "./structured-transport.js";
 import { StructuredEvents } from "./structured-events.js";
@@ -179,6 +180,7 @@ async function runStructuredHost(): Promise<void> {
       (frame) => { if (typeof frame.session_id === "string" && frame.parent_tool_use_id == null) spoken = frame.session_id; extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
     const reply = await transport.initialize(structuredSystemText(plan, briefing(config, "claude-code")));
     checkInitialization(reply, plan);
+    recordAnsweredFork(process.env);
     await waitForCotalTools(transport);
     if (stopping) return;
     if (eventPlaneArmed(config)) events = new StructuredEvents(agent, config, threadId, () => diagnostic("The structured event stream could not publish its next frame."));

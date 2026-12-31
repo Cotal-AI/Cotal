@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { carriedForkRecord, placeCarriedTranscript, refuseUnsignedCarry } from "./carried.js";
 import { skillPluginArgs } from "./skill-plugins.js";
 import { ownRecordArgs } from "./own-records.js";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
@@ -55,8 +56,8 @@ export function structuredSystemText(plan: Pick<StructuredLaunchPlan, "persona" 
 /** Whether a seat runs without Claude's terminal when its launch does not say. On Windows Claude draws
  *  its startup dialogs in a way a launch cannot answer, so a managed seat there does. A foreground
  *  launch names no managed folder and keeps the person's own terminal. */
-function structuredByDefault(opts: Pick<FullAccessLaunch, "cwd" | "carried">, platform: NodeJS.Platform): boolean {
-  return platform === "win32" && opts.cwd !== undefined && opts.carried === undefined;
+function structuredByDefault(opts: Pick<FullAccessLaunch, "cwd">, platform: NodeJS.Platform): boolean {
+  return platform === "win32" && opts.cwd !== undefined;
 }
 
 export function claudeSeatMode(opts: FullAccessLaunch, platform: NodeJS.Platform = process.platform): "interactive" | "structured" {
@@ -98,9 +99,12 @@ export function readMode(value: unknown): ClaudePermissionMode | undefined {
   return [...STRUCTURED_PERMISSION_MODES, FULL_ACCESS_MODE].find((mode) => mode === value);
 }
 
-/** Whether a launch starts without Claude's terminal in the mode where it asks for nothing. */
+/** Whether a launch starts without Claude's terminal in the mode where it asks for nothing. A conversation that was sent here can't:
+ *  its own Claude home holds none of the person's settings, so their deny rules would be missing. */
 export function claudeNeedsFullAccess(opts: FullAccessLaunch, platform: NodeJS.Platform = process.platform): boolean {
-  return opts.launchOptions?.[PERMISSION_MODE_ID] === FULL_ACCESS_MODE && claudeSeatMode(opts, platform) === "structured";
+  const needs = opts.launchOptions?.[PERMISSION_MODE_ID] === FULL_ACCESS_MODE && claudeSeatMode(opts, platform) === "structured";
+  if (needs && opts.carried) throw new Error("A conversation sent from another computer starts without your own Claude Code settings, so it can't start with Full access here. Choose Auto, Ask or Auto-approve edits.");
+  return needs;
 }
 
 /** The permission mode a structured launch names, or the one it starts in when it names none, and whether nobody chose it. */
@@ -152,9 +156,13 @@ function firstPrompt(opts: LaunchOpts): string | undefined {
   return prompt;
 }
 
+/** Whether the seat runs only the servers its launch names. One that carries a conversation does, as in a terminal. */
+function namedServersOnly(opts: LaunchOpts): boolean {
+  return opts.mcpServersExclusive === true || opts.carried !== undefined;
+}
+
 function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): StructuredLaunchPlan {
   if (!opts.cwd) throw new Error("A structured Claude Code seat requires a managed working directory.");
-  if (opts.carried) throw new Error("Structured Claude Code does not take a conversation carried from another computer.");
   if (opts.resume?.startsWith("-")) throw new Error(`claude connector: cannot resume ${JSON.stringify(opts.resume)}: a session id cannot start with '-' (claude reads it as an option)`);
   if (Object.keys(opts.launchOptions ?? {}).some((k) => k !== "seat-mode" && k !== PERMISSION_MODE_ID)) {
     throw new Error("Structured Claude Code accepts only seat-mode and permission-mode as native launch options. Add seat-mode=interactive to pass others.");
@@ -165,6 +173,8 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   const qualified = qualifiedBinary(opts, nativeEnv);
   if (!("bin" in qualified)) throw new Error(`Structured Claude Code requires Claude Code ${STRUCTURED_FLOOR} or a later 2.1 release: ${qualified.refusal}.`);
   const { bin } = qualified;
+  if (opts.carried) refuseUnsignedCarry(nativeEnv, true);
+  // The person's own Claude home answers this, also for a conversation that gets a private one.
   const folderSettings = takesFolderSettings(opts.cwd, nativeEnv);
   const { permissionMode, permissionFallback } = permission(opts);
   if (opts.claudeSeatMode === "first-run-structured" && !folderSettings && folderRestricts(opts.cwd, nativeEnv, false)) {
@@ -177,14 +187,15 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
     "--settings", JSON.stringify({ fastMode: false, ultracode: false, ...modeSettings(opts.modes), ...(opts.reasoningEvents ? { showThinkingSummaries: true } : {}) })];
   if (opts.model) args.push("--model", opts.model);
   if (opts.variant) args.push("--effort", opts.variant);
-  if (opts.mcpServersExclusive || opts.claudeSeatMode === "first-run-structured" && !folderSettings) args.push("--strict-mcp-config");
+  if (namedServersOnly(opts) || opts.claudeSeatMode === "first-run-structured" && !folderSettings) args.push("--strict-mcp-config");
   // Named servers only, so Claude's built-in browser server stays out too, whatever Claude does by default here.
-  if (opts.mcpServersExclusive) args.push("--no-chrome");
+  if (namedServersOnly(opts)) args.push("--no-chrome");
   if (!folderSettings) args.push("--setting-sources", "user");
   args.push(...skillPluginArgs(opts.skills), ...ownRecordArgs(opts.workspaceRoot));
   if (opts.resume !== undefined) args.push("--resume", opts.resume, "--fork-session");
   const sessionId = opts.reopenSession ?? opts.continueSession;
-  return { bin, args, permissionMode, ...(permissionFallback ? { permissionFallback } : {}), sharedServers: opts.mcpServers ?? {}, childEnvAllow: opts.envAllow ?? [],
+  return { bin, args, permissionMode, ...(permissionFallback ? { permissionFallback } : {}), sharedServers: opts.mcpServers ?? {},
+    childEnvAllow: [...(opts.envAllow ?? []), ...(opts.carried ? ["CLAUDE_CODE_PROJECT_DIR_NAME"] : [])],
     ...(sessionId ? { sessionId } : {}), ...(prompt ? { prompt } : {}), ...(opts.model ? { model: opts.model } : {}), ...(folderSettings ? {} : { folderSettings }) };
 }
 
@@ -193,7 +204,7 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
 function seatFileEnv(plan: StructuredLaunchPlan, opts: LaunchOpts, childEnv: Record<string, string>, artifacts: string[]): Record<string, string> {
   // An exclusive seat runs only the servers its launch names, so it gets no seat file.
   const saved = seatMcpLaunch({ workspaceRoot: opts.workspaceRoot, lifecycleUid: opts.lifecycleUid, envAllow: opts.envAllow, childEnv,
-    exclusive: opts.mcpServersExclusive === true, consent: opts.mcpFromCloud === true,
+    exclusive: namedServersOnly(opts), consent: opts.mcpFromCloud === true,
     operator: [...Object.keys(plan.sharedServers), "cotal"] }, artifacts);
   if (!saved) return {};
   plan.args.push(...saved.args);
@@ -231,8 +242,10 @@ function materializeStructuredLaunch(opts: LaunchOpts, controller: string, env: 
     plan.args.push(...pin.args);
     const agentFile = opts.configPath && resolve(opts.configPath);
     const persona = agentFile ? loadAgentFile(agentFile).persona : undefined;
-    return { command: process.execPath, args: [controller], headless: true, control, artifacts, ...(pin.sessionStatePath ? { sessionStatePath: pin.sessionStatePath } : {}), env: {
-      ...env, ...pin.env, ...aclEnv(opts), ...nameEnv(opts), ...skillsEnv(opts.skills),
+    const home = opts.carried && placeCarriedTranscript(opts.carried.home, opts.carried.transcript, opts.resume);
+    return { command: process.execPath, args: [controller], headless: true, control, artifacts, ...(pin.sessionStatePath ? { sessionStatePath: pin.sessionStatePath } : {}),
+      ...(opts.carried ? { resumeRecordPath: carriedForkRecord(opts.carried.home) } : {}), env: {
+      ...env, ...home, ...pin.env, ...aclEnv(opts), ...nameEnv(opts), ...skillsEnv(opts.skills),
       ...materialEnv({ ...opts, control }, artifacts),
       ...seatFileEnv(plan, opts, env, artifacts),
       ...firstCommandEnv(opts.firstCommand, artifacts),

@@ -108,13 +108,19 @@ export function refuseCarriedLaunch(binary: string, seatEnv: Record<string, stri
   const version = execFileSync(npmProgram(binary, process.env), ["--version"], { encoding: "utf8", timeout: 10_000, windowsHide: true });
   if (!versionAtLeast(version))
     throw new Error(`claude connector: a carried resume needs Claude ${MIN_VERSION.join(".")} or later (CLAUDE_CODE_PROJECT_DIR_NAME); this host runs ${version.trim()}`);
+  refuseUnsignedCarry(seatEnv, false);
+}
+
+/** Refuse a carried launch whose seat environment has no credential that a fresh home can use. An API key is one only for a seat
+ *  without Claude's terminal: the terminal asks once whether to use the key. */
+export function refuseUnsignedCarry(seatEnv: Record<string, string>, headless: boolean): void {
   const provider = Object.keys(seatEnv).some((k) => k.startsWith("CLAUDE_CODE_USE_") && seatEnv[k] !== "" && seatEnv[k] !== "0");
-  if (!seatEnv.CLAUDE_CODE_OAUTH_TOKEN && !seatEnv.ANTHROPIC_AUTH_TOKEN && !provider)
-    throw new Error(
-      "claude connector: a carried resume runs in a seat-private Claude home that holds no login" +
-        (seatEnv.ANTHROPIC_API_KEY ? ", and ANTHROPIC_API_KEY alone needs an approval that home cannot remember" : "") +
-        "; run `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN in the manager's environment",
-    );
+  if (seatEnv.CLAUDE_CODE_OAUTH_TOKEN || seatEnv.ANTHROPIC_AUTH_TOKEN || provider || (headless && seatEnv.ANTHROPIC_API_KEY)) return;
+  throw new Error(
+    "claude connector: a carried resume runs in a seat-private Claude home that holds no login" +
+      (seatEnv.ANTHROPIC_API_KEY ? ", and ANTHROPIC_API_KEY alone needs an approval that home cannot remember" : "") +
+      "; run `claude setup-token`, set CLAUDE_CODE_OAUTH_TOKEN where that manager is started and list the name under spawn.env in its Cotal config; the manager has it from its next start",
+  );
 }
 
 /** Where a carried seat writes its fork record: the manager's {@link LaunchSpec.resumeRecordPath}. */
@@ -131,6 +137,12 @@ export function placeCarried(home: string, transcript: string, resume: string | 
   // channel only to a server its own configuration names (see assertChannelServerDeclared), and a
   // carried home starts with none. Same name as the launch's `--mcp-config` entry, so one process runs.
   writePrivateRecord(join(home, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, projects: { [cwd]: { hasTrustDialogAccepted: true } }, mcpServers: { cotal: server } }));
+  return placeCarriedTranscript(home, transcript, resume);
+}
+
+/** Copy the carried transcript to where `--resume` finds it in the seat's home, and name that home. A seat without Claude's terminal
+ *  needs no more: Claude asks nothing on a first run there, so no answer is written in the person's place. */
+export function placeCarriedTranscript(home: string, transcript: string, resume: string | undefined): Record<string, string> {
   if (resume !== undefined) {
     const dir = join(home, "projects", SEAT_PROJECT);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -151,10 +163,20 @@ export function recordCarriedFork(env: NodeJS.ProcessEnv, ev: Record<string, unk
   if (!source || !env.CLAUDE_CONFIG_DIR || ev.source !== "fork") return;
   const project = join(env.CLAUDE_CONFIG_DIR, "projects", SEAT_PROJECT);
   if (typeof ev.session_id !== "string" || ev.session_id === source || ev.transcript_path !== join(project, `${ev.session_id}.jsonl`)) return;
-  const transcript = join(project, `${source}.jsonl`);
+  writeForkRecord(env.CLAUDE_CONFIG_DIR, source);
+}
+
+/** The same record for a seat without Claude's terminal, where Claude reports no session start. The seat calls this once Claude has
+ *  answered its first request: Claude loads the conversation that `--resume` names before that, and ends when its home holds none. */
+export function recordAnsweredFork(env: NodeJS.ProcessEnv): void {
+  if (env.COTAL_CLAUDE_CARRIED && env.CLAUDE_CONFIG_DIR) writeForkRecord(env.CLAUDE_CONFIG_DIR, env.COTAL_CLAUDE_CARRIED);
+}
+
+function writeForkRecord(home: string, source: string): void {
+  const transcript = join(home, "projects", SEAT_PROJECT, `${source}.jsonl`);
   const title = titleOf(transcript);
   try {
-    writeFileSync(carriedForkRecord(env.CLAUDE_CONFIG_DIR), JSON.stringify({ source, ...(title ? { title } : {}), transcriptSha256: sha256(transcript) }), { mode: 0o600, flag: "wx" });
+    writeFileSync(carriedForkRecord(home), JSON.stringify({ source, ...(title ? { title } : {}), transcriptSha256: sha256(transcript) }), { mode: 0o600, flag: "wx" });
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
   }

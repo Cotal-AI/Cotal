@@ -111,11 +111,18 @@ try {
   process.env.CLAUDE_CONFIG_DIR = profile;
   const carriedHome = join(root, "carried"); mkdirSync(carriedHome);
   // Node is only a --version command double here; this does not launch a Claude session.
-  const carried = build({ resolvedBinaries: { claude: process.execPath }, carried: { home: carriedHome, transcript: join(root, "unused.jsonl"), cwd } });
+  // The terminal's own way, which a Windows launch has to name.
+  const inTerminal = { resolvedBinaries: { claude: process.execPath }, launchOptions: { "seat-mode": "interactive" } };
+  const carried = build({ ...inTerminal, carried: { home: carriedHome, transcript: join(root, "unused.jsonl"), cwd } });
   check("carried private homes remain isolated from native MCP sources", carried.args.includes("--strict-mcp-config") && carried.env?.USER_MCP_SECRET === undefined);
   const carriedConfig = JSON.parse(readFileSync(join(carriedHome, ".claude.json"), "utf8")) as { mcpServers?: Record<string, { args?: string[] }> };
   check("carried private homes do not copy the operator's MCP configuration", carried.env?.CLAUDE_CONFIG_DIR === carriedHome && Object.keys(carriedConfig.mcpServers ?? {}).join() === "cotal");
   check("a carried home declares the launch's own mesh server so its wake channel binds", carriedConfig.mcpServers?.cotal.args?.some((arg) => arg.endsWith("seat.cjs")) === true);
+  const signedIn = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"], kept = signedIn.map((key) => process.env[key]);
+  for (const key of signedIn) delete process.env[key];
+  assert.throws(() => build({ ...inTerminal, carried: { home: carriedHome, transcript: join(root, "unused.jsonl"), cwd } }), /set CLAUDE_CODE_OAUTH_TOKEN where that manager is started and list the name under spawn\.env/);
+  signedIn.forEach((key, at) => { if (kept[at] !== undefined) process.env[key] = kept[at]; });
+  check("a carried launch without a sign-in names the variable and the setting that lets a started manager have it", true);
   console.log(`CLAUDE MCP DEFAULT OK (${passed} passed)`);
 } finally {
   for (const spec of specs) {

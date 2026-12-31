@@ -359,9 +359,10 @@ an environment credential the connector already forwards:
   credentials.
 
 A carried launch whose manager environment carries none of these is refused before the claim is
-consumed, with the remedy: run `claude setup-token` and set `CLAUDE_CODE_OAUTH_TOKEN` in the manager's
-environment. `ANTHROPIC_API_KEY` alone is refused too: Claude asks once to approve a key and remembers
-the answer in its config home, so a fresh home asks again and nothing would answer.
+consumed, with the remedy: run `claude setup-token`, set `CLAUDE_CODE_OAUTH_TOKEN` where the manager is
+started and list the name under `spawn.env`. `ANTHROPIC_API_KEY` alone is refused too: Claude asks once
+to approve a key and remembers the answer in its config home, so a fresh home asks again and nothing
+would answer. A seat without Claude's terminal takes the key, because Claude asks nothing there.
 
 The stored login is never copied or linked into the seat home:
 
@@ -394,6 +395,11 @@ that the launch does not override.
 The private-home keys are internal to Claude, so the connector pins them to its supported Claude
 range. Hand test H6 covers a carried seat reaching its first turn with no prompt.
 
+A seat without Claude's terminal, the default for a managed seat on Windows, gets neither fact: Claude
+asks nothing there. Whether it uses the directory's settings is decided by the person's own Claude
+config on that host, before the private home is named, as for every other seat without a terminal. It
+can't start with Full access, because the private home holds none of the person's own rules.
+
 ### 7.5 What this boundary is
 
 The boundary is Claude's session index and Cotal's own surfaces. No other seat's Claude lists, finds or
@@ -421,6 +427,10 @@ The seat's resume document keeps today's `source`, `title` and `transcriptSha256
 launch adds `sourceHost` (from the claim) and `transferredAt` (the staging time of those bytes, so a
 re-run that moved nothing still names when they arrived). The `ps` row's `resume` object gains
 `host` and `transferredAt`, which is a changed output contract and part of revision 21.
+
+A seat in Claude's terminal writes its fork record when Claude reports the fork's start. Claude reports
+none without a terminal, so that seat writes it once Claude has answered the first request: Claude loads
+the conversation before it answers, and ends if the home holds none of that id.
 
 When the seat writes its fork record, the manager compares its `transcriptSha256` to the claimed
 digest. A different digest means the seat forked bytes the operator did not carry; the manager stops

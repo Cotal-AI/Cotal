@@ -6,14 +6,15 @@
  * Run: pnpm smoke:claude-structured-launch
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { discardLaunchArtifacts } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { claudeConnector } from "../src/extension.js";
-import { claudeResumeTranscript } from "../src/carried.js";
+import { claudeResumeTranscript, recordAnsweredFork } from "../src/carried.js";
 import { claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv, structuredSystemText } from "../src/structured-launch.js";
 import { STRUCTURED_FLOOR, structuredHandshakeRefusal, structuredInitFrameRefusal } from "../src/structured-transport.js";
 
@@ -45,6 +46,8 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
     mode({ cwd: "C:\\work" }, "win32") === "structured" && mode({ cwd: "C:\\work", launchOptions: { "seat-mode": "interactive" } }, "win32") === "interactive" &&
     mode({ cwd: "/work" }, "linux") === "interactive" && mode({ cwd: "/work" }, "darwin") === "interactive");
   check("a foreground launch on Windows, which names no managed folder, keeps the person's terminal", mode({}, "win32") === "interactive");
+  const sent = { cwd: "/work", carried: { transcript: "/sent.jsonl", cwd: "/work" } };
+  check("a conversation sent from another computer starts as every other managed agent of its system does", mode(sent, "win32") === "structured" && mode(sent, "linux") === "interactive" && mode(sent, "darwin") === "interactive");
 }
 
 {
@@ -253,8 +256,55 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
     check("only a launch without a terminal in that mode needs the Manager's decision",
       needs(full.launchOptions) && !needs(option("auto").launchOptions) && !needs({}) && !needs({ "seat-mode": "interactive", "permission-mode": "bypassPermissions" }) &&
       needs({ "permission-mode": "bypassPermissions" }) === windows && !needs({ "permission-mode": "bypassPermissions" }, false) && claudeConnector.needsFullAccess === claudeNeedsFullAccess);
-    const windowsNeeds = (carried: boolean): boolean => claudeNeedsFullAccess({ cwd, launchOptions: { "permission-mode": "bypassPermissions" }, ...(carried ? { carried: { transcript: join(cwd, "session.jsonl"), cwd } } : {}) }, "win32");
-    check("on Windows a carried conversation opens in a terminal, so it needs none", windowsNeeds(false) && !windowsNeeds(true));
+    const sentNeeds = (launchOptions: Record<string, unknown>, platform: NodeJS.Platform): boolean | string => {
+      try { return claudeNeedsFullAccess({ cwd, launchOptions, carried: { transcript: join(cwd, "session.jsonl"), cwd } }, platform); } catch (error) { return (error as Error).message; }
+    };
+    check("a conversation sent from another computer gets no Full access without a terminal, and the refusal names the other modes",
+      [sentNeeds({ "permission-mode": "bypassPermissions" }, "win32"), sentNeeds(full.launchOptions, "linux")].every((said) => /without your own Claude Code settings.*Choose Auto, Ask or Auto-approve edits/.test(String(said))), sentNeeds(full.launchOptions, "linux"));
+    check("in the other modes, and in a terminal, it needs no decision", sentNeeds({}, "win32") === false && sentNeeds(option("auto").launchOptions, "linux") === false && sentNeeds({ "permission-mode": "bypassPermissions" }, "linux") === false);
+    {
+      // A conversation sent from another computer. The Manager made its private Claude home and holds the bytes that were sent.
+      const names = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", ...Object.keys(process.env).filter((name) => name.startsWith("CLAUDE_CODE_USE_"))], before = names.map((name) => process.env[name]);
+      const transcript = join(cwd, "sent.jsonl"), bytes = `${JSON.stringify({ type: "custom-title", customTitle: "Sent here" })}\n`, held = readFileSync(join(cwd, ".claude.json"), "utf8");
+      writeFileSync(transcript, bytes);
+      const sent = (name: string) => { const home = join(cwd, name); mkdirSync(home); return { home, launch: { cwd: project, resume: source, carried: { home, transcript, cwd: project }, workspaceRoot: cwd, lifecycleUid: "d".repeat(32) } }; };
+      const files = (home: string): string => readdirSync(home, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => entry.name).sort().join();
+      try {
+        for (const name of names) delete process.env[name];
+        record("{}");
+        const unsigned = sent("sent-unsigned"), why = refusal(unsigned.launch);
+        check("without a sign-in for its private home it is refused with both steps, and nothing is written", /holds no login; run `claude setup-token`, set CLAUDE_CODE_OAUTH_TOKEN where that manager is started and list the name under spawn\.env/.test(why) && files(unsigned.home) === "", why);
+        process.env.ANTHROPIC_API_KEY = "test-only";
+        check("an API key alone is enough where no terminal asks about it", refusal(unsigned.launch) === "" && files(unsigned.home) === "", refusal(unsigned.launch));
+        delete process.env.ANTHROPIC_API_KEY;
+        process.env.CLAUDE_CODE_OAUTH_TOKEN = "test-only";
+        const one = sent("sent-one"), built = claudeConnector.buildLaunch({ ...structured, ...one.launch });
+        try {
+          const plan = JSON.parse(readFileSync(built.env![STRUCTURED_PLAN_ENV]!, "utf8")) as Plan & Parameters<typeof structuredChildEnv>[0];
+          const child = structuredChildEnv(plan, built.env), copy = join(one.home, "projects", "seat", `${source}.jsonl`);
+          check("it is forked in its private home, which holds the sent bytes and no answer of the person's", files(one.home) === `${source}.jsonl` && readFileSync(copy, "utf8") === bytes &&
+            child.CLAUDE_CONFIG_DIR === one.home && child.CLAUDE_CODE_PROJECT_DIR_NAME === "seat" && valueOf(plan, "--resume") === source && plan.args.includes("--fork-session"), { child, args: plan.args, files: files(one.home) });
+          check("it runs only the servers its launch names", plan.args.includes("--strict-mcp-config") && plan.args.includes("--no-chrome") && built.env?.COTAL_CLAUDE_SEAT_MCP_EXCLUSIVE === "1");
+          check("a folder the person did not accept keeps its settings out", valueOf(plan, "--setting-sources") === "user" && plan.folderSettings === false, plan.args);
+          recordAnsweredFork(built.env!);
+          const fork = JSON.parse(readFileSync(built.resumeRecordPath!, "utf8")) as unknown;
+          check("the record that the Manager reads names the conversation and the bytes that were forked", JSON.stringify(fork) === JSON.stringify({ source, title: "Sent here", transcriptSha256: createHash("sha256").update(bytes).digest("hex") }), fork);
+          writeFileSync(copy, `${bytes}{}\n`);
+          recordAnsweredFork(built.env!);
+          check("and the first record stays", JSON.stringify(JSON.parse(readFileSync(built.resumeRecordPath!, "utf8"))) === JSON.stringify(fork));
+        } finally { discardLaunchArtifacts(built.artifacts); }
+        record(answers(project));
+        const two = sent("sent-two"), { plan } = planOf(two.launch);
+        check("the person's own yes for the folder counts, and none is written into the private home", valueOf(plan, "--setting-sources") === undefined && plan.folderSettings === undefined && files(two.home) === `${source}.jsonl`, plan.args);
+        const unsent = join(cwd, "sent-nothing");
+        mkdirSync(unsent);
+        recordAnsweredFork({ CLAUDE_CONFIG_DIR: unsent });
+        check("control: an agent that nothing was sent to writes no record", files(unsent) === "");
+      } finally {
+        record(held);
+        names.forEach((name, at) => { if (before[at] === undefined) delete process.env[name]; else process.env[name] = before[at]; });
+      }
+    }
     {
       // A folder nobody accepted. Claude starts there without the folder's settings, so its limits would be missing.
       const limited = repository(join(cwd, "limited")), sub = join(limited, "packages", "one"), dir = join(limited, ".claude"), said = /limit what an agent may do/;
