@@ -1683,7 +1683,8 @@ the seat is available again.
   lists or finds. The manager removes this home when the seat stops. If it cannot remove the home,
   it logs the path and the error and continues retiring the seat so its name can be reused.
   When Claude starts the fork, the seat records the SHA-256 of the transcript it read from its own
-  project. The manager stops a seat
+  project. A seat without a terminal does that once Claude has answered its first request, because Claude
+  ends before that answer if it doesn't find the conversation. The manager stops a seat
   whose record names other bytes than the carried ones, or that records none within the join
   timeout after it joins, an uncertain launch included, and otherwise shows that record as the
   seat's provenance. `cotal attach` to such a seat names its source after the seat
@@ -1695,8 +1696,13 @@ the seat is available again.
   against the **manager host's** `~/.claude`, as before.
 - A seat-private home holds no login. The manager host needs `CLAUDE_CODE_OAUTH_TOKEN` (from
   `claude setup-token`), `ANTHROPIC_AUTH_TOKEN`, or a cloud provider selection in
-  [its environment](connect-claude.mdx#provider-variables); `ANTHROPIC_API_KEY` alone is refused. The private home trusts the authorized
-  launch directory without changing the manager's home. Claude must be 2.1.234 or later.
+  [its environment](connect-claude.mdx#provider-variables); `ANTHROPIC_API_KEY` alone is refused for a
+  seat with a terminal. Claude must be 2.1.234 or later.
+- In a terminal, the private home trusts the authorized launch directory without changing the
+  manager's home. A seat without a terminal, the default on Windows, gets no such entry. It uses the
+  directory's settings only if the
+  [person accepted it](connect-claude.mdx#the-folder-it-starts-in) in Claude Code on that host. It
+  can't start with Full access, because the private home holds none of the person's own rules.
 - The manager waits for a real outcome: `✓ started` means the agent *joined the mesh*,
   `✗ exited on launch` carries Claude's last output and the seat's exit diagnostic, such as a
   startup confirmation that never appeared, and an uncertain launch (~30 s) is reported without

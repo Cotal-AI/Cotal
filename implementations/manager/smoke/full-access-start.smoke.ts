@@ -49,7 +49,7 @@ const launches: { name: string; fullAccess: unknown }[] = [];
 let asked: (() => void) | undefined, forkRecord: string | undefined;
 const connector: Connector = {
   kind: "connector", name: "full-stub", requires: ["node"], supportsResume: true, resumeTranscript: { find: () => { throw new Error("nothing is looked up here"); } },
-  // A conversation carried from another computer opens in a terminal, as Claude Code's does.
+  // A conversation carried from another computer opens in a terminal, as Claude Code's does on Linux and macOS.
   needsFullAccess: (o) => { asked?.(); return o.launchOptions?.["permission-mode"] === FULL["permission-mode"] && o.carried === undefined; },
   buildLaunch: (o: LaunchOpts) => {
     launches.push({ name: o.name, fullAccess: o.fullAccess });

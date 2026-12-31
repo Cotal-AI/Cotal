@@ -542,9 +542,10 @@ where to carry the conversation.
 
 Before carrying a session:
 
-- Install Claude Code 2.1.234 or later on the manager host.
+- Install Claude Code 2.1.234 or later on the manager host. A Windows host needs 2.1.332 or a later 2.1 release.
 - Set `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, or a supported cloud-provider selection in the [manager's environment](#provider-variables).
-  `ANTHROPIC_API_KEY` alone is refused because the seat's private Claude home has no saved approval.
+  `ANTHROPIC_API_KEY` alone works for an agent without a terminal. In a terminal it is refused, because the seat's private Claude
+  home has no saved approval.
 - On a user-auth mesh, use an operator login with `admin` scope for the transcript transfer.
 
 Use the session ID, not its display name.
@@ -553,6 +554,10 @@ The CLI searches this host's `~/.claude` or `CLAUDE_CONFIG_DIR` first.
 It skips project folders your account isn't allowed to read, and other sessions' transcripts it can't read.
 If a transcript with the requested ID is found but can't be read, the launch is refused.
 An ID absent here resolves against the manager host's Claude configuration.
+
+On a Windows manager the agent runs [without a terminal](#open-a-structured-session), as other managed agents do there.
+It uses the folder's settings only if you accepted that folder in Claude Code on that computer.
+Your own Claude Code settings aren't in its private home, so it can't start with Full access.
 
 Check the launch result before retrying.
 A readiness success means the agent joined the mesh.

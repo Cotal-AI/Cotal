@@ -365,7 +365,7 @@ export class SeatStart {
         throw new Error(`runtime "${start.runtime.kind}" starts agents on another computer, where an agent with Full access needs a terminal. Leave out seat-mode, or choose another runtime.`);
     } else {
       // Asked here so that a launch this computer refuses provisions nothing, and once more as it starts. The connector hears of a carried
-      // conversation both times, because that can decide whether the seat has a terminal.
+      // conversation both times, because that can decide whether the seat may have it.
       launch.fullAccess = await this.deps.fullAccess(connector,
         { ...launch, ...(start.carried && { carried: { transcript: start.carried.path, cwd: launch.cwd } }) }, { caller: start.caller, preflight: true });
     }
