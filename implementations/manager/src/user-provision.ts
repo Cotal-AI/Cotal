@@ -8,7 +8,7 @@ import {
   type UserAuthLaunch,
 } from "@cotal-ai/core";
 import {
-  agentLifecycleSecretFilePaths, agentSecretKeyForFile, loadMeshes, materializeSecretToFile, userAuthStateDir,
+  agentLifecycleSecretFilePaths, agentSecretKeyForFile, bearerEntryArgv, loadMeshes, materializeSecretToFile, userAuthStateDir,
   type MeshEntry, type UserAuthInfo,
 } from "@cotal-ai/workspace";
 import { caughtEnvelope } from "./turn-relay.js";
@@ -16,7 +16,7 @@ import { pendingEnrollment, unlabelled } from "./pending-enrollment.js";
 import type { RunHosting } from "./run-hosting.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { Manager } from "./manager.js";
-import { bearerEntryArgv, localUserAgentScope } from "./preserved-resume.js";
+import { localUserAgentScope } from "./preserved-resume.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ChannelMode } from "./plugin-channel-mode.js";

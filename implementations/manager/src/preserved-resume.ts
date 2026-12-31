@@ -1,9 +1,9 @@
 import { buildExecutionLaunch, buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, intersectReadLists, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider, SpawnRefused } from "@cotal-ai/core";
 import type { ControlReply, LaunchOpts, LaunchSpec, Presence, RuntimeReference } from "@cotal-ai/core";
-import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, prepareSeatSkills, previewSeatSkills, userAuthStateDir, decideLaunchConsent, type SkillChoice } from "@cotal-ai/workspace";
+import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, bearerEntryArgv, isTrustedProject, prepareSeatSkills, previewSeatSkills, userAuthStateDir, decideLaunchConsent, type SkillChoice } from "@cotal-ai/workspace";
 import { createHash, randomBytes } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { decideFullAccess } from "./full-access.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
@@ -52,14 +52,6 @@ const ORPHAN_PRESENCE_CLEAR_MS = 20_000;
  *  it before the restart ({@link NamesCapacity.ownerSeats}) and not against the mesh's default one. */
 function resumeOwner(entry: ManagerResumeAgent): string {
   return entry.identity.mode === "user" ? entry.identity.owner : DEV_OWNER;
-}
-
-/** The start of every agent's bearer command: node, its loader flags and this manager's entry,
- *  resolved through every symlink. The agent runs that command for each renewal for as long as it
- *  lives, and an install can replace the bin link meanwhile: get.cotal.ai writes a shell launcher
- *  over `~/.local/bin/cotal`, which `npm i -g` had made a link to `dist/cotal.js`. */
-export function bearerEntryArgv(): string[] {
-  return [process.execPath, ...process.execArgv, realpathSync(process.argv[1]!)];
 }
 
 interface PreparedResume {

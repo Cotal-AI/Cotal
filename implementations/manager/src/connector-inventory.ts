@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { delimiter, isAbsolute } from "node:path";
 import { globalConfigPath, oneLine, readCotalConfigFile, registry, rejectionText } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
@@ -6,7 +7,6 @@ import { prepareExecutionConnector } from "./execution-connector.js";
 import { resolveHarness, type AppCopy } from "./harness-resolution.js";
 import type { ManagerConnectorStatus } from "./manager-service-contract.js";
 import type { ManagerParts } from "./manager-parts.js";
-import { bearerEntryArgv } from "./preserved-resume.js";
 
 const SYSTEMS: Partial<Record<NodeJS.Platform, string>> = { darwin: "macOS", linux: "Linux", win32: "Windows" };
 
@@ -162,8 +162,7 @@ export class ConnectorInventory {
   /** Install and verify the hosted Claude wake channel, or report the cause and remedy. */
   private async prepareClaudeWake(resolvedBinaries: Readonly<Record<string, string>>): Promise<string | undefined> {
     try {
-      const cotal = bearerEntryArgv();
-      cotal[cotal.length - 1] = logicalExecutionEntry() ?? cotal.at(-1)!;
+      const cotal = [process.execPath, ...process.execArgv, logicalExecutionEntry() ?? realpathSync(process.argv[1]!)];
       const connector = await this.parts.harnessResolution.resolveConnector("claude");
       await prepareExecutionConnector(connector, this.settings.expectedConnectorGeneration, cotal, resolvedBinaries, this.launchPath);
     } catch (error) {

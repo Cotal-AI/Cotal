@@ -13,7 +13,9 @@
  *
  * Run: pnpm smoke:bearer-outage-recovery
  */
-import { CotalEndpoint } from "../src/index.js";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { CotalEndpoint, runAgentBearer } from "../src/index.js";
 
 let passed = 0, failed = 0, unreached = 0;
 const c = (name: string, ok: boolean) => {
@@ -27,19 +29,21 @@ const mint = (iatMs: number, lifeMs: number, sig: string): string =>
   `${seg({ alg: "none", typ: "JWT" })}.${seg({ sub: OWNER, act: { actor: ACTOR }, iat: Math.floor(iatMs / 1000), exp: Math.floor((iatMs + lifeMs) / 1000) })}.${sig}`;
 
 type Internals = {
-  credentials: { refreshBearer: (initial?: boolean) => Promise<void> };
+  credentials: { refreshBearer: (initial?: boolean) => Promise<void>; renewalAnswer?: string };
   cred: { currentBearer?: string; bearerRenewalFailures: number };
   lifecycle: { stopped: boolean };
   reconnection: { nextRetryDelayMs(): number; resetRetryDelay(): void };
 };
 
-let down = false;
+let down = false, missing = false;
 let issued = 0;
 const ep = new CotalEndpoint({
   space: "outage",
   card: { name: ACTOR, kind: "agent", owner: OWNER, actor: ACTOR },
   bearer: async () => {
     if (down) throw new Error("agent-bearer: the pinned exchange did not answer");
+    // The renewal command of an agent whose Cotal is being replaced: its program file is not there.
+    if (missing) return runAgentBearer([process.execPath, join(fileURLToPath(import.meta.url), "..", "no-such-program", "cotal.js"), "agent-bearer"]);
     issued++;
     return mint(Date.now(), 300_000, `t${issued}`);
   },
@@ -98,6 +102,16 @@ try {
   await renewAt(start + 45 * 60_000);
   c("the first renewal after the outage is adopted", internals.cred.currentBearer !== held && issued === 2);
   c("  and ends the run of failures", internals.cred.bearerRenewalFailures === 0);
+
+  // The program that renews is away for a moment, as while an update replaces it.
+  missing = true;
+  const kept = internals.cred.currentBearer, before = warnings.length, away = await renewAt(start + 46 * 60_000);
+  c("a renewal whose program is missing says so", warnings.length === before + 1 && /bearer refresh failed \([\s\S]*Cannot find module/.test(warnings.at(-1)!));
+  c("  it is tried again within 10 s, and the token held is kept", away !== undefined && away > 0 && away <= 10_000 && internals.cred.currentBearer === kept);
+  c("  and it does not read as a refused sign-in", internals.credentials.renewalAnswer === undefined && !internals.lifecycle.stopped);
+  missing = false;
+  await renewAt(start + 46 * 60_000 + 10_000);
+  c("  the next renewal is adopted", internals.cred.currentBearer !== kept && internals.cred.bearerRenewalFailures === 0);
 
   // The rebuild loop's pacing (endpoint-reconnect.ts), however long the broker stays away.
   const waits = Array.from({ length: 40 }, () => internals.reconnection.nextRetryDelayMs());
