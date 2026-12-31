@@ -1305,8 +1305,8 @@ export class MeshAgent extends EventEmitter {
     // connectionIssue is the bounded readiness diagnostic documented above: retain failures only
     // while the endpoint has not bound. Post-bind consumer/permission faults are still logged, but
     // presenting one as the current connection failure after readiness succeeded is stale and false.
-    if (!this._connected && !this._stopping) this.lastConnectionError = error.message;
     if (error instanceof EarlierPostsUnreadError) for (const channel of error.channels) this.earlierPostsUnread.add(channel);
+    else if (!this._connected && !this._stopping) this.lastConnectionError = error.message;
     this.logEndpointNotice("error", error);
   }
 
