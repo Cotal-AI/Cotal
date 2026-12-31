@@ -929,6 +929,14 @@ export class Preservation {
     return this.adoptionScan;
   }
 
+  /** Whether a seat this Manager does not hold may still be taken back: a scan is under way or paused, the seats could not
+   *  be listed, or this one waits for its next check. */
+  takingOver(name: string, lifecycleUid: string): boolean {
+    if (this.adoptionScan || Date.now() < this.adoptionLimitUntil || this.releasedAdoptions.has("")) return true;
+    const key = this.releasedAdoptions.get(name)?.key;
+    return !!key && (JSON.parse(key) as unknown[])[0] === lifecycleUid;
+  }
+
   /** Try each released seat that is due. Returns when the next one is, or Infinity. */
   private async scanReleasedSeats(quiet: boolean): Promise<number> {
     if (Date.now() < this.adoptionLimitUntil) return this.adoptionLimitUntil;

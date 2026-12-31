@@ -550,6 +550,7 @@ export class Manager {
       onceSeatReconciling: (uid) => this.staticLifecycle.pendingLifecycle(uid),
       lastStoppedAt: (seat) => this.sleepComponent.lastStoppedAt(seat),
       sleepRefusal: (seat) => this.sleepComponent.turnRefusal(seat),
+      takingOver: (seat) => this.preservationComponent.takingOver(seat.name, seat.uid),
       assertGoalWriterEpochCurrent: (epoch) => this.assertGoalWriterEpochCurrent(epoch),
       emitGoalProgress: (ref, epoch, event) => this.emitGoalProgress(ref, epoch, event),
       noticeSeatTurns: (seat) => this.noticeSeatTurns(seat),

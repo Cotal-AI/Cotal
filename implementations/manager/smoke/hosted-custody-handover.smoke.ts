@@ -20,7 +20,8 @@
  *  - workflow, with `--real-user-manager --workflow-agents`: a real run starts one agent and hands it a step, and the
  *    Manager starts another by itself. The next Manager must take both over, and the run must end by itself. With
  *    `--old-records` the first Manager records the starters as 0.255.1 does, and a Manager that compares as 0.255.1
- *    does runs in between and takes neither.
+ *    does runs in between and takes neither. With `--answer-first` the agent answers its step while the next Manager
+ *    still checks whether it may take it over.
  *
  * Lines, live form:
  *  - L0 control: this process runs in a unit of this login's user service manager;
@@ -110,11 +111,11 @@ const humanAuthority = ({ exchangeUrl, idpToken }: Pick<HostedStart, "exchangeUr
   return res.json();
 };
 
-async function startHosted(args: HostedStart, beforeAuthority?: (kind: string) => void, ManagerClass?: typeof Manager): Promise<Hosted> {
+async function startHosted(args: HostedStart, beforeAuthority?: (kind: string) => void | Promise<void>, ManagerClass?: typeof Manager): Promise<Hosted> {
   const { idpToken, ...start } = args;
   const ask = humanAuthority({ exchangeUrl: start.exchangeUrl, idpToken });
-  const call = (request: { kind: string }) => {
-    beforeAuthority?.(request.kind);
+  const call = async (request: { kind: string }) => {
+    await beforeAuthority?.(request.kind);
     return ask(request);
   };
   const manager = await nativeRemoteManager({ ...start, execution: "runtime", hostedCustody: true, call, ManagerClass });
@@ -229,7 +230,8 @@ const stopCut = process.argv.includes("--requested-cut");
 const noteCut = stopCut ? "stopped-requested" : process.argv.includes("--sleep-cut") ? "sleep" : undefined;
 const unreadable = process.argv.includes("--unreadable-sign-in");
 const workflowCase = process.argv.includes("--workflow-agents"), oldRecords = process.argv.includes("--old-records");
-assert.ok((!workflowCase || (live && !workerCase)) && (!oldRecords || workflowCase),
+const answerFirst = process.argv.includes("--answer-first");
+assert.ok((!workflowCase || (live && !workerCase)) && (!oldRecords || workflowCase) && (!answerFirst || (workflowCase && !oldRecords)),
   "--workflow-agents requires --real-user-manager on an isolated Linux test machine");
 assert.ok(!crash || live, "--manager-crash requires --real-user-manager on an isolated Linux test machine");
 assert.ok(!(noteCut && unreadable) && (crash || (!noteCut && !unreadable)));
@@ -314,7 +316,7 @@ else if (stopCase) process.env.COTAL_SEAT_UNATTENDED_MS = String(stopUnattendedM
 process.env.PATH = [piBinDir, saved.PATH ?? ""].join(delimiter);
 
 /** The run's step in the workflow form. The model holds its answer until `go`, then ends the step as blocked. */
-const runStep = { asked: false, answered: false, go: () => {}, open: Promise.resolve() };
+const runStep = { asked: false, answered: false, told: "", go: () => {}, open: Promise.resolve() };
 if (workflowCase) runStep.open = new Promise<void>((resolve) => { runStep.go = resolve; });
 
 /** A model that answers every request with one short reply, and records the last user text of each. */
@@ -337,6 +339,7 @@ async function startMockModel(): Promise<{ url: string; userTexts: string[]; clo
         : Array.isArray(content) ? content.map((part) => typeof (part as { text?: unknown })?.text === "string" ? (part as { text: string }).text : "").join("\n") : "";
       userTexts.push(text(messages.filter((m) => m.role === "user").at(-1)?.content));
       let answer: Record<string, unknown> = { content: "ack" };
+      if (runStep.answered) runStep.told ||= text(messages.filter((m) => m.role === "tool").at(-1)?.content);
       if (workflowCase && !runStep.answered && JSON.stringify(messages).includes("a run handed you")) {
         runStep.asked = true;
         await runStep.open;
@@ -629,8 +632,18 @@ async function checkWorkflowAgents(args: HostedStart, owner: string, m1: Hosted,
       { refusals: Object.fromEntries(refusals), running: running() });
     await between.manager.stop();
   }
-  const next = second = await startHosted(args);
-  await until(() => held(next).every(Boolean), 30_000);
+  let check = () => {};
+  const checked = new Promise<void>((done) => { check = done; });
+  const next = second = await startHosted(args, answerFirst ? async (kind) => { if (kind === "manager-retained-agent-validation") await checked; } : undefined);
+  if (answerFirst) {
+    await until(() => (next.manager as unknown as { goalWriterComponent: { goalReconcileDone: boolean } }).goalWriterComponent.goalReconcileDone, 30_000);
+    runStep.go();
+    await until(() => runStep.told !== "", 30_000);
+    line("W6 an answer that comes before the take-over is kept by the agent", held(next).every((seat) => seat === undefined) &&
+      runStep.told.includes("still taking over") && runStep.told.includes("The result is kept"), { told: runStep.told.slice(0, 300) });
+    check();
+  }
+  await until(() => held(next).every(Boolean), 60_000);
   line("W3 the next Manager holds both agents with their lifecycle and process", isDeepStrictEqual(held(next), before) && running(), { held: held(next).map(Boolean), running: running() });
   line("W4 each record names the starter the service stores", isDeepStrictEqual(starters(), stored), { recorded: starters() });
   runStep.go();
@@ -843,7 +856,7 @@ if (workerCase) {
   process.exitCode = ok ? 0 : 1;
 } else if (workflowCase) {
   const left = (seatUnits() ?? [...recordedUnits]).filter((unit) => recordedUnits.has(unit));
-  const wanted = oldRecords ? 5 : 4, good = workflowLines.filter(([, ok]) => ok).length;
+  const wanted = oldRecords || answerFirst ? 5 : 4, good = workflowLines.filter(([, ok]) => ok).length;
   if (left.length) console.log(`FAIL ${left.length} seat scopes are still listed after the run`);
   emitSentinel({ passed: good, failed: Math.max(wanted, workflowLines.length) - good });
   process.exit(good === wanted && !fatal && !left.length ? 0 : 1);
