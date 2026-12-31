@@ -8,7 +8,7 @@ import { ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT } from "./artifacts-contract.js"
 import { CHECKED_ENDPOINT_INGRESS } from "./checked-endpoint-contract.js";
 import { lowerCallForbids } from "./call-forbid.js";
 import { observerPermissions } from "./provision-observer-permissions.js";
-import { spacePrefix, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
+import { spacePrefix, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, fanoutDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
 import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, artifactsReadCallerCapabilities, mayFetchArtifacts, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow, pinBaselineSelfLifecycleCapabilities, BASELINE_LIFECYCLE_ENDPOINT, personManagerScope, type EpCapability } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
@@ -551,7 +551,10 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "run-mediator") {
     if (!opts.runMediator) throw new Error("permissionsFor: run-mediator requires opts.runMediator for one run and attempt");
     const g = runMediatorGrants(space, opts.runMediator, pr.connId);
-    return { pub: { allow: g.publish, deny: [pluginChannelProjectionSubject(space)] }, sub: { allow: g.subscribe } };
+    // An auth-service mint keeps the chat-stream delete row, and that row also names the delivery
+    // service's one shared consumer. Deny exactly that subject.
+    const fanout = opts.runMediator.channelPart === "none" ? [`$JS.API.CONSUMER.DELETE.${chatStream(space)}.${fanoutDurable()}`] : [];
+    return { pub: { allow: g.publish, deny: [pluginChannelProjectionSubject(space), ...fanout] }, sub: { allow: g.subscribe } };
   }
   if (profile === "run-operator") {
     if (!opts.runOperator)

@@ -305,7 +305,7 @@ async function renewRunCredentials(
   const opts = { principal: { owner, actor: caller.actor }, lifecycleUid: managerLifecycleUid, expiresInSeconds: deps.standingTtl };
   const runDriver = await mintPublicUserJwt(deps.issuerAuth(), run.driverId, "run-driver", bounded({ ...opts, runDriver: binding }));
   const runMediator = await mintPublicUserJwt(deps.issuerAuth(), run.mediatorId, "run-mediator", bounded({
-    ...opts, runMediator: { ...binding, placement: { instanceId } },
+    ...opts, runMediator: { ...binding, placement: { instanceId }, channelPart: "none" },
   }));
   if (!holdsRunFence(await observe(admission.runId), request))
     throw new EpEnvelopeError("conflict", "manager-service run renewal authority moved before release");
