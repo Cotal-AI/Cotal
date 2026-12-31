@@ -23,6 +23,7 @@ export interface AgentPresenceDeps {
   presence: () => LogicPort["presence"];
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
   endTurn: (...args: Parameters<AgentTurns["endTurn"]>) => void;
+  keepTurn: (...args: Parameters<AgentTurns["keepTurn"]>) => boolean;
 }
 
 /** The presence-write members of a mesh agent, over the agent's own inputs. */
@@ -94,12 +95,15 @@ export class AgentPresence {
   /** `failure` says the turn ending here failed, and why, so its run turns yield `blocked` with it
    *  rather than `done`. Such an end may read `waiting`, for a seat that holds its messages for
    *  another try. `turns` names the run turns that end here, for a status that is written later than
-   *  it was reached: the seat may have been shown others since.
+   *  it was reached: the seat may have been shown others since. `"kept"` says that work the agent
+   *  started goes on and that its harness begins another host turn when it ends: the run turns shown
+   *  stay open for it, unless the turn failed.
    *
    *  Without a connection this rejects after the wait, but the status counts: the endpoint publishes
    *  it when it binds, and the run turns that end here are yielded then. */
-  async setStatus(status: PresenceStatus, activity?: string, failure?: string, turns: readonly string[] = this.shownTurns()): Promise<void> {
+  async setStatus(status: PresenceStatus, activity?: string, failure?: string, turns: readonly string[] | "kept" = this.shownTurns()): Promise<void> {
     if (this.quiesced) return;
+    const ends = turns === "kept" ? this.shownTurns() : turns;
     await this.inOrder(async () => {
     if (this.quiesced) return;
     const away = await this.requireConnected().then(() => undefined, (e: Error) => e);
@@ -118,7 +122,8 @@ export class AgentPresence {
       // hooks set idle), so the automatic `done` yield and the immediate re-poll live here once
       // instead of per connector. `waiting` is not a boundary — a seat blocked on a permission has
       // not finished, and its deadline is what bounds a stuck one.
-      if (prev === "working" && (status === "idle" || failure !== undefined)) this.endRunTurns(turns, failure);
+      if (prev === "working" && (status === "idle" || failure !== undefined))
+        this.endRunTurns(turns === "kept" && failure === undefined ? ends.filter((id) => !this.deps.keepTurn(id)) : ends, failure);
     }
     if (away) throw away;
     });

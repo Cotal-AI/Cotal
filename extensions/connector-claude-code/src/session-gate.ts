@@ -124,6 +124,9 @@ function backgroundOf({ background_tasks: tasks, session_crons: crons }: HookEve
   return crons.every((cron: { recurring?: unknown } | null) => cron?.recurring === true) ? "schedule" : "wake-up";
 }
 
+/** Whether Claude begins another turn by itself when the work this `Stop` reports has ended. */
+export const claudeGoesOn = (ev: HookEvent): boolean => ["command", "task", "wake-up"].includes(backgroundOf(ev));
+
 const BACKGROUND_WORK: Partial<Record<ClaudeBackground, string>> = {
   command: "a background command is running",
   task: "a background task is running",

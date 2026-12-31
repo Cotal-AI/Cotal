@@ -29,6 +29,7 @@ import {
   BRIDGE_RECOVERY_WINDOW_MS,
   isJcodeBusyRefusal,
 } from "./host-support.js";
+import { jcodeTurnEnd } from "./background-work.js";
 import { heldBySession, noteGiven, promptable, steerable, takeForPrompt, unserved } from "./held-messages.js";
 import { createBridgeRecovery } from "./host-recovery.js";
 import { releaseSession, startRun, turnRuns, watchTurnEvents } from "./turn-events.js";
@@ -480,7 +481,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         hostState.driving = false;
         scheduleErrorRetry();
       } else {
-        await agent.setStatus("idle").catch(() => {});
+        await agent.setStatus("idle", undefined, undefined, jcodeTurnEnd(agent, hostState.sessionId)).catch(() => {});
         hostState.driving = false;
         if (hasDriveWork()) void drive();
       }

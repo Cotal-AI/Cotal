@@ -90,7 +90,17 @@ export interface ActiveTurn {
   /** Set when the turn was shown to one conversation of several that share this seat. Only
    *  `endRunTurns` ends it: the seat going idle says nothing of that conversation. */
   endsApart?: true;
+  /** Set when a host turn that showed it is over while work the agent started goes on, so it stays
+   *  open: `ask` until the agent was asked whether it waits for that work, once per turn. */
+  outlived?: "ask" | "asked";
 }
+
+/** What an agent reads once about the run turns that its own work keeps open after a host turn. */
+const outlivedNote = (goalIds: readonly string[]): string => {
+  const one = goalIds.length === 1;
+  return `⏳ Cotal: you ended your turn while work you started was still running in the background, so ${one ? `turn ${goalIds[0]} stays` : `these turns stay: ${goalIds.join(", ")}. They stay`} open for its result.\n`
+    + `(To wait for it, end your turn: you go on when that work has ended. If ${one ? "the turn does" : "a turn does"} not depend on it, call cotal_yield now with status "done"${one ? "" : " and that turn"}.)`;
+};
 
 /** Whether a relayed turn carries an unexpired `ask` or `checkpoint` pause token. */
 export function hasOpenPauseToken(turn: Pick<ActiveTurn, "payload" | "deadlineAt">, now = Date.now()): boolean {
@@ -516,7 +526,9 @@ export class AgentTurns {
     if (this.quiesced) return undefined;
     if (this.config.turnRelay === false && !this.nativeTurnLeaseValid()) return undefined;
     const waiting = this.unshownTurns().filter((turn) => includeManaged || !isManagedParticipantTurn(turn.payload));
-    if (!waiting.length) return undefined;
+    const outlived = [...this.activeTurns.values()].filter((t) => t.outlived === "ask").map((t) => t.goalId);
+    const note = outlived.length > 0 ? outlivedNote(outlived) : undefined;
+    if (!waiting.length) return note === undefined ? undefined : { text: note, goalIds: outlived };
     // A once seat holds its task and nothing else (the manager refuses it any other turn).
     const once = waiting.find((t) => t.once !== undefined);
     if (once !== undefined) return { text: renderOnceTask({ goalId: once.goalId, payload: once.payload, spawner: once.once?.spawner, deadlineAt: once.deadlineAt }), goalIds: [once.goalId], once: true };
@@ -539,7 +551,7 @@ export class AgentTurns {
       `${blocks.join("\n")}\n` +
       `(Do the work now with your own tools. ${asked ? "An ask must be answered through its native route above before ending your host turn. " : ""}` +
       `For ordinary turns, ending your turn yields "done" automatically; call cotal_yield when blocked or handing off an ordinary turn.)`;
-    return { text, goalIds: waiting.map((t) => t.goalId) };
+    return { text: note === undefined ? text : `${text}\n\n${note}`, goalIds: [...waiting.map((t) => t.goalId), ...outlived] };
   }
 
   /** Mark peeked turns as surfaced — the second phase, called once their injection verifiably
@@ -549,6 +561,7 @@ export class AgentTurns {
     if (this.config.turnRelay === false && !this.nativeTurnLeaseValid()) return;
     for (const id of goalIds) {
       const t = this.activeTurns.get(id);
+      if (t?.outlived === "ask") { t.outlived = "asked"; continue; }
       // A sealed once task is not surfaced: its handoff ended unconfirmed and has been reported.
       if (t?.once !== undefined && !confirmOnceHandoff(this.onceUid(), id)) continue;
       if (!t) continue;
@@ -563,6 +576,7 @@ export class AgentTurns {
   unsurfaceTurns(goalIds: readonly string[]): void {
     for (const id of goalIds) {
       const t = this.activeTurns.get(id);
+      if (t?.outlived === "asked") { t.outlived = "ask"; continue; }
       if (t && t.once === undefined) {
         t.surfaced = false;
         t.result = undefined;
@@ -710,6 +724,16 @@ export class AgentTurns {
     if (t.result !== undefined) return;
     t.result = result;
     this.sendResult(t);
+  }
+
+  /** The host turn that a run turn was shown in is over, but work its agent started goes on, and the
+   *  harness begins another host turn when that ends. Keep the run turn open for it. False for a turn
+   *  that has a result, that waits for an answer, or that no manager's own seat holds. */
+  keepTurn(goalId: string): boolean {
+    const t = this.activeTurns.get(goalId);
+    if (!t?.surfaced || t.result !== undefined || hasOpenPauseToken(t) || this.config.turnRelay === false || isManagedParticipantTurn(t.payload)) return false;
+    t.outlived ??= "ask";
+    return true;
   }
 
   /** Yield the result a turn has. It stays with the turn until the manager takes it. A refusal that

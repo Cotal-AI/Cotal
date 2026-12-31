@@ -40,7 +40,7 @@ import { OpenCode2SessionSource, stuckPositionLine, type OpenCode2MessagePage, t
 import { userTexts2 } from "./user-texts.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
 import { OwnerMessages, ownerMessageId, withUserRunOpened } from "./sent-runs.js";
-import { opencode2BackgroundWork } from "./background-work.js";
+import { opencode2BackgroundWork, opencode2TurnEnd } from "./background-work.js";
 import { confirmSessionIdle2, prepareManagedWake } from "./managed-wake.js";
 import { OpenCode2Compaction, afterCompaction, newestCompaction } from "./compaction2.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
@@ -464,7 +464,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   });
   const unboundDeletions = new UnboundDeletions();
   // A session steer in flight may start a turn, so the seat does not read idle until it settles.
-  const idleGate = new IdleGate(() => sessionSteer.inFlight(), (failure) => safeStatus("idle", undefined, failure),
+  const idleGate = new IdleGate(() => sessionSteer.inFlight(),
+    async (failure) => safeStatus("idle", undefined, failure, failure === undefined ? await opencode2TurnEnd(opencodeApi, agent, createdSession) : undefined),
     (status) => (agent.connected ? agent.resetStatus(status).catch(() => {}) : Promise.resolve()));
   const agent = new MeshAgent(config, undefined, {
     commands: {
@@ -547,9 +548,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     return (persona !== undefined || reattaching ? createdSession : sessionID) ?? (await sessionReady);
   }
 
-  const safeStatus = async (status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
+  const safeStatus = async (status: PresenceStatus, activity?: string, failure?: string, turns?: "kept"): Promise<void> => {
     try {
-      await whenConnected(agent, agent.setStatus(status, activity, failure));
+      await whenConnected(agent, agent.setStatus(status, activity, failure, turns));
     } catch {
       /* presence is best-effort — never throw into opencode, same rule as plugin.ts's safeStatus */
     }

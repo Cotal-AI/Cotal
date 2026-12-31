@@ -34,6 +34,7 @@ import type { ClaudeEntry } from "./agui-map.js";
 import { recordCarriedFork } from "./carried.js";
 import { recordPermissionMode, recordSessionState } from "./session-state.js";
 import { watchForInterrupt } from "./interrupt-watch.js";
+import { claudeGoesOn } from "./session-gate.js";
 import { TurnRequests } from "./turn-requests.js";
 
 const STOP_TRANSCRIPT_WAIT_MS = 750;
@@ -261,9 +262,9 @@ function notificationCondition(ev: HookEvent): PresenceCondition | undefined {
 }
 
 /** Presence is advisory — never let a failed publish skip the delivery work around it. */
-const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
+const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string, failure?: string, turns?: "kept"): Promise<void> => {
   try {
-    await agent.setStatus(status, activity, failure);
+    await agent.setStatus(status, activity, failure, turns);
   } catch {
     /* best-effort */
   }
@@ -688,6 +689,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     const completed = turnOpen && event === "Stop" && deps.delivery === false;
     closeTurn(agent, event === "Stop");
     const stoppedAt = Date.now();
+    const steps = event === "Stop" && claudeGoesOn(ev) ? "kept" : undefined;
     const finish = async (position?: string | null): Promise<void> => {
       flushEvents(ev.transcript_path);
       // THE TURN TERMINAL, and it has to be a second call rather than part of the flush. The
@@ -707,7 +709,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       if (position !== null) await closeEvents(stoppedAt, failed, position);
       const condition = failureCondition(ev);
       if (condition) await safeCondition(agent, condition);
-      await safeStatus(agent, "idle", undefined, condition && failureNote(condition));
+      await safeStatus(agent, "idle", undefined, condition && failureNote(condition), steps);
       // Now idle: if ambient channel chatter was held while we were busy, ask the channel to
       // wake one turn so its UserPromptSubmit surfaces the batch. (Ack sites are two: the
       // delivery verdict in onReply, and the focus ingest ack-drop for ambient/mentions a focus
@@ -730,7 +732,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // Nothing awaits this turn end, so a fault in it has no caller to reach. The run is
           // still closed where it was checked, the seat still reads idle and the queue is told.
           if (position !== null) await closeEvents(stoppedAt, undefined, position);
-          await safeStatus(agent, "idle");
+          await safeStatus(agent, "idle", undefined, undefined, steps);
           deps.idle?.();
         }
       }).catch(() => {});

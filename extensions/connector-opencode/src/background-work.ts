@@ -1,4 +1,4 @@
-import type { BackgroundWork } from "@cotal-ai/connector-core";
+import { askBackgroundWork, type BackgroundWork, type MeshAgent } from "@cotal-ai/connector-core";
 import type { OpenCodeApi } from "./opencode2-http.js";
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -29,6 +29,14 @@ export async function opencode2BackgroundWork(api: OpenCodeApi, sessionID: strin
   const own = running.filter((_, i) => belongs[i]);
   if (own.length > 0) return own.some((job) => job?.kind === "shell") ? "command" : "task";
   return belongs.includes(undefined) ? "unknown" : "none";
+}
+
+/** What a turn that ends now means for the run turns it was shown: `kept` when OpenCode 2 begins another by itself, as it
+ *  does when such a shell or subagent ends. */
+export async function opencode2TurnEnd(api: OpenCodeApi, agent: Pick<MeshAgent, "shownTurns">, sessionID: string | undefined): Promise<"kept" | undefined> {
+  if (sessionID === undefined || agent.shownTurns().length === 0) return undefined;
+  const work = await askBackgroundWork(() => opencode2BackgroundWork(api, sessionID));
+  return work === "command" || work === "task" ? "kept" : undefined;
 }
 
 /** OpenCode 1 leaves no command running after a turn. A subagent in the background is another busy session of its server. */
