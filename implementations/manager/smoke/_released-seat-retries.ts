@@ -152,14 +152,14 @@ async function measure(mode: Mode) {
   };
   let claims = 0;
   const seats = { one: { stops: 0, releases: 0, running: true }, two: { stops: 0, releases: 0, running: true } };
-  /** The first stop of "one" fails, and "two" has not exited when its first stop's wait ends. */
+  /** When refused for good, the first stop of "one" fails, and "two" has not exited when its first stop's wait ends. */
   const adopt = (reference: { kind: "pty"; id: string }): AgentHandle => {
     claims++;
     if (mode !== "refused for good" && mode !== "unknown to the service") throw new Error("fixture cannot prove the process is gone");
     const name = requests.at(-1)!.actor as "one" | "two", seat = seats[name];
     return { name, kind: "pty", reference, status: () => seat.running ? "running" : "exited",
       stop: () => {
-        if (++seat.stops > 1) seat.running = false;
+        if (++seat.stops > 1 || mode === "unknown to the service") seat.running = false;
         else if (name === "one") throw new Error("the custodian refused the stop");
       },
       waitForExit: () => seat.running ? new Promise(() => {}) : Promise.resolve(),
@@ -274,12 +274,16 @@ async function measure(mode: Mode) {
       return { counts: [atStart, said, requests.length], claims };
     }
     if (mode === "unknown to the service") manager.bindService(7);
+    const signIn = names.map((name) => agentLifecycleSecretFilePaths(root, space, name, readReleasedSeatReference(root, space, name)!.lifecycleUid));
     const first = manager.reclaimReleasedSeats();
     if (mode === "overlapping valid 200") {
       const overlap = manager.reclaimReleasedSeats();
       assert.equal(overlap, first, "overlapping requests join the active scan");
     }
     await first;
+    if (mode === "unknown to the service")
+      assert.deepEqual(names.map((name, i) => ({ running: seats[name as "one" | "two"].running, record: readSeatRecord(root, space, name) !== undefined, signIn: existsSync(signIn[i].actorToken) && existsSync(signIn[i].sentinelCreds) })),
+        names.map(() => ({ running: true, record: true, signIn: true })), "an agent that the service has no record of keeps running, with its record and its own sign-in files");
     const atStart = requests.length;
     const tick = async (ms: number) => {
       mock.timers.tick(ms);
@@ -292,15 +296,14 @@ async function measure(mode: Mode) {
       if (second === 60) atMinute = requests.length;
     }
     const atTenMinutes = requests.length;
-    for (const name of names) {
+    for (const [i, name] of names.entries()) {
       assert(readSeatRecord(root, space, name), "the seat's record stays");
       assert(readReleasedSeatReference(root, space, name));
-      const paths = agentLifecycleSecretFilePaths(root, space, name, readReleasedSeatReference(root, space, name)!.lifecycleUid);
-      assert(existsSync(paths.actorToken) && existsSync(paths.sentinelCreds), "the agent's own sign-in files stay");
+      assert(existsSync(signIn[i].actorToken) && existsSync(signIn[i].sentinelCreds), "the agent's own sign-in files stay");
     }
     if (mode === "unknown to the service") {
       assert.deepEqual({ seats, prepared, listed: manager.listed().size }, { seats: { one: { stops: 0, releases: 0, running: true }, two: { stops: 0, releases: 0, running: true } }, prepared: [], listed: 0 },
-        "an agent that the service has no record of keeps running and is not retired");
+        "the later checks do not end or retire it either");
       assert.equal(logs.filter((line) => line.includes("the space does not know this agent")).length, 2);
     }
     if (mode === "host 403" || mode === "unreadable 403" || mode === "unknown to the service") {
