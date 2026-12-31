@@ -282,11 +282,14 @@ function unreadLine({ total, history }: Orientation["unread"], inbox: boolean): 
   return `${total - history} new, ${history} history${inbox ? ' (cotal_inbox with discard: "history" clears those from your inbox without showing them)' : ""}`;
 }
 
-/** Render the card as compact, glanceable text — the view the model reads. */
-export function renderOrientation(o: Orientation): string {
+/** Render the card as compact, glanceable text — the view the model reads. `launched` says that a launch
+ *  set this session's capabilities, so the card also names those that would bring it another tool. An
+ *  approval sets them for a conversation that joined by itself. */
+export function renderOrientation(o: Orientation, launched = false): string {
   const fmt = (cs: string[]) => (cs.length ? cs.map((c) => `#${c}`).join(", ") : "—");
   const tools = new Set([...o.tools.core, ...o.tools.more].map((t) => t.name));
   const who = peerLabel(o.identity);
+  const notGranted = launched && o.access.authMode && !o.capabilitiesUnavailable ? ["spawn", "run"].filter((c) => !tools.has(`cotal_${c}`)) : [];
   const aclDiffers =
     !!o.access.partialRead?.length ||
     o.access.readAcl.length !== o.access.read.length ||
@@ -321,6 +324,7 @@ export function renderOrientation(o: Orientation): string {
   lines.push(
     `  • post: ${channelAccessList(o.access.state, o.access.post, o.access.partialPost, "— (read-only; no post channels)")}`,
     `  • capabilities: ${o.capabilitiesUnavailable ? "current grant unavailable" : o.capabilities.length ? o.capabilities.join(", ") : "none beyond defaults"}`,
+    ...(notGranted.length ? [`  • not granted: ${notGranted.map((c) => `${c} (cotal_${c})`).join(", ")} · whoever runs this agent can add ${notGranted.length > 1 ? "them" : "it"} to its persona's capabilities and start it again`] : []),
     ...(o.endpoints.length ? [`  • endpoint commands handed at launch: ${o.endpoints.join(", ")}${endpointAdvice ? ` (${endpointAdvice})` : ""}`] : []),
     "",
     `Tools — core loop: ${o.tools.core.map((t) => t.name).join(", ") || "—"}`,

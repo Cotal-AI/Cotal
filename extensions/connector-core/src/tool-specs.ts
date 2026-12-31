@@ -232,7 +232,7 @@ export async function orientationCard(
   const roster = await agent.readRoster();
   config = currentToolConfig(agent, config);
   const visible: OrientationTool[] = cotalToolSpecs(config, source, env, offered).map((s) => ({ name: s.name, title: s.title }));
-  return renderOrientation(buildOrientation(agent, config, visible, Date.now(), roster, sessionLiveRights(agent) === "unavailable"));
+  return renderOrientation(buildOrientation(agent, config, visible, Date.now(), roster, sessionLiveRights(agent) === "unavailable"), offered === undefined && config.turnRelay !== false);
 }
 
 /** The `cotal_send` success line: where the post went and the next move. It names the channel and
