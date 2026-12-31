@@ -268,6 +268,8 @@ withdraws its relay before returning, so a later yield cannot report that it con
 abandoned turn. A cleanup failure reports both errors without replacing L4025 or L4026 with
 L4000. Withdrawal must finish before the failure returns and can wait until the relay's
 deadline if the manager is unreachable.
+If that attempt of the run ends before it records the failure, the next attempt finds the turn
+withdrawn and fails the step with L4000. The program can catch it.
 
 When the broker goes away under a step of any kind, the step stays where it is. The request that got no
 answer waits until the broker answers again and is made once more. A record that was written before

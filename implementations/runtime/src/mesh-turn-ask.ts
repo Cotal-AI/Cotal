@@ -347,7 +347,7 @@ export class TurnAsk {
         const fact = await result();
         if (fact !== undefined) {
           await this.cancelTimer(primary);
-          return await this.turnOutcome(req, fact, ext, scope, name, uid);
+          return await this.turnOutcome(req, fact, ext, scope, name, uid, ctx.signal);
         }
         if (due || await expired() !== undefined)
           throw new EffectError("L4003", "turn-deadline", `turn(${name}#${uid}) deadline elapsed before a yield`);
@@ -409,9 +409,12 @@ export class TurnAsk {
 
   /** Map a turn goal's terminal onto the effect's contract: `succeeded` carries the TurnResult
    *  (a handoff addressee resolved against the roster — L4005 outside it, L4004 across
-   *  worktrees), `failed` splits on the manager's recorded reason, `cancelled` unwinds. The
-   *  consumed notices are marked HERE, by the goal that carried them, tolerating the re-entry
-   *  conflict (a crash between the terminal and the mark re-marks on resume). */
+   *  worktrees), `failed` splits on the manager's recorded reason. `cancelled` unwinds a branch
+   *  its scope cancelled and fails any other step: only this run withdraws its turn, so an earlier
+   *  attempt gave it up without recording so, and a branch that unwound on it would leave its
+   *  scope waiting for nothing. The consumed notices are marked HERE, by the goal that carried
+   *  them, tolerating the re-entry conflict (a crash between the terminal and the mark re-marks
+   *  on resume). */
   private async turnOutcome(
     req: TurnRequest,
     fact: GoalResultFact,
@@ -419,8 +422,12 @@ export class TurnAsk {
     scope: string,
     name: string,
     uid: string,
+    signal: EffectContext["signal"],
   ): Promise<TurnResultValue> {
-    if (fact.state === "cancelled") throw new Cancelled(`the turn goal for ${name}#${uid} was cancelled`);
+    if (fact.state === "cancelled") {
+      if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
+      throw new Error(`turn(${name}#${uid}) was withdrawn before a yield, by an earlier attempt of this run that gave the turn up`);
+    }
     if (fact.state === "failed") {
       const d = fact.data as { reason?: unknown; error?: unknown; agentDownAt?: unknown } | undefined;
       // The one reasoned failure a relay commits. A dead target has no early terminal of its own
