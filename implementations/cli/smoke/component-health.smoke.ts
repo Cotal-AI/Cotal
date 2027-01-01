@@ -46,6 +46,8 @@ import {
   deliveryBucket,
   endpointRegistrationBarrier,
   epAuthBucket,
+  epClassQueueGroup,
+  epServeFilter,
   mintCreds,
   newIdentity,
   openRecordsBucket,
@@ -485,6 +487,21 @@ async function checkFolderProcessScope(): Promise<void> {
   check("the other space's delivery lease does not grade this folder's live responder",
     delivery?.pid === process.pid && delivery.state === "running" && delivery.detail?.includes("responder state unchecked") === true &&
     delivery.detail.includes(`status --components --space ${SPACE}`), delivery);
+}
+
+/** Managers that take requests from the shared queue and never answer, as computers that lost their
+ *  network do. This folder's own manager is healthy, so status must not report it as silent. */
+async function checkSilentQueueMembers(space: string, address: string): Promise<void> {
+  const nc = await connect({ servers: address });
+  try {
+    const describe = epServeFilter(space, "one", "manager").replace(/>$/, "describe.>");
+    for (let member = 0; member < 200; member++) nc.subscribe(describe, { queue: epClassQueueGroup("manager"), callback: () => {} });
+    await nc.flush();
+    const status = await cliAsync(["status", "--space", space, "--json"], env, openRoot);
+    const manager = (JSON.parse(status.stdout) as { result: StatusResult }).result.stackManager;
+    check("status asks this stack's own manager, so silent members of the shared queue do not count against it",
+      status.status === 0 && manager?.endpoint === "answered", { exit: status.status, manager });
+  } finally { await nc.close(); }
 }
 
 async function checkControllerManagerBrokerScope(space: string, recorded: string, alternate: string): Promise<void> {
@@ -989,6 +1006,7 @@ try {
   check("a healthy open stack needs no delivery daemon and exits zero", openHealth.status === 0 && /delivery\s+not-started.*not used on an open mesh/.test(openText) && /broker\s+serving/.test(openText) && /manager\s+serving/.test(openText), openText);
   managerGuidance(openRoot, true, openSpace, openServer);
   await checkControllerManagerBrokerScope(openSpace, openServer, server);
+  await checkSilentQueueMembers(openSpace, openServer);
   await checkOpenRestartAdvice(openSpace, openServer, openText);
   const openDown = cliIn(openRoot, ["down", "--yes"], 120_000);
   openStack = openDown.status !== 0;

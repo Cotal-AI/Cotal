@@ -944,13 +944,12 @@ async function psFromPresence(v: FlagValues<typeof psFlags>, presentation: Retur
 }
 
 /** What gets `space` a manager that answers. On the root whose `cotal up` started the space, as `ps`
- *  refuses for a static stack: waiting for the `up` that is starting its manager, ending the stack
- *  manager that does not answer, or bare `cotal up`. Anywhere else, `cotal manager start`. */
+ *  refuses for a static stack: waiting for the `up` that is starting its manager, checking the stack
+ *  manager that runs, or bare `cotal up`. Anywhere else, `cotal manager start`. */
 function startManagerNext(root: string | undefined, space: string, named: boolean): { command: string; description: string } {
   const at = named ? ` --space ${space}` : "";
   if (root !== undefined && stackManagerStarting(root, space)) return { command: `cotal ps${at}`, description: "List again once `cotal up` reports the manager started" };
-  const pid = root === undefined ? undefined : runningStackManagerPid(root, space);
-  if (pid !== undefined) return { command: `kill -KILL ${pid}`, description: "End the stack manager that does not answer; bare `cotal up` then starts it again" };
+  if (root !== undefined && runningStackManagerPid(root, space) !== undefined) return { command: `cotal status${at}`, description: "Check whether the stack's own manager answers" };
   const entry = findMesh(space);
   if (root !== undefined && (stackManagerAbsent(root, space, { unanswered: true }) || (entry?.origin === "up" && entry.root === root))) return { command: "cotal up", description: "Start the stack's manager" };
   return { command: `cotal manager start${at}`, description: "Start a manager for this space" };
@@ -1219,13 +1218,14 @@ export function throwScatterFailure(
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the stack's manager is starting, so it has no managed agents to list yet", { target, native, remedy: `run ${psRerun(v, command === "slots")} again once \`cotal up\` reports the manager started` });
     if (stackManagerAbsent(t.root, t.space, { unanswered: scatter.unanswered === true }))
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is running for this space, so it has no managed agents to list", { target, native, remedy: psManagerStartRemedy(t) });
-    const silentPid = scatter.unanswered === true ? runningStackManagerPid(t.root, t.space) : undefined;
-    if (silentPid !== undefined) {
-      recordTelemetryError("the stack Manager did not answer the roster read");
-      const suspended = processStopped(silentPid);
-      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is ${suspended ? "suspended" : "running"} but did not answer, so no agents were listed`, {
+    const localPid = scatter.unanswered === true ? runningStackManagerPid(t.root, t.space) : undefined;
+    if (localPid !== undefined) {
+      const suspended = processStopped(localPid);
+      recordTelemetryError(suspended ? "the stack Manager did not answer the roster read" : "no Manager answered the roster read");
+      // The read waits on the queue every manager of the space shares, so silence alone names no process.
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", suspended ? `this space's stack manager (pid ${localPid}) is suspended but did not answer, so no agents were listed` : "no manager answered, so no agents were listed", {
         target, native,
-        remedy: suspended ? `when ready to resume it, use kill -CONT ${silentPid} and retry the read` : `if it stays unresponsive, end that process with kill -KILL ${silentPid}; then bare \`cotal up\` starts the manager again`,
+        remedy: suspended ? `when ready to resume it, use kill -CONT ${localPid} and retry the read` : `run ${psRerun(v, command === "slots")} again; \`${displayCmd()} status --space ${shellWord(t.space)}\` checks whether the stack's own manager answers`,
       });
     }
   }
