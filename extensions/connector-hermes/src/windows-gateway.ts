@@ -60,7 +60,10 @@ export async function runWindowsGateway(pkgDir: string, env: NodeJS.ProcessEnv, 
 async function awaitReady(agent: ReturnType<typeof startSidecar>["agent"], signal: AbortSignal): Promise<"ready"> {
   const deadline = Date.now() + 90_000;
   while (agent.connectionState !== "ready") {
-    if (Date.now() >= deadline) throw new Error("Hermes did not authenticate its bridge and join the mesh within 90 seconds");
+    if (Date.now() >= deadline) {
+      const issue = agent.connectionIssue;
+      throw new Error(`Hermes did not authenticate its bridge and join the mesh within 90 seconds${issue ? `: ${issue}` : ""}`);
+    }
     await delay(100, undefined, { signal });
   }
   return "ready";
