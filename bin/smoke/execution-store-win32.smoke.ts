@@ -70,7 +70,7 @@ try {
   damaged(loaded, () => check("a damaged module ends a short command before it runs", refused(": dist/loaded.js", "--version")));
   damaged(other, () => {
     check("a short command that doesn't load the damaged module runs", runs("0.2.0"));
-    for (const words of [["daemon", "serve"], ["__daemon-manager", "--space", "demo"], ["__daemon-deliver"], ["up"]])
+    for (const words of [["daemon", "serve"], ["__daemon-manager", "--space", "demo"], ["__daemon-deliver"], ["up"], ["web"], ["history", "--follow"]])
       check(`\`${words.join(" ")}\` stays, so it verifies every file and refuses`, refused("", ...words));
   });
   damaged(join(first.root, "dist", "notes.txt"), () => check("a damaged file that is no module ends every start", refused(": dist/notes.txt", "--version")));
