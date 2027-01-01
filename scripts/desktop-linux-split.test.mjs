@@ -547,6 +547,21 @@ test('the native build keeps the packaging and stages only Windows, and records 
   assert.ok(names.indexOf('Verify macOS window-scoped Dock presence, focus and reopen') > upload && names.indexOf('Verify the cotal command from the macOS disk image') > upload, 'the two disk-image proofs stay in the job that stages');
 });
 
+test('an upload of the built files that fails is sent once more, and the job fails only when that fails too', () => {
+  const steps = stepsOf('native-build'), named = name => steps.find(step => step.name === name), at = name => steps.indexOf(named(name));
+  for (const [first, id] of [['Upload built desktop packages', 'packages'], ['Upload the digest of the built macOS files', 'digest']]) {
+    const one = named(first), two = named(`${first} again`);
+    assert.equal(one.id, id);
+    assert.equal(one['continue-on-error'], true, `${first}: the first failure doesn't end the job`);
+    assert.equal(two['continue-on-error'], undefined, `${first}: the second one does`);
+    assert.equal(two.if, `steps.${id}.outcome == 'failure'`);
+    assert.equal(two.uses, one.uses);
+    assert.deepEqual(two.with, { ...one.with, overwrite: true }, 'the same files under the same name, also where the first try left a part');
+    assert.ok(at(first) < at('Wait before the second upload') && at('Wait before the second upload') < at(`${first} again`));
+    assert.match(named('Wait before the second upload').if, new RegExp(`steps\\.${id}\\.outcome == 'failure'`));
+  }
+});
+
 test('the digest of the macOS files is recorded and uploaded only where an update bundle is built, the same condition that renames it', () => {
   // createUpdaterArtifacts is set only in the release branch of the build step, so the update bundle and its signature
   // exist on a tag build and nowhere else. A pull request, a candidate dispatch and the weekly run build neither.

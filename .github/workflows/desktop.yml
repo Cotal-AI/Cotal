@@ -532,6 +532,8 @@ jobs:
           if ($env:WINDOWS_SIGNING_CONFIG -and (Test-Path -LiteralPath $env:WINDOWS_SIGNING_CONFIG)) { Remove-Item -LiteralPath $env:WINDOWS_SIGNING_CONFIG }
           if ($env:WINDOWS_SIGNING_THUMBPRINT) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:WINDOWS_SIGNING_THUMBPRINT" }
       - name: Upload built desktop packages
+        id: packages
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-validation-${{ runner.os }}-${{ runner.arch }}
@@ -554,6 +556,8 @@ jobs:
           grep -q '\.app\.tar\.gz\.sig$' "$RUNNER_TEMP/digest/desktop-digest.txt"
           cat "$RUNNER_TEMP/digest/desktop-digest.txt"
       - name: Upload the digest of the built macOS files
+        id: digest
+        continue-on-error: true
         if: runner.os == 'macOS' && steps.build.outputs.updater == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -561,6 +565,31 @@ jobs:
           path: ${{ runner.temp }}/digest/desktop-digest.txt
           if-no-files-found: error
           retention-days: 7
+      # Sometimes GitHub doesn't take a file for a minute. A Mac can wait hours for its turn, so the built app gets a second try.
+      - name: Wait before the second upload
+        if: steps.packages.outcome == 'failure' || steps.digest.outcome == 'failure'
+        shell: bash
+        run: |
+          echo "::warning::The upload of the built files failed. They are sent again in two minutes."
+          sleep 120
+      - name: Upload built desktop packages again
+        if: steps.packages.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-validation-${{ runner.os }}-${{ runner.arch }}
+          path: desktop/src-tauri/target/release/bundle/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - name: Upload the digest of the built macOS files again
+        if: steps.digest.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-digest-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/digest/desktop-digest.txt
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
       - name: Verify macOS window-scoped Dock presence, focus and reopen
         if: runner.os == 'macOS'
         run: bash desktop/scripts/check-presence-macos.sh
