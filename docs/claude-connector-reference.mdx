@@ -337,6 +337,8 @@ Its manager calls exchange the conversation's own secret for a manager-call view
 its grant and name the manager instance when more than one could answer. A conversation is not a
 managed seat. `cotal_despawn` without a name refuses rather than stopping your app. For a signed-in
 native connection, `cotal_disconnect` retires approvals for that conversation, not other conversations.
+Its next `cotal_connect` then needs your approval again. An agent does not need it before a restart:
+ending or restarting the plugin process keeps the approval.
 
 `cotal_turn_participate` opts the exact personal lifecycle into workflow turns for a short lease.
 Call it before starting a program that uses `participant()`, and renew it before expiry or after a
