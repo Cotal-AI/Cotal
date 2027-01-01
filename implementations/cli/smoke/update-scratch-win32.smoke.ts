@@ -23,11 +23,12 @@ if (job && target) {
 } else {
   const parent = realpathSync(mkdtempSync(join(tmpdir(), "cotal-scratch-suite-")));
   const day = 24 * 60 * 60_000;
+  const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_")));
   let cells = 0;
   const check = (holds: boolean, name: string): void => { assert.ok(holds, name); cells++; console.log(`  ok ${name}`); };
   /** A process that has a file loaded until `end`. */
   const holder = async (kind: "copy" | "file", path: string): Promise<{ end: () => Promise<void> }> => {
-    const child = spawn(process.execPath, [...process.execArgv, import.meta.filename], { env: { ...process.env, COTAL_SCRATCH_JOB: kind, COTAL_SCRATCH_TARGET: path }, stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
+    const child = spawn(process.execPath, [...process.execArgv, import.meta.filename], { env: { ...childEnv, COTAL_SCRATCH_JOB: kind, COTAL_SCRATCH_TARGET: path }, stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
     await new Promise<void>((loaded, failed) => { child.stdout.once("data", () => loaded()); child.once("exit", code => failed(new Error(`the process ended with ${code}`))); });
     return { end: () => new Promise(done => { child.removeAllListeners("exit"); child.once("exit", () => done()); child.stdin.end(); }) };
   };
