@@ -1033,6 +1033,9 @@ jobs:
           cd desktop/src-tauri/target/release/bundle
           digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
           [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
+      # Docker Hub refuses a pull now and then. What five tries couldn't fetch fails in the step that runs it.
+      - name: Fetch the systems these checks run on
+        run: for image in fedora:41; do for pause in 10 20 40 60 0; do docker pull --quiet "$image" && break; sleep "$pause"; done; done
       - name: Verify installed Linux RPM files and bundled CLI
         run: |
           set -euo pipefail
@@ -1084,6 +1087,9 @@ jobs:
           deb_format=$(dpkg-deb --fsys-tarfile "$deb" | tar -xO --wildcards '*usr/lib/Cotal/package-format')
           echo "deb marker: $deb_format"
           test "$deb_format" = deb
+      # Docker Hub refuses a pull now and then. What five tries couldn't fetch fails in the step that runs it.
+      - name: Fetch the systems these checks run on
+        run: for image in debian:12 fedora:44 ubuntu:24.04; do for pause in 10 20 40 60 0; do docker pull --quiet "$image" && break; sleep "$pause"; done; done
       - name: Verify Linux package repository signatures
         if: runner.os == 'Linux'
         run: |
@@ -1252,6 +1258,9 @@ jobs:
           cd desktop/src-tauri/target/release/bundle
           digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
           [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
+      # Docker Hub refuses a pull now and then. What five tries couldn't fetch fails in the step that runs it.
+      - name: Fetch the systems these checks run on
+        run: for image in fedora:41; do for pause in 10 20 40 60 0; do docker pull --quiet "$image" && break; sleep "$pause"; done; done
       - name: Verify the cotal command from the Linux rpm
         run: |
           set -euo pipefail
