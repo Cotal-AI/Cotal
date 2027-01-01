@@ -192,6 +192,7 @@ function statusView(s: DaemonStatus & { heldAgents: HeldAgents; automaticUpdate?
     ...(s.account?.unread && s.account.unread !== s.account.message ? [{ title: "Saved accounts", blocks: [{ kind: "lines" as const, lines: [s.account.unread] }] }] : []),
     ...(s.account ? (s.account.accounts?.length ? s.account.accounts : [s.account]).map(account => ({ title: `Account computer${account.machineId ? `: ${account.machineId}` : ""}`, blocks: [{ kind: "fields" as const, rows: [["Computer", account.machineId ?? "not registered"], ["Mode", account.mode], ["Host support", account.hostSupport], ["Last registration", account.lastRegistration ?? "none"], ["Desired revision", String(account.desiredRevision ?? "unknown")], ...(account.message ? [["Next", account.message]] : []), ...account.spaces.map((space) => [space.space, `${space.desired ? "desired" : "connected here, not in the account's list"}: ${space.observed}${space.lastRefusal ? ` (${space.lastRefusal})` : ""}${space.custodyRecovery ? "; open the app and choose Move to this account to confirm moving this connection" : ""}${space.machineService === "approval-pending" ? "; machine status service waits for the space owner's approval" : space.machineService ? `; machine status service ${space.machineService}` : ""}`])] as [string, string][] }] })) : []),
     ...(held ? [{ title: "Agents without a Manager (all spaces on this computer)", blocks: [{ kind: "lines" as const, lines: [held] }] }] : []),
+    ...(s.agents ? [] : [{ title: "Agents", blocks: [{ kind: "lines" as const, lines: ["The background service didn't list the running agents. It can be changing to another version. Check again in a few seconds."] }] }]),
     ...(s.agents ?? []).map(inventory => ({ title: `Agents: ${inventory.space}`, blocks: inventory.state === "unreadable"
       ? [{ kind: "lines" as const, lines: [inventory.message] }]
       : inventory.agents.length ? inventory.agents.map(agent => ({ kind: "fields" as const, rows: [["Name", agent.name], ["Application", agent.application], ["Model", agent.model ?? "not pinned"], ["Space", inventory.space], ["Folder", agent.cwd], ["Started", agent.startedAt], ["State", agent.state]] as [string, string][] }))
@@ -249,10 +250,11 @@ async function runningAgentNames(paths: DaemonPaths, home: string | undefined): 
     }
     return undefined;
   }
-  if (!reply.ok) return undefined;
+  // A service that is changing its worker answers without the list. That says nothing about the agents.
+  if (!reply.ok || !reply.result.agents) return undefined;
   const names: string[] = [];
   for (const manager of reply.result.managers ?? []) if (manager.state === "starting") names.push(`Manager for ${manager.space}`);
-  for (const inventory of reply.result.agents ?? []) {
+  for (const inventory of reply.result.agents) {
     if (inventory.state !== "read") return undefined;
     for (const agent of inventory.agents) if (agent.state === "running") names.push(agent.name);
   }
