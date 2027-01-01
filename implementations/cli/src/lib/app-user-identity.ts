@@ -465,7 +465,7 @@ async function provisionRequest(
     const only = record === undefined;
     if (record) {
       if (record.session !== session || record.trust !== trust(target) || record.label !== name)
-        throw new Error("this conversation has a saved identity under different mesh pins or a different name; connect with that name to resume it. Disconnect before choosing another, which gives up the approval the person gave for it");
+        throw new Error("this conversation has a saved identity under different mesh pins or a different name; connect with that mesh and name to resume it. Disconnect before choosing another, which gives up the approval the person gave for it");
       if (!resumed && canonicalJson(record.selection ?? null) !== canonicalJson(selection ?? null))
         throw new Error("this conversation has a saved identity with a different selection; connect with that selection to resume it, then disconnect before choosing another");
       if (!resumed && record.state === "creating" && record.remote?.material && suggestionDiffers(record, expected))
