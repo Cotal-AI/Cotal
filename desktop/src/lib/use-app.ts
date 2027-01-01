@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type RefObject } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type RefObject } from "react";
 import type { App } from "../state/app";
 import type { Operation } from "./operations";
 import { useStore } from "./react";
@@ -19,6 +19,18 @@ export function useSeconds(since: number, every = 1_000): number {
   const [now, setNow] = useState(Date.now);
   useEffect(() => { const timer = setInterval(() => setNow(Date.now()), every); return () => clearInterval(timer); }, [every]);
   return Math.max(0, Math.floor((now - since) / 1_000));
+}
+
+/** The field of a form that opens with the focus in it. The form is drawn first: macOS takes over 100 ms to draw the first field of a window
+ *  that has the focus, and until then the press that opened the form would show nothing. */
+export function useFirstField(): RefObject<HTMLInputElement | null> {
+  const field = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    let drawn: ReturnType<typeof setTimeout> | undefined;
+    const frame = requestAnimationFrame(() => { drawn = setTimeout(() => field.current?.focus()); });
+    return () => { cancelAnimationFrame(frame); clearTimeout(drawn); };
+  }, []);
+  return field;
 }
 
 /** What can take the focus from a control that goes: the page's title and the groups' own. */

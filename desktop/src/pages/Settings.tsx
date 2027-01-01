@@ -11,7 +11,7 @@ import { Switch } from "../components/Switch";
 import { computerName } from "../computer-name";
 import { uncertain } from "../lib/bridge";
 import { useStore } from "../lib/react";
-import { useApp, useOperation } from "../lib/use-app";
+import { useApp, useFirstField, useOperation } from "../lib/use-app";
 import { canonicalProvider, COTAL_CLOUD_IDP, holdsSignIn, hostOf, isCotalCloudIdp, shownAccountLabel, type ComputerAccount } from "../model";
 import { serviceQuestion, serviceRuns, setUpElsewhere, type ServiceAction } from "../service-manage";
 import { accountsHere, accountsUnread } from "../space-rows";
@@ -68,7 +68,7 @@ function ThisComputer() {
 }
 
 function Rename({ name, onClose }: { name: string; onClose: () => void }) {
-  const app = useApp(), [error, setError] = useState("");
+  const app = useApp(), field = useFirstField(), [error, setError] = useState("");
   return (
     <form noValidate className="flex flex-wrap items-start gap-2" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }}
       onSubmit={event => {
@@ -77,7 +77,7 @@ function Rename({ name, onClose }: { name: string; onClose: () => void }) {
         catch (reason) { setError((reason as Error).message); }
       }}>
       <div className="min-w-0 flex-1 basis-56">
-        <Input id="computer-name-input" name="name" defaultValue={name} autoFocus aria-label="Computer name" aria-invalid={error ? true : undefined} aria-describedby="computer-name-error" className="h-7 border-input bg-card" onFocus={event => event.currentTarget.select()} />
+        <Input ref={field} id="computer-name-input" name="name" defaultValue={name} aria-label="Computer name" aria-invalid={error ? true : undefined} aria-describedby="computer-name-error" className="h-7 border-input bg-card" onFocus={event => event.currentTarget.select()} />
         <p id="computer-name-error" role="alert" className="mt-1 text-destructive empty:hidden">{error}</p>
       </div>
       <Button size="sm" type="submit">Save</Button>
@@ -210,7 +210,7 @@ function FullAccess() {
   const button = (label: string, press: () => void, variant: "outline" | "ghost" = "outline") => <Button size="sm" variant={variant} aria-label={`${label}: Full access`} onClick={press}>{label}</Button>;
   return (
     <Group title="Full access" note="With Full access, Claude Code runs commands without asking you. This choice is for agents without a terminal window, and for your account on this computer. Claude Code in a terminal asks by itself.">
-      <Row name="Full access" long title={<span id="full-access" role="status">{title}</span>} operation={operation}
+      <Row name="Full access" long title={<span id="full-access" role="status" className="relative"><span className="sr-only">Full access: </span>{title}</span>} operation={operation}
         actions={!question && <>
           {record && choice !== "allowed" && button("Review and allow", () => void app.fullAccess.ask("allowed"))}
           {record && choice === "allowed" && button("Reset to Not decided", () => void app.fullAccess.reset())}

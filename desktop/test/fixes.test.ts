@@ -279,7 +279,7 @@ test("the end of a change says what was done, what stopped it, what is left, and
   assert.deepEqual(planOutcome(applied(started)), { done: ["Started the background service."], unchecked: false, more: false, yours: [] });
   assert.deepEqual(planOutcome({ steps: [started, { ...lost("acme"), failed: "The space refused it." }], repaired: false, remaining: [lost("acme")] }), { done: ["Started the background service."], failed: "The space refused it.", unchecked: false, more: true, yours: [] }, "what was done before the failure still counts");
   assert.deepEqual(planOutcome({ steps: [started], repaired: false }), { done: ["Started the background service."], unchecked: true, more: false, yours: [] }, "no second look is not the same as nothing left");
-  assert.deepEqual(planOutcome({ ...applied(started), waiting: true }).done, ["Started the background service.", "Some of your spaces are still starting."]);
+  assert.deepEqual(planOutcome({ ...applied(started), waiting: true }).done, ["Started the background service."], "a space that is still starting says so on its own row, and only for as long as it does");
   assert.equal(planOutcome({ steps: [files], repaired: false, remaining: [files] }).failed, "Cotal couldn't change that file.", "also where files were opened");
   assert.deepEqual(planOutcome({ steps: [{ ...unsaved("acme"), changed: "Saved." }], repaired: false, remaining: [unsaved("acme")] }), { done: [], unchecked: false, more: true, yours: [] }, "a change that didn't hold is not called done");
   const started2 = (...spaces: string[]) => step({ step: "spaces", spaces, found: "2 spaces have stopped.", changed: "Started them." });

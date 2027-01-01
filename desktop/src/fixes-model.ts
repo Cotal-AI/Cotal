@@ -237,7 +237,7 @@ export function planOutcome(result: Record<string, unknown>, name = asIs): PlanO
   const remaining = Array.isArray(result.remaining) ? ranSteps(result.remaining) : result.repaired === true ? [] : undefined, left = new Set(remaining?.map(stepKey));
   const stopped = steps.find(step => step.failed), kept = steps.find(step => step.changed && leftAsItWas(step.changed) && (!remaining || left.has(stepKey(step))));
   return {
-    done: [...steps.flatMap(step => step.changed && !left.has(stepKey(step)) && !leftAsItWas(step.changed) ? [step.changed] : []), ...result.waiting === true ? ["Some of your spaces are still starting."] : []],
+    done: steps.flatMap(step => step.changed && !left.has(stepKey(step)) && !leftAsItWas(step.changed) ? [step.changed] : []),
     ...(stopped ? { failed: stepFailure(stopped, name) } : kept ? { failed: kept.changed! } : {}),
     unchecked: remaining === undefined,
     more: remaining?.some(step => step.outcome === "fix") === true,
