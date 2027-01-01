@@ -51,10 +51,15 @@ const shapes: Array<{ name: string; render: () => string }> = [
   },
 ];
 
-for (const brokerVersion of ["2.12.0", "2.14.0", "2.15.1", "3.0.0"]) {
+for (const brokerVersion of ["2.12.0", "2.14.0", "2.15.1", "2.16.0-RC.1", "2.16.2"]) {
   for (const text of [openServerConfig({ brokerVersion, transport: { kind: "plaintext" }, storeDir }), serverConfig(auth, [auth], { brokerVersion, transport: { kind: "plaintext" }, storeDir })]) {
-    assert.equal(text.includes("default_max_consumers: -1"), brokerVersion === "2.15.1" || brokerVersion === "3.0.0");
+    assert.equal(text.includes("default_max_consumers: -1"), brokerVersion.startsWith("2.15") || brokerVersion.startsWith("2.16"));
+    assert.equal(/^feature_flags \{ js_ack_fc_v2: false \}$/m.test(text), brokerVersion.startsWith("2.16"), `${brokerVersion}: only a 2.16 broker is told to keep the acknowledgement subjects`);
   }
+}
+for (const brokerVersion of ["2.17.0", "3.0.0"]) {
+  assert.throws(() => openServerConfig({ brokerVersion, transport: { kind: "plaintext" }, storeDir }), /2\.16 is the newest supported version/);
+  assert.throws(() => serverConfig(auth, [auth], { brokerVersion, transport: { kind: "plaintext" }, storeDir }), /2\.16 is the newest supported version/);
 }
 
 for (const s of shapes) {

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { BROKER_FLOOR, meetsBrokerFloor } from "@cotal-ai/core";
+import { BROKER_FLOOR, brokerAckSubjects, meetsBrokerFloor } from "@cotal-ai/core";
 import { CommandFailure, isBundledDesktopRuntime, isCommandFailure, protectedLocalEntry, resolveOnPath } from "@cotal-ai/workspace";
 
 /** Platform-package prefix the bundled binary ships under. Swapping providers
@@ -103,13 +103,18 @@ async function bundledBinaryPath(): Promise<string> {
   }
 }
 
+const tooNew = (server: NatsServer): boolean => server.version !== null && brokerAckSubjects(server.version) === "unavailable";
+
 /** Why the stack refuses this nats-server, or null. One a launch would refuse as unprotected is named
  *  by that refusal. A server on PATH must report the stack's broker floor or newer, so an old one
- *  never replaces the bundled broker unnoticed. */
+ *  never replaces the bundled broker unnoticed, and no version whose acknowledgement subjects Cotal's
+ *  credentials do not allow. */
 export function natsServerProblem(server: NatsServer): string | null {
   if (server.refused) return server.source === "path" ? `${server.refused.message}; there is no protected bundled nats-server to use instead` : server.refused.message;
-  if (server.source !== "path" || (server.version !== null && meetsBrokerFloor(server.version))) return null;
-  return `the nats-server on PATH at ${server.path} reports ${server.version === null ? "no version" : `version ${server.version}`}, and this stack needs nats-server ${FLOOR} or newer`;
+  if (server.source !== "path") return null;
+  const reports = `the nats-server on PATH at ${server.path} reports ${server.version === null ? "no version" : `version ${server.version}`}`;
+  if (tooNew(server)) return `${reports}, which is newer than this release of Cotal supports: agents could not confirm the messages they receive`;
+  return server.version !== null && meetsBrokerFloor(server.version) ? null : `${reports}, and this stack needs nats-server ${FLOOR} or newer`;
 }
 
 /** The nats-server a broker start runs: {@link findNatsServer}, refusing one {@link natsServerProblem} names. */
@@ -121,7 +126,7 @@ export async function resolveNatsServer(): Promise<NatsServer> {
   if (problem)
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${problem}; nothing was started`, {
       target: { executable: server.path, version: server.version },
-      remedy: `upgrade ${server.path} to nats-server ${FLOOR} or newer, or take it off PATH so cotal uses its bundled nats-server`,
+      remedy: `${tooNew(server) ? "update Cotal" : `upgrade ${server.path} to nats-server ${FLOOR} or newer`}, or take ${tooNew(server) ? server.path : "it"} off PATH so cotal uses its bundled nats-server`,
     });
   return server;
 }
