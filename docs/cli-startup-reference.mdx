@@ -356,7 +356,8 @@ stays the choice: `status` shows why on that line, and `up` and `setup` refuse `
 that fails the rule, with none on PATH, is refused the same way. One
 on PATH must report version 2.12 or newer. An older one, or one that reports no version, refuses
 `DEPENDENCY_UNAVAILABLE` (exit 2) before the broker starts, naming its path and version; upgrade it
-or take it off PATH. When `up` starts the broker, its receipt names the file, where it was found and
+or take it off PATH. One from 2.17 on is refused the same way, because agents could not confirm the
+messages they receive; update Cotal or take it off PATH. When `up` starts the broker, its receipt names the file, where it was found and
 its version on the `Broker executable` line, and `--json` carries them as `result.brokerExecutable`.
 `status` shows the same under This machine, and `setup` refuses the old one the same way. When the
 `nats-server` a detached start on the retained launcher ran exits before it answers, `up` fails

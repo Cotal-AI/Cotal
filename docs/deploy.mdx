@@ -27,7 +27,7 @@ In [Compose](../deploy/docker/compose.yaml), `team-a` uses the legacy `supervise
 
 ## Prepare the external services [#prerequisites]
 
-The example needs Docker, a reachable static-auth broker running nats-server 2.12 or newer, and [broker and model credentials](#credential-flow). For `team-a`, the broker must host the `team-a` space. Set `COTAL_SERVERS` to the address the container can reach, such as a hosted `tls://broker.host:4222` endpoint.
+The example needs Docker, a reachable static-auth broker running [a supported nats-server](run-a-mesh.mdx#the-stack), and [broker and model credentials](#credential-flow). For `team-a`, the broker must host the `team-a` space. Set `COTAL_SERVERS` to the address the container can reach, such as a hosted `tls://broker.host:4222` endpoint.
 
 A local broker binds to loopback by default. To reach it from a container, set `--host` at broker startup and keep authentication enabled. The [host gateway example](../deploy/README.md#quickstart-local) uses `cotal up --host 0.0.0.0` and `nats://host.docker.internal:4222`.
 
