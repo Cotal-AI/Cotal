@@ -48,8 +48,9 @@ cotal ps [--json|--plain] [--wide | --slots] [--on <instance>]
 The process column of an agent kept after an unexpected exit or `cotal sleep --now` says when and why
 it stopped. `cotal status <agent>` says the same. Start the agent again with `cotal wake <name>`.
 
-While a Manager is being replaced, or brings its agents back after a restart, it refuses every request.
-`cotal ps` and `cotal status <agent>` then ask again for up to 15 seconds before they show that refusal.
+While a Manager is being replaced, or brings its agents back after a restart, it can refuse to list its
+agents. `cotal ps` and `cotal status <agent>` then ask again for up to 15 seconds. If it still refuses,
+they show that refusal.
 
 ### Live agent sessions
 

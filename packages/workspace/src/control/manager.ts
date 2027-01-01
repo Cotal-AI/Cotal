@@ -456,7 +456,7 @@ const HANDOVER_PAUSE_MS = 500;
 export const handoverEnd = (): number => performance.now() + HANDOVER_WAIT_MS;
 
 /** A manager that is being replaced or stopped, or that brings its agents back after a restart, refuses
- *  every request before it runs. A read has no effect, so it can be asked again until `waiting` says that
+ *  agent reads before they run. A read has no effect, so it can be asked again until `waiting` says that
  *  nothing is left to wait for. It is not repeated at `end` or later. The last answer is returned either way. */
 export async function pastHandover<T>(end: number, ask: () => Promise<T>, waiting: (answer: T) => boolean): Promise<T> {
   for (;;) {

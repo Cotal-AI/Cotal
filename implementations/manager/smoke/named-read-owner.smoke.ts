@@ -354,7 +354,7 @@ try {
   check("positive control: the same stop with inspect answered stops the seat", controlStop.code === 0 && controlStop.out.includes('"stopped":true'), controlStop);
   const deniedSpawn = await ordinary.agent.spawn("denied-audit", undefined, { agent: "e2e-stub", model: "pinned-denied", cwd: repo, events: false });
   check("class-only spawn remains launched with an explicit permission-refused pin audit", deniedSpawn.ok && String((deniedSpawn.data as { pinAudit?: { error?: string } })?.pinAudit?.error).includes("permission-denied"), deniedSpawn);
-  // A manager that hands over refuses every request before it runs. A read asks again until it is over.
+  // A manager that hands over refuses agent reads before they run. A read asks again until it is over.
   const handingOver = async <T>(attempt: string, endsAfterMs: number | undefined, read: () => Promise<T>) => {
     await m2!.preparePreservation(attempt);
     const prepared = (m2 as unknown as { maintenanceState: string }).maintenanceState === "preserving", at = performance.now(), reading = read();
