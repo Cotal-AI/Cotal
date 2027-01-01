@@ -857,19 +857,19 @@ export function signedInMachineAccounts(dir: string): AuthSpaceCatalogAccount[] 
   });
 }
 
-type AccountMachineMetadata = { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object; processes?: { completeness: string; items: readonly object[] }; computerAssertion?: { spaces: readonly [] }; host?: { machine: string; boot: string } };
+type AccountMachineMetadata = { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object; processes?: { completeness: string; items: readonly object[] }; computerAssertion?: { spaces: readonly [] }; stopAcks?: readonly object[]; host?: { machine: string; boot: string } };
 /** The most bytes the account host reads in one registration. */
 const REGISTRATION_MAX_BYTES = 16384;
 
 /** The registration, small enough for the host. What the account can do without goes first: the end of the
  *  list of agents, then that list, then what shows installations of one machine together, then the message of
- *  each Manager start failure, then those failures, then the Repair answer. */
+ *  each Manager start failure, then those failures, then the Repair answer, then the answers to Stop orders. */
 function registrationBody(metadata: AccountMachineMetadata): { body: string; repairOmitted: boolean } {
   const { processes, ...told } = metadata, { host, ...own } = told, { managerStartFailures, repair, ...rest } = own;
   const brief = managerStartFailures?.map(({ spaceId, code, action }) => ({ spaceId, code, action }));
   const lists = processes ? [processes, ...[48, 32, 16, 8].filter((count) => count < processes.items.length)
     .map((count) => ({ completeness: processes.completeness === "partial" ? "partial" : "truncated", items: processes.items.slice(0, count) }))] : [];
-  const choices: Partial<AccountMachineMetadata>[] = [...lists.map((list) => ({ ...told, processes: list })), told, own, { ...own, managerStartFailures: brief }, { ...rest, repair }, { ...rest, managerStartFailures: brief }, rest];
+  const choices: Partial<AccountMachineMetadata>[] = [...lists.map((list) => ({ ...told, processes: list })), told, own, { ...own, managerStartFailures: brief }, { ...rest, repair }, { ...rest, managerStartFailures: brief }, rest, { ...rest, stopAcks: undefined }];
   const chosen = choices.find((choice) => Buffer.byteLength(JSON.stringify(choice), "utf8") <= REGISTRATION_MAX_BYTES);
   if (!chosen) throw new Error(`invalid computer registration exceeds ${REGISTRATION_MAX_BYTES} bytes`);
   return { body: JSON.stringify(chosen), repairOmitted: repair !== undefined && chosen.repair === undefined };
@@ -878,8 +878,8 @@ function registrationBody(metadata: AccountMachineMetadata): { body: string; rep
 /** Asks the host to take this computer's own key. A host that takes one echoes it. */
 const COMPUTER_KEY_HEADER = "cotal-computer-assertion", COMPUTER_KEY_VERSION = "v1", KEY_STATE_HEADER = "cotal-computer-key";
 
-/** Call only the account-computer routes on the signed-in provider's origin. `proof` goes with a registration: `"ask"` asks
- *  whether the host takes this computer's own key, and a function signs the request with that key. `takesKey` is the host's echo,
+/** Call only the account-computer routes on the signed-in provider's origin. `proof` is a function that signs the request with this
+ *  computer's own key, or `"ask"` in a registration, which asks whether the host takes such a key. `takesKey` is the host's echo,
  *  and `keyState` is its word about the key that signed. */
 export async function requestAccountMachine(opts: {
   dir: string; idpUrl: string; machineId: string; method: "PUT" | "GET";
@@ -902,7 +902,7 @@ export async function requestAccountMachine(opts: {
   // An empty list asks for nothing besides the key.
   const registration = opts.method === "PUT" && !opts.intent ? registrationBody({ ...opts.metadata!, ...(proves ? { computerAssertion: { spaces: [] } } : {}) }) : undefined;
   if (registration && proof) headers[COMPUTER_KEY_HEADER] = COMPUTER_KEY_VERSION;
-  if (registration && proves) headers.dpop = await proof(opts.method, url);
+  if (proves) headers.dpop = await proof(opts.method, url);
   const body = opts.intent ? JSON.stringify({ enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision }) : registration?.body;
   const response = await idpFetch(url, { method: opts.method, headers, redirect: "manual", ...(opts.method === "PUT" ? { body } : {}) }, opts.signal);
   const etag = response.headers.get("etag");

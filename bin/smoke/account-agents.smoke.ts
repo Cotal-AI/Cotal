@@ -42,6 +42,7 @@ const { createHostedManagers, hostedAgentActions } = await import("../daemon/man
 const { hostedProcesses } = await import("../daemon/manager-hosted-ops.js");
 const { processReport } = await import("../daemon/process-report.js");
 const { createServiceConnections } = await import("../daemon/service.js");
+const { AGENT_STOPS_RECORD, lastLook } = await import("../daemon/agent-stops.js");
 const { check, finish } = createSuite();
 
 type Body = Record<string, unknown> & { processes?: { completeness: string; items: Record<string, unknown>[] }; capabilities?: string[]; stopAcks?: { orderId: string; outcome: string }[] };
@@ -139,6 +140,12 @@ class Computer {
   async beat(): Promise<Seen> { this.context.lastHeartbeat = 0; await this.poll(); return puts().at(-1)!; }
   /** The polls until the host has taken the key and the first list. */
   async enroll(): Promise<this> { for (let i = 0; i < 3; i++) await this.poll(); return this; }
+  /** Poll as the service does until the host has the answer to this order. */
+  async answer(orderId: string, ms = 5_000): Promise<string | undefined> {
+    const said = () => puts().at(-1)?.body?.stopAcks?.find(ack => ack.orderId === orderId)?.outcome;
+    for (const end = performance.now() + ms; performance.now() < end; await delay(50)) { await this.poll(); if (said()) return said(); }
+    return undefined;
+  }
 }
 const carriesNothing = ({ body, headers }: Seen) => headers.dpop === undefined && !["processes", "capabilities", "computerAssertion", "stopAcks"].some(key => key in body!);
 
@@ -232,11 +239,114 @@ try {
     check("with a damaged key the computer reports as before, says so once and leaves the file", carriesNothing(without) && own.lines.length === 1 && readFileSync(own.keyFile, "utf8") === "{ damaged", own.lines);
   }
 
+  // Stop.
+  const order = (name: string, more = {}) => ({ orderId: crypto.randomUUID(), spaceId: SPACE_ID, lifecycleUid: `uid_${name}`, startedAt, expiresAt: new Date(Date.now() + 180_000).toISOString(), remainingSeconds: 180, ...more });
+  const offers = (orders: unknown) => { host.put = host.get = orders; };
+  {
+    const own = new Computer("stops"); own.hosts(SPACE, { agents: [agent("writer"), agent("reader"), agent("far", { networkStop: true })] });
+    const early = order("writer");
+    host.word = "not-enrolled"; offers([early]); await own.enroll(); host.word = "enrolled";
+    check("an order that comes before the host's word about the key does nothing", own.stops().length === 0);
+    offers(undefined); await own.beat(); await own.poll();
+    check("once it has that word the computer says that it takes orders", puts().at(-1)!.body!.capabilities?.join() === "agent-stop-v1" && gets().at(-1)!.proof?.good === true, puts().at(-1)!.body);
+
+    const right = order("writer"), before = puts().length;
+    offers([right]); const outcome = await own.answer(right.orderId); await own.beat(); await own.poll(); await own.beat();
+    check("an order stops its agent once, also when every answer brings it again", outcome === "stopped" && JSON.stringify(own.stops()) === JSON.stringify([{ instanceId: "manager-1", id: `${OWNER}.writer`, lifecycleUid: "uid_writer", startedAt }]), { outcome, stops: own.stops() });
+    check("the answer goes with the next poll and with each heartbeat after it", puts().length >= before + 3 && puts().slice(-2).every(({ body }) => body!.stopAcks?.some(ack => ack.orderId === right.orderId && ack.outcome === "stopped")), puts().slice(-2).map(one => one.body!.stopAcks));
+
+    const stopsNow = own.stops().length;
+    const later = order("reader", { startedAt: "2026-12-31T10:00:01.000Z" }), foreign = order("reader", { spaceId: "space-9" }), silent = order("reader", { spaceId: AWAY_ID }), far = order("far");
+    offers([later, foreign, silent, far]);
+    const outcomes = [await own.answer(later.orderId), await own.answer(foreign.orderId), await own.answer(silent.orderId), await own.answer(far.orderId)];
+    check("the same agent with another start is not the one that is meant", outcomes[0] === "not-found", outcomes);
+    check("an order for a space of somebody else is refused", outcomes[1] === "refused", outcomes);
+    check("an order for a space whose Manager doesn't run here says so", outcomes[2] === "manager-not-running", outcomes);
+    check("an agent that only the mesh can stop never gets the local request instead", outcomes[3] === "refused" || outcomes[3] === "not-confirmed", outcomes);
+    check("none of the four stopped anything", own.stops().length === stopsNow, own.stops());
+
+    const bad = [null, "order", { ...order("reader"), orderId: "1" }, { ...order("reader"), lifecycleUid: "a\nb" }, { ...order("reader"), lifecycleUid: "u".repeat(129) }, { ...order("reader"), startedAt: "today" }, ...[0, 601, 1.5, "60", undefined].map(remainingSeconds => order("reader", { remainingSeconds }))];
+    for (const orders of [bad, "orders", { 0: order("reader") }]) { offers(orders); await own.beat(); await own.poll(); }
+    await delay(200);
+    check("an order that can't be read is left alone, and the heartbeat goes on", own.stops().length === stopsNow && puts().at(-1)!.body!.stopAcks?.length === 5, puts().at(-1)!.body!.stopAcks);
+
+    const late = order("reader", { remainingSeconds: 1 });
+    host.wait = 1_200; offers([late]); await own.beat(); host.wait = 0; offers(undefined);
+    check("an order whose time was over when its answer arrived does nothing", own.stops().length === stopsNow && await own.answer(late.orderId, 300) === undefined);
+    const slow = order("reader", { remainingSeconds: 1 });
+    own.says(SPACE, { agents: [agent("reader")], wait: 1_200 }); offers([slow]); await own.poll(); offers(undefined); await delay(1_600);
+    check("nothing is sent when the time ends while the Manager is still looking", own.stops().length === stopsNow, own.stops());
+    own.says(SPACE, { agents: [agent("reader")] });
+
+    const blind = order("reader"); own.unread = true; offers([blind]);
+    const heard = await own.beat(); await own.poll(); own.unread = false; offers(undefined);
+    check("while the computer can't read its own list of spaces the heartbeat goes on and no order runs", !("processes" in heard.body!) && heard.proof?.good === true && own.stops().length === stopsNow);
+
+    // A record that can't be written.
+    const record = join(own.records, AGENT_STOPS_RECORD), kept = readFileSync(record), unsaved = order("reader");
+    check("only this person can read the record of orders", process.platform === "win32" || (statSync(record).mode & 0o777) === 0o600);
+    rmSync(record); mkdirSync(join(record, "in-the-way"), { recursive: true });
+    offers([unsaved]); await own.beat(); await own.poll(); await own.poll();
+    check("an order that can't be saved first does not run, and one line says so", own.stops().length === stopsNow && own.lines.filter(line => line.includes("could not save a Stop order")).length === 1, own.lines);
+    rmSync(record, { recursive: true }); writeFileSync(record, kept, { mode: 0o600 });
+    check("it runs once it can be saved", await own.answer(unsaved.orderId) === "stopped" && own.stops().length === stopsNow + 1);
+    const orders = [early, right, later, foreign, silent, far, late, slow, unsaved], log = own.lines.join("\n");
+    check("the log has the space and the outcome, and nothing that the order said", log.includes(`daemon: the account asked to stop an agent in ${SPACE}: stopped`) && !orders.some(one => log.includes(one.orderId) || log.includes(one.lifecycleUid)) && !log.includes("space-9"), own.lines);
+  }
+  {
+    // An answer that never comes.
+    const own = new Computer("lost"); own.hosts(SPACE, { agents: [agent("writer")], stop: "lost" }); offers(undefined); await own.enroll();
+    const lost = order("writer"); offers([lost]);
+    const outcome = await own.answer(lost.orderId); own.hosts(SPACE, { agents: [agent("writer")] }); await own.beat(); await own.beat(); await delay(200);
+    check("a Stop whose answer is lost is not confirmed, and never sent again", outcome === "not-confirmed" && own.stops().length === 1, { outcome, stops: own.stops() });
+
+    // The service is replaced in between.
+    own.says(SPACE, { agents: [agent("writer")], stop: "held" });
+    const record = join(own.records, AGENT_STOPS_RECORD), filed = () => readFileSync(record, "utf8"), ended = () => own.lines.filter(line => line.includes("asked to stop an agent")).length;
+    const cut = order("writer"); offers([cut]); await own.poll(); await until(() => own.stops().length === 2, 3_000);
+    const old = own.agents; old.pause();
+    own.agents = own.service(); own.context = own.signIn(); own.says(SPACE, { agents: [agent("writer")] });
+    const again = await own.answer(cut.orderId); await own.beat(); await delay(200);
+    check("a service that starts again between the order and its answer says that it isn't confirmed, and sends nothing", again === "not-confirmed" && own.stops().length === 2, { again, stops: own.stops() });
+    const next = order("writer"); offers([next]);
+    const ran = await own.answer(next.orderId), before = filed(), count = ended();
+    own.says(SPACE, { agents: [agent("writer")], released: true }); await until(() => ended() > count, 3_000);
+    check("when the Stop of the replaced service ends, the record stays as the new service wrote it", ran === "stopped" && ended() === count + 1 && filed() === before && before.includes(next.orderId) && own.stops().length === 3, { ran, lines: own.lines, before, after: filed() });
+
+    // The new service did not hold, and the one from before goes on.
+    own.agents.pause(); own.agents = old; old.resume(); own.context = own.signIn();
+    const both = JSON.parse(filed()) as { orders: { orderId: string; outcome?: string }[] }, saved = (id: string) => both.orders.find(one => one.orderId === id)?.outcome;
+    offers([cut, next]); await own.answer(next.orderId); await own.beat(); await delay(200);
+    check("a service that goes on after all saves how its Stop ended, keeps the other one's orders and repeats none", saved(cut.orderId) === "stopped" && saved(next.orderId) === "stopped" && saved(lost.orderId) === "not-confirmed" && own.stops().length === 3, { both, stops: own.stops() });
+    const held = order("writer"), unheard = order("writer");
+    own.says(SPACE, { agents: [agent("writer")], wait: 600 }); offers([held]); await own.poll(); old.pause(); offers([unheard]); await own.poll(); await delay(900);
+    check("from the handover on no Stop leaves and no order is taken", own.stops().length === 3 && filed().includes(held.orderId) && !filed().includes(unheard.orderId), { stops: own.stops(), record: filed() });
+    own.says(SPACE, { agents: [agent("writer")] }); old.resume();
+    check("the order comes again, and then it runs", await own.answer(unheard.orderId) === "stopped" && await own.answer(held.orderId) === "refused" && own.stops().length === 4, own.stops());
+
+    // Nobody knows any more which orders ran.
+    writeFileSync(record, "{ damaged", { mode: 0o600 }); own.lines.length = 0;
+    own.agents = own.service(); own.context = own.signIn();
+    const unsure = order("writer"); offers([unsure]);
+    const answer = await own.answer(unsure.orderId); await own.beat();
+    check("with a damaged record no order runs, each is answered as not confirmed, and the file stays", answer === "not-confirmed" && own.stops().length === 4 && readFileSync(record, "utf8") === "{ damaged" && own.lines.length === 1, { answer, lines: own.lines });
+    offers(undefined);
+  }
+  {
+    // The last look before a request leaves for the mesh.
+    const changed = new Error("changed"), refusing = lastLook(async () => { throw changed; }), passing = lastLook(async () => {});
+    const refused = await refusing.journal.beforeSubmit().then(() => undefined, (error: unknown) => error);
+    await passing.journal.beforeSubmit();
+    check("a last look that refuses keeps the request from leaving and says why", refused === changed && refusing.found() === changed && passing.found() === undefined);
+  }
+
   // The background service's own account computer: a sign-out keeps the key, and a removal ends it.
   {
     seen.length = 0;
     const own = new Computer("service"), lines: string[] = [], managers = createHostedManagers(own.home), reconciler = createAccountReconciler(own.home, createServiceConnections(own.home), managers);
     const agents = serviceAccountAgents(own.home, managers, reconciler, line => { lines.push(line); });
+    const orders: string[] = [], { pause, resume } = agents;
+    Object.assign(agents, { pause() { orders.push("pause"); pause(); }, resume() { orders.push("resume"); resume(); } });
     const computer = createAccountComputer(own.home, "test", reconciler, undefined, undefined, undefined, line => { lines.push(line); }, agents);
     try {
       await computer.start();
@@ -244,12 +354,14 @@ try {
       const key = readFileSync(own.keyFile, "utf8"), { d, x } = (JSON.parse(key) as { jwk: { d: string; x: string } }).jwk;
       const shown = JSON.stringify(computer.status());
       check("the service's status shows neither half of the key", !shown.includes(d) && !shown.includes(x));
+      await computer.pause(); computer.resume();
       computer.signedIn(idpUrl, true);
       await until(() => puts().at(-1)?.proof !== undefined && gets().length > 3, 15_000);
       check("a sign-out keeps the key for the next sign-in", readFileSync(own.keyFile, "utf8") === key);
       host.removed = true;
       check("once the account says that the computer was removed, its key is gone", await until(() => !seenKey(own), 15_000) && lines.length > 0 && !lines.join().includes(d), lines);
     } finally { await computer.close(); await managers.close(); }
+    check("the service gives its orders away at each handover and at its end, and takes them back when it goes on", orders.join() === "pause,resume,pause", orders);
   }
 } finally {
   for (const child of children) child.kill();

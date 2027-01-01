@@ -424,9 +424,9 @@ export function createAccountComputer(home: string, version: string, reconciler:
   return {
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
     async start() { run(); await work; await Promise.all([...tasks]); await reconciler.settled(); if (!vitals && !vitalsError) void sample(); }, intent,
-    async pause() { paused = true; clearTimeout(timer); await watches.stop(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
+    async pause() { paused = true; agents?.pause(); clearTimeout(timer); await watches.stop(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
     retainStopBusy: () => work !== undefined || tasks.size !== 0 || reconciler.queue.busy(),
-    resume() { paused = false; run(); },
+    resume() { paused = false; agents?.resume(); run(); },
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
     vitals: () => vitals,
     repairScope: (key: string) => accountScope(contexts, reconciler, key),
@@ -473,6 +473,6 @@ export function createAccountComputer(home: string, version: string, reconciler:
       if (timer) clearTimeout(timer); state = signedOutState(); notify(); run();
     },
     status: () => computerStatus(state, contexts, reconciler, saved.unread()),
-    async close() { stopped = true; if (timer) clearTimeout(timer); await watches.stop(); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
+    async close() { stopped = true; agents?.pause(); if (timer) clearTimeout(timer); await watches.stop(); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
   };
 }

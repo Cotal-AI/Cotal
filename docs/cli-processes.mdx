@@ -1216,6 +1216,11 @@ are listed. `completeness` is `truncated` when there are more, and `partial` whe
 answer or still takes running agents back. Signing out keeps the key, and removing the computer from
 the account deletes it. With any other host the heartbeat stays as it is without a key. Cotal Cloud
 does not show these agents yet.
+Such a host can also ask for the end of one of these agents. The order names one start of one agent in
+one of the account's spaces. It has a fixed time and runs at most once, over the same route as Stop
+in the desktop app. The heartbeat's `stopAcks` answers with `stopped`, `not-found`,
+`manager-not-running`, `refused`, or `not-confirmed` when the daemon cannot know whether the agent
+was stopped. A host cannot start or wake an agent this way. Cotal Cloud does not offer this yet.
 The heartbeat includes `vitals`: its sampling time, logical CPU count, CPU utilisation over a
 short observation interval, memory bytes, home-volume capacity and the free bytes this account
 can write, and system uptime.
