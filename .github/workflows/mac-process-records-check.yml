@@ -1,0 +1,96 @@
+name: macOS process record checks
+on:
+  push:
+    branches: [lane/mac-process-records-check]
+permissions:
+  contents: read
+jobs:
+  records:
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: pnpm
+      - name: Confirm product and original fixtures
+        run: |
+          test "$(git rev-parse HEAD^)" = 2bfd0e09e157b2666cbef59f6e0f9503dede4e23
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/mac-process-records-check.yml implementations/cli/smoke/mac-records.mjs packages/workspace/smoke/mac-recovery-action.mjs)"
+          test "$(git rev-parse HEAD:implementations/cli/smoke/mac-records.mjs)" = 2831127749d04d2123b3dbbbb6195b342060abb9
+          test "$(git rev-parse HEAD:packages/workspace/smoke/mac-recovery-action.mjs)" = 02491d1f8cc09d249113990b8681e85b1c203864
+          test "$RUNNER_ARCH" = ARM64
+          dest=$(mktemp -d "$RUNNER_TEMP/nats.XXXXXXXX")
+          curl -fsSL https://github.com/nats-io/nats-server/releases/download/v2.12.12/nats-server-v2.12.12-darwin-arm64.tar.gz -o "$dest/server.tgz"
+          echo "19981a9c7234fc1182c913f4590c2feb8704eb67dae0d7682c9aeba3b524cc8f  $dest/server.tgz" | shasum -a 256 -c -
+          tar -xzf "$dest/server.tgz" -C "$dest"
+          echo "$dest/nats-server-v2.12.12-darwin-arm64" >> "$GITHUB_PATH"
+      - run: pnpm install --frozen-lockfile
+      - id: build
+        run: pnpm --filter 'cotal-ai...' build
+      - name: Live owners
+        run: env -i PATH="$PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" TZ=UTC LC_ALL=C node --import tsx implementations/cli/smoke/mac-records.mjs
+      - name: Recovery action
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: env -i PATH="$PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" TZ=UTC LC_ALL=C node packages/workspace/smoke/mac-recovery-action.mjs
+      - name: Installation marker compatibility and positive updater proof
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+          import { join, dirname } from 'node:path';
+          import { tmpdir } from 'node:os';
+          const root = mkdtempSync(join(tmpdir(), 'records-'));
+          process.env.COTAL_HOME = join(root, 'home');
+          process.env.XDG_CONFIG_HOME = join(root, 'config');
+          const w = await import('./packages/workspace/dist/index.js');
+          try {
+            const marker = w.extensionNpmMutationPath(), companion = marker + '.utc';
+            mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
+            const m = w.beginExtensionNpmMutation(); m.markLive(process.pid);
+            const read = path => JSON.parse(readFileSync(path, 'utf8'));
+            const saved = read(companion), live = read(marker);
+            assert.deepEqual(Object.keys(live).sort(), ['intermediary','nonce','operation','owner','ownerStart','phase','pid','start']);
+            assert.equal(saved.pid, live.pid); assert.equal(saved.nonce, live.nonce); assert.ok(saved.darwinStartMs > 0);
+            writeFileSync(marker, JSON.stringify({ ...live, start: 'other local time' }));
+            for (const other of [{ ...saved, nonce: '0'.repeat(24) }, { ...saved, pid: live.pid + 1 }]) {
+              writeFileSync(companion, JSON.stringify({ ...other, darwinStartMs: 1000 }));
+              assert.throws(() => w.assertExtensionPrefixIdle(dirname(marker)), /still running/);
+            }
+            rmSync(companion);
+            assert.throws(() => w.assertExtensionPrefixIdle(dirname(marker)), /still running/);
+            writeFileSync(companion, JSON.stringify({ ...saved, darwinStartMs: saved.darwinStartMs - 1000 }), { mode: 0o600 });
+            w.assertExtensionPrefixIdle(dirname(marker));
+            assert.ok(!existsSync(marker) && !existsSync(companion));
+            const release = w.claimUpdateClosureAccess();
+            try {
+              const owner = w.updateClosureOwner();
+              assert.ok(w.liveUpdateClosureOwner({ owner }));
+              for (const delta of [{ nonce: 'wrong' }, { start: 'wrong' }, { darwinStartMs: 1000 }, { pid: owner.pid + 1 }]) {
+                assert.equal(w.liveUpdateClosureOwner({ owner: { ...owner, ...delta } }), false);
+              }
+              assert.equal(w.liveUpdateClosureOwner({ owner }, () => undefined), false);
+            } finally { release(); }
+            console.log('PASS marker compatibility and updater identity controls');
+          } finally { rmSync(root, { recursive: true, force: true }); }
+          JS
+      - name: Recovery and lock regressions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          pnpm exec tsx packages/core/smoke/advisory-lock-stat.smoke.ts
+          pnpm exec tsx implementations/cli/smoke/update-recovery-retirement.smoke.ts
+      - name: Package and smoke types
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm --filter @cotal-ai/core --filter @cotal-ai/workspace --filter @cotal-ai/cli --no-bail run typecheck
+      - name: Docs and Changesets
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          pnpm check:changeset-consumed
+          pnpm check:docs-voice
+          pnpm check:doc-comments
