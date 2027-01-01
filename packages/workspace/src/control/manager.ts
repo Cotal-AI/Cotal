@@ -444,6 +444,36 @@ export interface ManagerPin {
   signal?: AbortSignal;
   /** The connection this request shares with others of the same sign-in. Whoever made it closes it. */
   connection?: SharedConnection;
+  /** For a read only: until this moment ({@link handoverEnd}), ask again while the manager hands over. */
+  pastHandover?: number;
+}
+
+/** How long a read waits for a manager that hands over, and the pause between two asks. */
+const HANDOVER_WAIT_MS = 15_000;
+const HANDOVER_PAUSE_MS = 500;
+
+/** The moment at which a command stops waiting for managers that hand over. Its reads share one. */
+export const handoverEnd = (): number => performance.now() + HANDOVER_WAIT_MS;
+
+/** A manager that is being replaced or stopped, or that brings its agents back after a restart, refuses
+ *  every request before it runs. A read has no effect, so it can be asked again until `waiting` says that
+ *  nothing is left to wait for, or until `end`. The last answer is returned either way. */
+export async function pastHandover<T>(end: number, ask: () => Promise<T>, waiting: (answer: T) => boolean): Promise<T> {
+  for (;;) {
+    const answer = await ask();
+    if (!waiting(answer) || performance.now() >= end) return answer;
+    await new Promise((resolve) => setTimeout(resolve, HANDOVER_PAUSE_MS));
+  }
+}
+
+/** Says of each round of answers in one wait whether a manager that refused because it hands over has
+ *  still not answered otherwise. Silence after that refusal is the time between the two managers. */
+export function handingOver(): (instances: readonly ScatterInstanceReply[]) => boolean {
+  const held = new Set<string>();
+  return (instances) => {
+    for (const slot of instances) if (slot.reachable && slot.code === "unavailable") held.add(slot.instanceId);
+    return [...held].some((id) => !instances.some((slot) => slot.instanceId === id && slot.reachable && slot.code !== "unavailable"));
+  };
 }
 
 /** Render an ep-rail failure for the operator. Three outcomes, told apart by core's markers and never
@@ -539,7 +569,16 @@ export async function askManager(
 ): Promise<ManagerReply> {
   const who = controlCaller(auth);
   if ("refusal" in who) return { ok: false, error: who.refusal };
-  return askManagerEp(client, space, server, op, args, { ...auth, epCaller: who.caller }, reach, timeoutMs, pin);
+  const ask = () => askManagerEp(client, space, server, op, args, { ...auth, epCaller: who.caller }, reach, timeoutMs, pin);
+  if (pin?.pastHandover === undefined) return ask();
+  let held = false;
+  return pastHandover(pin.pastHandover, ask, (reply) => {
+    if (reply.ok) return false;
+    const refused = reply.answered === true && reply.code === "unavailable" && reply.outcome === "not-executed";
+    held ||= refused;
+    // Silence after that refusal is the time between the two managers.
+    return refused || held && reply.unanswered === true;
+  });
 }
 
 /** What the caller established about a silent instance's LIVENESS, as opposed to its answer. Kept
@@ -946,11 +985,14 @@ export async function scatterManager(
   auth: ControlAuth = {},
   spaceAuth?: SpaceAuth,
   timeoutMs?: number,
-  opts: { reportHosts?: boolean } = {},
+  opts: { reportHosts?: boolean; pastHandover?: number } = {},
 ): Promise<ScatterReply> {
   const who = controlCaller(auth);
   if ("refusal" in who) return { ok: false, error: who.refusal };
-  return askManagerScatterEp(client, space, server, op, { ...auth, epCaller: who.caller }, spaceAuth, timeoutMs, opts.reportHosts === true);
+  const ask = () => askManagerScatterEp(client, space, server, op, { ...auth, epCaller: who.caller }, spaceAuth, timeoutMs, opts.reportHosts === true);
+  if (opts.pastHandover === undefined) return ask();
+  const held = handingOver();
+  return pastHandover(opts.pastHandover, ask, (reply) => reply.ok ? held(reply.instances) : (reply.unanswered === true || reply.noLiveManager === true) && held([]));
 }
 
 /** Name the local project only when this machine started the stack at the broker we asked. */

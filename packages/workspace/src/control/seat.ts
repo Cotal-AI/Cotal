@@ -7,7 +7,7 @@ import { MANAGER_MACHINE_ID } from "../machine-identity.js";
 import { DEFAULT_MANAGER_NAME } from "../manager-name.js";
 import { CommandFailure, isCommandFailure } from "../output.js";
 import { codeSpan } from "../text-wrap.js";
-import { askManager, scatterManager, readFailure, type ControlClient, type ManagerPin, type ManagerReply, type ScatterReply, type ScatterInstanceReply } from "./manager.js";
+import { askManager, scatterManager, handingOver, handoverEnd, pastHandover, readFailure, type ControlClient, type ManagerPin, type ManagerReply, type ScatterReply, type ScatterInstanceReply } from "./manager.js";
 import { presenceSeat } from "./seat-presence.js";
 
 /** The exchange's refusal of an unpinned manager-caller selection while several of the caller's own
@@ -142,17 +142,22 @@ export async function locateSeat(
     // which seats it runs, as `ps` reads them. A manager whose read fails has not answered for itself.
     const managers = await refusedManagers(client, e, v);
     if (!managers) throw e;
-    let space: string | undefined;
-    const instances: ScatterInstanceReply[] = [];
-    for (const manager of managers) {
-      try {
-        const asked = await askYourManagers(client, v, "ps", [manager]);
-        space ??= asked.space;
-        instances.push(...asked.instances);
-      } catch (error) {
-        instances.push({ instanceId: manager.instanceId, reachable: true, error: error instanceof Error ? error.message : String(error) });
+    const look = async () => {
+      let space: string | undefined;
+      const instances: ScatterInstanceReply[] = [];
+      for (const manager of managers) {
+        try {
+          const asked = await askYourManagers(client, v, "ps", [manager]);
+          space ??= asked.space;
+          instances.push(...asked.instances);
+        } catch (error) {
+          instances.push({ instanceId: manager.instanceId, reachable: true, error: error instanceof Error ? error.message : String(error) });
+        }
       }
-    }
+      return { space, instances };
+    };
+    const held = handingOver();
+    const { space, instances } = await pastHandover(handoverEnd(), look, (seen) => locateSeatIn(seen.instances, name).kind === "unknown" && held(seen.instances));
     const loc = locateSeatIn(instances, name);
     if (loc.kind === "pin" && opts.includeAsleep) {
       const rows = instances.find((instance) => instance.instanceId === loc.instanceId)!.data as { name: string; id: string; lifecycleUid: string }[];
@@ -188,7 +193,10 @@ export async function locateSeat(
     }
     if (error.code !== "TARGET_NOT_FOUND") throw error;
   }
-  const census = await scatterManager(client, probe.space, probe.server, "ps", probe.auth, probe.spaceAuth);
+  // An agent that one manager has is not kept waiting for another manager that hands over.
+  const held = handingOver();
+  const census = await pastHandover(handoverEnd(), () => scatterManager(client, probe.space, probe.server, "ps", probe.auth, probe.spaceAuth), (seen) =>
+    seen.ok ? locateSeatIn(seen.instances, name).kind === "unknown" && held(seen.instances) : (seen.unanswered === true || seen.noLiveManager === true) && held([]));
   if (!census.ok && census.noLiveManager) return { kind: "no-manager", space: probe.space, server: probe.server, native: { code: census.code, detail: census.error } };
   if (!census.ok) throw readFailure(census, { space: probe.space, scope: "all-managers" });
   const loc = locateSeatIn(census.instances, name);
@@ -313,8 +321,9 @@ export async function refusedManagers(client: ControlClient, e: unknown, v: Conn
  *  slots of a class scatter: the rows of one that answered, the refusal of one that answered with an
  *  error, and as silent one that did not answer or whose view was refused. The host its presence
  *  reports is kept for display. A read the broker refused before any manager saw it is thrown,
- *  because every view of the same grant is refused the same way. */
-export async function askYourManagers(client: ControlClient, v: ConnectFlags, command: "ps" | "slots", managers: readonly ManagerCandidate[]): Promise<{ space?: string; mode?: string; instances: ScatterInstanceReply[] }> {
+ *  because every view of the same grant is refused the same way. `end` is {@link ManagerPin.pastHandover}
+ *  for all of them together. */
+export async function askYourManagers(client: ControlClient, v: ConnectFlags, command: "ps" | "slots", managers: readonly ManagerCandidate[], end?: number): Promise<{ space?: string; mode?: string; instances: ScatterInstanceReply[] }> {
   let space: string | undefined, mode: string | undefined;
   const instances: ScatterInstanceReply[] = [];
   for (const { instanceId, host } of managers) {
@@ -328,7 +337,7 @@ export async function askYourManagers(client: ControlClient, v: ConnectFlags, co
     }
     space ??= t.space;
     mode ??= t.mode;
-    const reply = await askManager(client, t.space, t.server, command, undefined, t.auth, "owner", undefined, { instanceId });
+    const reply = await askManager(client, t.space, t.server, command, undefined, t.auth, "owner", undefined, { instanceId, pastHandover: end });
     if (reply.ok) instances.push({ instanceId, reachable: true, data: reply.data, ...(host ? { reportedHost: host } : {}) });
     else if (reply.answered) instances.push({ instanceId, reachable: true, error: reply.error ?? "the manager refused the read", ...(reply.code ? { code: reply.code } : {}) });
     else if (reply.unanswered) instances.push({ instanceId, reachable: false });

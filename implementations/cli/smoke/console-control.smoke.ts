@@ -167,7 +167,7 @@ try {
   await m2.preparePreservation("console-ps-error-repro");
   m = s.mark();
   await s.command("ps");
-  const surfacedManagerError = await s.waitFor(/manager is in preserving mode; new lifecycle\/control work is fenced/, 30_000, m);
+  const surfacedManagerError = await s.waitFor(/manager is in preserving mode: it is being replaced or stopped/, 30_000, m);
   const managerErrorNotice = clean(s.out.slice(m));
   check(":ps surfaces a reachable manager's real error instead of saying it gave no answer",
     surfacedManagerError && !managerErrorNotice.includes("gave no answer"), managerErrorNotice.slice(-500));

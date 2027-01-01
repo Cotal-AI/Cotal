@@ -1111,10 +1111,10 @@ export class Manager {
   }
 
   protected maintenanceError(): string {
-    if (this.leaseStopping) return "manager is stopping; new lifecycle/control work is fenced";
+    if (this.leaseStopping) return "manager is stopping and takes no new requests";
     if (this.serviceAdmissionHeld) return this.serviceAdmissionHeld;
-    if (this.resumeRequired) return `manager is waiting for resume attempt ${this.config.resumeAttemptId}; ordinary lifecycle/control work is fenced`;
-    return `manager is in ${this.maintenanceState} mode; new lifecycle/control work is fenced`;
+    if (this.resumeRequired) return `manager is waiting for resume attempt ${this.config.resumeAttemptId}: it is bringing its agents back after a restart, and takes no new requests until that is done`;
+    return `manager is in ${this.maintenanceState} mode: it is being replaced or stopped, and takes no new requests until that is done`;
   }
 
   /** {@link Preservation.preparePreservation}. */

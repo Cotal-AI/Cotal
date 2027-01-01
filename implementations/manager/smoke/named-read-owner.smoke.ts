@@ -195,7 +195,7 @@ try {
   check("generic CLI unpinned attach reaches the holding manager", cliAttach.code === 0 && cliAttach.out.includes(iid1), cliAttach);
   const cliAbsent = await cli("inspect", { args: JSON.stringify({ name: "absent" }) });
   check("generic CLI absent name is TARGET_NOT_FOUND without a manager read", cliAbsent.code !== 0 && cliAbsent.err.includes("TARGET_NOT_FOUND"), cliAbsent);
-  const cliAgent = async (command: "agentStatus" | "stop" | "input" | "attachSeat", name: string, stale = false, on?: string) => {
+  const cliAgent = async (command: "agentStatus" | "stop" | "input" | "attachSeat" | "ps", name: string, stale = false, on?: string) => {
     const module = pathToFileURL(resolve(here, "../../cli/dist/commands/agents.js")).href;
     const workspace = pathToFileURL(resolve(repo, "packages/workspace/dist/index.js")).href;
     const cliControlModule = pathToFileURL(resolve(here, "../../cli/dist/lib/control.js")).href;
@@ -205,7 +205,7 @@ try {
       ${stale ? `const { cliControl } = await import(${JSON.stringify(cliControlModule)});
         const readRoster = cliControl.roster;
         cliControl.roster = async flags => (await readRoster(flags)).map(p => p.card.name === "second" ? { ...p, lifecycleUid: "z".repeat(26) } : p);` : ""}
-      try { ${command === "attachSeat" ? `const verdict = await run(${JSON.stringify({ space, name })}, { reconnect: false, onRefusal: "exit" }); console.log(JSON.stringify(verdict));` : `await run(${JSON.stringify({ positionals: [name], values })});`} }
+      try { ${command === "attachSeat" ? `const verdict = await run(${JSON.stringify({ space, name })}, { reconnect: false, onRefusal: "exit" }); console.log(JSON.stringify(verdict));` : `await run(${JSON.stringify({ positionals: command === "ps" ? [] : [name], values })});`} }
       catch (error) { if (!isCommandFailure(error)) throw error; console.log(JSON.stringify(failureEnvelope(${JSON.stringify(command)}, error))); process.exitCode = exitCode(error.outcome, error.code); }`;
     const child = spawn(process.execPath, ["--input-type=module", "-e", script], { cwd: repo, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
     let out = "", err = "";
@@ -354,6 +354,33 @@ try {
   check("positive control: the same stop with inspect answered stops the seat", controlStop.code === 0 && controlStop.out.includes('"stopped":true'), controlStop);
   const deniedSpawn = await ordinary.agent.spawn("denied-audit", undefined, { agent: "e2e-stub", model: "pinned-denied", cwd: repo, events: false });
   check("class-only spawn remains launched with an explicit permission-refused pin audit", deniedSpawn.ok && String((deniedSpawn.data as { pinAudit?: { error?: string } })?.pinAudit?.error).includes("permission-denied"), deniedSpawn);
+  // A manager that hands over refuses every request before it runs. A read asks again until it is over.
+  const handingOver = async <T>(attempt: string, endsAfterMs: number | undefined, read: () => Promise<T>) => {
+    await m2!.preparePreservation(attempt);
+    const prepared = (m2 as unknown as { maintenanceState: string }).maintenanceState === "preserving", at = performance.now(), reading = read();
+    if (endsAfterMs !== undefined) { await wait(endsAfterMs); await m2!.abortPreservation(attempt); }
+    const result = await reading, tookMs = performance.now() - at;
+    if (endsAfterMs === undefined) await m2!.abortPreservation(attempt);
+    return { prepared, result, tookMs };
+  };
+  const listed = await handingOver("read-list", 6_000, () => cliAgent("ps", ""));
+  check("actual CLI ps waits for a manager that hands over and then lists every agent",
+    listed.prepared && listed.result.code === 0 && listed.tookMs >= 6_000 && ["first", "second"].every(name => listed.result.out.includes(`"name":"${name}"`)) && listed.result.out.includes('"completeness":"complete"'), listed);
+  const named = await handingOver("read-status", 6_000, () => cliAgent("agentStatus", "second"));
+  check("actual CLI named status waits for it too", named.prepared && named.result.code === 0 && named.tookMs >= 6_000 && named.result.out.includes('"name":"second"'), named);
+  const kept = await handingOver("read-refused", undefined, () => cliAgent("agentStatus", "second"));
+  check("a handover that does not end is reported after the wait, in words that say what happens",
+    kept.prepared && kept.result.code === 2 && kept.tookMs >= 15_000 && kept.tookMs < 45_000 && kept.result.out.includes("TARGET_UNAVAILABLE") && kept.result.out.includes("it is being replaced or stopped, and takes no new requests until that is done"), kept);
+  const served = await cliAgent("agentStatus", "second");
+  check("positive control: after the handover was given up the same read answers at once", served.code === 0 && served.out.includes('"name":"second"'), served);
+  // No peer shows these agents, so only their managers can say where they are. A stop looks here first.
+  const unseen = { ...client, roster: async () => [] };
+  const beside = await handingOver("locate-other", undefined, () => locateSeat(unseen, ctx, "first", { onRefusal: "throw" }));
+  check("an agent on the other manager is located without waiting for the one that hands over",
+    beside.prepared && beside.result.kind === "pin" && beside.result.instanceId === iid1 && beside.tookMs < 10_000, beside);
+  const held = await handingOver("locate-held", 6_000, () => locateSeat(unseen, ctx, "second", { onRefusal: "throw" }));
+  check("an agent on the one that hands over is located once it serves again",
+    held.prepared && held.result.kind === "pin" && held.result.instanceId === iid2 && held.tookMs >= 6_000, held);
   // Stop only the owned manager's serving connection while its real seat continues publishing.
   (m1 as unknown as Priv).leaseStopping = true;
   await (m1 as unknown as Priv).servePlane.serviceServe.nc.close();
