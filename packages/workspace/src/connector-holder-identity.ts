@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { processStartToken } from "./advisory-lock.js";
+import { macStartEvidence, processStartMatches, processStartToken } from "@cotal-ai/core";
 import { probeLiveness } from "./liveness.js";
 import { nativeWin32CreationToken, readWindowsBinding, windowsHolderEvidence } from "./win32-process.js";
 
@@ -8,7 +8,7 @@ export interface ConnectorHolder {
   v: 1;
   manager: string;
   agent: string;
-  custody?: { pid: number; start: string; boot: string };
+  custody?: { pid: number; start: string; boot: string; darwinStartMs?: number };
   /** The connector copy the holding process loaded from. Older holders omit it and keep every copy in their set. */
   root?: string;
 }
@@ -43,7 +43,12 @@ export function bootIdentity(): string | undefined {
   return value;
 }
 
-export function holderStart(pid: number): string | undefined {
+export function holderCustody(pid: number): ConnectorHolder["custody"] {
+  const boot = bootIdentity(), start = holderStart(pid);
+  return boot && start ? { pid, start, boot, ...macStartEvidence(pid) } : undefined;
+}
+
+function holderStart(pid: number): string | undefined {
   if (process.platform !== "win32") return processStartToken(pid);
   try { return nativeWin32CreationToken(pid); }
   catch { return undefined; }
@@ -61,7 +66,6 @@ export function holderDead(holder: ConnectorHolder): boolean {
   }
   const boot = bootIdentity()?.toLowerCase();
   const storedBoot = c.boot.toLowerCase();
-  const start = processStartToken(c.pid);
   return (boot !== undefined && boot !== storedBoot) || probeLiveness(c.pid) === "dead" ||
-    (boot === storedBoot && start !== undefined && start !== c.start);
+    (boot === storedBoot && processStartMatches(c.pid, c.start, c.darwinStartMs) === false);
 }

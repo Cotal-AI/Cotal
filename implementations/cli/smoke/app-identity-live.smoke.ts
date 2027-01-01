@@ -336,7 +336,8 @@ try {
   // record's host still reads as gone.
   const e = await run(["provision"], { space: SPACE, name: "claude_e", session: "session-e" });
   const heldE = record(e.reply.retire.dir);
-  writeFileSync(join(heldE.dir, "identity.json"), JSON.stringify({ ...heldE, dir: undefined, owner: process.pid, ownerStart: "a process before the reboot" }), { mode: 0o600 });
+  const reused = { ...heldE, dir: undefined, owner: process.pid, ownerStart: "a process before the reboot", ...(process.platform === "darwin" ? { darwinStartMs: 1000 } : {}) };
+  writeFileSync(join(heldE.dir, "identity.json"), JSON.stringify(reused), { mode: 0o600 });
   const f = await run(["provision"], { space: SPACE, name: "claude_f", session: "session-e" });
   check("a later provision retires an identity whose host pid now runs another process", f.code === 0 && !existsSync(heldE.dir), f.out);
   check("  with its broker footprint and gate", await footprintGone(heldE) && (await gateLive(heldE.lifecycleUid)) === false);

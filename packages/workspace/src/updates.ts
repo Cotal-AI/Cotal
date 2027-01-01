@@ -64,7 +64,7 @@ export interface UpdateRecovery {
   readonly target: string;
   readonly installed: string;
   readonly phase: "replacing" | "restoring" | "verified-ready" | "paused";
-  readonly owner?: { readonly pid: number; readonly start: string; readonly nonce: string };
+  readonly owner?: { readonly pid: number; readonly start: string; readonly nonce: string; readonly darwinStartMs?: number };
   readonly preparedRestart?: boolean;
   /** Admission from the verified staged target, consumed only under the live parent capability. */
   readonly admission?: UpdateAdmission;

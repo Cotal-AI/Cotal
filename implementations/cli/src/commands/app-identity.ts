@@ -15,11 +15,13 @@ import {
   isConversationBaseline,
   isReachable,
   loadAgentFile,
+  macStartEvidence,
   mintCreds,
   mintLifecycleUid,
   mkSecretDir,
   newIdentity,
   patternInAllow,
+  processStartMatches,
   processStartToken,
   provisionAgent,
   readPluginChannelSpaceState,
@@ -98,6 +100,7 @@ interface IdentityRecord {
   owner: number;
   /** The owner's process start token, so a pid reused after a reboot is not read as the owner. */
   ownerStart?: string;
+  darwinStartMs?: number;
   session?: string;
   alias?: string;
 }
@@ -295,8 +298,10 @@ async function provisionLocalLocked(t: MeshTarget, name: string, session: string
   };
   const dir = mkdtempSync(join(recordRoot(), CRED_DIR_PREFIX));
   // Written before anything reaches the broker, so a provision killed partway still leaves a record.
-  const ownerStart = processStartToken(process.ppid);
-  const record: IdentityRecord = { space: t.space, id: identity.id, lifecycleUid, owner: process.ppid, ...(ownerStart === undefined ? {} : { ownerStart }), session, alias: name };
+  const owner = process.ppid;
+  const record: IdentityRecord = {
+    space: t.space, id: identity.id, lifecycleUid, owner, ownerStart: processStartToken(owner), ...macStartEvidence(owner), session, alias: name,
+  };
   writeFileSync(join(dir, RECORD), JSON.stringify(record), { mode: 0o600 });
   const reply = { ok: true as const, env, retire: { dir }, grant: { ...grant, allowPublish } };
   if (!t.auth) return reply;
@@ -405,8 +410,7 @@ async function retireOrphans(): Promise<Set<string>> {
  *  and its directory is kept. */
 function ownerAlive(record: IdentityRecord): boolean {
   if (!alive(record.owner)) return false;
-  const start = record.ownerStart === undefined ? undefined : processStartToken(record.owner);
-  return start === undefined || start === record.ownerStart;
+  return processStartMatches(record.owner, record.ownerStart, record.darwinStartMs) !== false;
 }
 
 /** Whether `pid` names a running process. */

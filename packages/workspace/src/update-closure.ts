@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, rmSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { writeSecretFileAtomic } from "@cotal-ai/core";
+import { macStartEvidence, processStartMatches, writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
 import { readUpdateRecovery, UPDATE_RECOVERY_LIMIT, type UpdateRecovery } from "./updates.js";
 import { acquireLock, inspectLock, processStartToken, WaitBudget, type HeldLock } from "./advisory-lock.js";
@@ -40,10 +40,7 @@ function abandonedForeignUpdate(record: UpdateRecovery): boolean {
     if (process.platform !== "linux" && process.platform !== "darwin") return false;
     const owner = record.owner;
     if (!owner?.start || !owner.nonce || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false;
-    if (probeLiveness(owner.pid) !== "dead") {
-      const start = processStartToken(owner.pid);
-      if (!start || start === owner.start) return false;
-    }
+    if (probeLiveness(owner.pid) !== "dead" && processStartMatches(owner.pid, owner.start, owner.darwinStartMs) !== false) return false;
     protectedLocalDirectory(homeCotalDir());
     const bytes = readLocalRecordSource(join(homeCotalDir(), "update-recovery.json"), UPDATE_RECOVERY_LIMIT, true);
     return !!bytes && JSON.stringify(JSON.parse(bytes.toString("utf8"))) === JSON.stringify(record) && foreignUpdateInstallation(record);
@@ -255,10 +252,10 @@ function referenceClosure(): () => void {
 }
 
 /** Identity persisted in the existing recovery record before replacement. */
-export function updateClosureOwner(): { pid: number; start: string; nonce: string } {
+export function updateClosureOwner(): NonNullable<UpdateRecovery["owner"]> {
   if (!held) throw new Error("this process does not own the update closure transaction");
   process.env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
-  return { pid: process.pid, start: ownerStart(process.pid) ?? "", nonce: held.nonce };
+  return { pid: process.pid, start: ownerStart(process.pid) ?? "", nonce: held.nonce, ...macStartEvidence(process.pid) };
 }
 
 /** Whether the recorded updater still owns this exact live closure, including its nonce. */
@@ -268,8 +265,9 @@ export function liveUpdateClosureOwner(record: UpdateRecovery, lookup = processS
   if (!owner?.start || !owner.nonce) return false;
   try {
     const current = inspectLock(lockPath());
-    return current.state === "active" && current.owner.pid === owner.pid && current.owner.start === owner.start
-      && current.owner.nonce === owner.nonce && lookup(owner.pid) === owner.start;
+    if (current.state !== "active" || current.owner.pid !== owner.pid || current.owner.start !== owner.start || current.owner.nonce !== owner.nonce) return false;
+    const observed = lookup(owner.pid);
+    return observed !== undefined && processStartMatches(owner.pid, owner.start, owner.darwinStartMs, observed) === true;
   } catch { return false; }
 }
 

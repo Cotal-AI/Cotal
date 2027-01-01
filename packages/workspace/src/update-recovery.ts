@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { writeSecretFileAtomic } from "@cotal-ai/core";
+import { processStartMatches, writeSecretFileAtomic } from "@cotal-ai/core";
 import { processStartToken } from "./advisory-lock.js";
 import { homeCotalDir } from "./cotal-home.js";
 import { isWaitingRestore, waitingRestore, type UpdateRecovery } from "./updates.js";
@@ -83,8 +83,12 @@ export function recoveryDisposition(record: UpdateRecovery, now = Date.now(), lo
     let start;
     try { start = lookup(owner.pid); }
     catch (error) { return { action: "unreadable", problem, instruction: `${facts}Cannot read update owner pid ${owner.pid}: ${error instanceof Error ? error.message : String(error)}. Correct process inspection access, then run \`cotal update --self\`.` }; }
-    if (start !== undefined && (start === owner.start || (process.platform === "win32" && owner.start === "")))
-      return { action: "active", problem, instruction: `${facts}An update is in progress in pid ${owner.pid}. Wait for it to finish.` };
+    if (start !== undefined) {
+      const same = processStartMatches(owner.pid, owner.start, owner.darwinStartMs, start);
+      if (same === undefined) return { action: "unreadable", problem, instruction: `${facts}Cannot confirm the start of update owner pid ${owner.pid}. Wait for it to finish.` };
+      if (same || (process.platform === "win32" && owner.start === ""))
+        return { action: "active", problem, instruction: `${facts}An update is in progress in pid ${owner.pid}. Wait for it to finish.` };
+    }
   }
   if (!problem) return { action: "restore", instruction: isWaitingRestore(record) ? waitingRestore : "Run `cotal update --self` to restore the interrupted update." };
   if (owner) return { action: "retire", problem, instruction: `${facts}Run \`cotal update --self\` to retain these unusable records and continue the update.` };

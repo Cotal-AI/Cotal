@@ -1,15 +1,16 @@
 import "./update-isolation.js";
 import strictAssert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, existsSync, writeFileSync, symlinkSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, existsSync, writeFileSync, symlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { macStartEvidence } from "@cotal-ai/core";
 import { processStartToken } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert;
-const root = mkdtempSync(join(tmpdir(), "update-recovery-retirement-"));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "update-recovery-retirement-")));
 process.once("exit", () => rmSync(root, { recursive: true, force: true }));
 const fixture = join(import.meta.dirname, "update-recovery.fixture.ts");
 const now = Date.now();
@@ -72,6 +73,20 @@ for (const lookupFails of [false, true]) {
   assert.deepEqual(readFileSync(c.attempt), before[1]);
   assert.equal(existsSync(c.observation), false);
   assert.deepEqual(c.retained(), []);
+}
+
+if (process.platform === "darwin") {
+  const c = cell("different-local-time");
+  const owner = { pid: process.pid, start: "another local time", nonce: "live-owner" };
+  for (const legacy of [true, false]) {
+    c.save({ ...c.record, owner: legacy ? owner : { ...owner, ...macStartEvidence(owner.pid) } });
+    const before = readFileSync(c.receipt);
+    const result = c.run();
+    assert.equal(result.code, 2, result.output);
+    assert.match(result.output, legacy ? /Cannot confirm the start of update owner/ : /update is in progress/);
+    assert.deepEqual(readFileSync(c.receipt), before);
+    assert.deepEqual(c.retained(), []);
+  }
 }
 
 for (const failed of [false, true]) {
@@ -153,7 +168,8 @@ for (const shape of ["absent", "missing", "file", "symlink", "reused-owner"] as 
   const local = join(c.env.XDG_CONFIG_HOME, "cotal/.update-snapshot-old");
   if (shape === "file") writeFileSync(local, "not a directory");
   if (shape === "symlink") symlinkSync(c.foreign, local);
-  c.save({ ...c.record, snapshot: shape === "absent" ? undefined : shape === "reused-owner" ? c.foreign : local, ...(shape === "reused-owner" ? { owner: { ...c.record.owner, pid: process.pid, start: "prior-boot" } } : {}) });
+  const reused = { ...c.record.owner, pid: process.pid, start: "prior-boot", ...(process.platform === "darwin" ? { darwinStartMs: 1000 } : {}) };
+  c.save({ ...c.record, snapshot: shape === "absent" ? undefined : shape === "reused-owner" ? c.foreign : local, ...(shape === "reused-owner" ? { owner: reused } : {}) });
   const result = c.run();
   assert.equal(result.code, 0, result.output);
   assert.equal(c.retained().length, 1);

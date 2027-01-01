@@ -131,11 +131,26 @@ function darwinStartMs(pid: number): number | undefined {
   } catch { return undefined; }
 }
 
+/** Store the Mac start alongside the local text that older readers expect. */
+export function macStartEvidence(pid: number): { darwinStartMs?: number } {
+  return process.platform === "darwin" ? { darwinStartMs: darwinStartMs(pid) } : {};
+}
+
+/** Compare a running PID's start. Only false proves reuse. An old Mac display can differ for the same process. */
+export function processStartMatches(pid: number, stored: string | undefined, utcMs?: number, observed?: string): boolean | undefined {
+  if (process.platform === "darwin" && utcMs !== undefined) {
+    if (!Number.isSafeInteger(utcMs) || utcMs <= 0) return undefined;
+    const current = darwinStartMs(pid);
+    return current === undefined ? undefined : current === utcMs;
+  }
+  if (stored === undefined) return undefined;
+  const current = observed ?? processStartToken(pid);
+  if (current === undefined || (process.platform === "darwin" && current !== stored)) return undefined;
+  return current === stored;
+}
+
 function ownerIdentity(): Omit<StoredOwner, "ts" | "nonce" | "label"> {
-  return {
-    pid: process.pid, start: processStartToken(process.pid),
-    ...(process.platform === "darwin" ? { darwinStartMs: darwinStartMs(process.pid) } : {}),
-  };
+  return { pid: process.pid, start: processStartToken(process.pid), ...macStartEvidence(process.pid) };
 }
 
 /** Sleep synchronously without spawning a process (safe inside a sync acquire loop). */
@@ -206,11 +221,7 @@ function inspectLockSnapshot(path: string): LockInspection & { readonly ino?: nu
   if (!pidAlive(owner.pid)) return { state: "stale", ino };
   if (process.platform === "darwin") {
     // An older record has only local text. A difference there cannot prove PID reuse.
-    const stored = owner.darwinStartMs;
-    if (typeof stored === "number" && Number.isSafeInteger(stored) && stored > 0) {
-      const current = darwinStartMs(owner.pid);
-      if (current !== undefined && current !== stored) return { state: "stale", ino };
-    }
+    if (processStartMatches(owner.pid, undefined, owner.darwinStartMs) === false) return { state: "stale", ino };
   } else if (owner.start !== undefined) {
     const fields = process.platform === "linux" ? processStatFields(owner.pid) : undefined;
     const now = process.platform === "linux" ? fields?.[19] : processStartToken(owner.pid);
