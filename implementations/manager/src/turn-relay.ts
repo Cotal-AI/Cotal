@@ -4,7 +4,7 @@ import {
   AGENT_ASLEEP_CODE, AGENT_ASLEEP_DETAIL, EpEnvelopeError, rejectionText, digestIdToken, submissionFingerprint, goalRefOf, assertIdToken,
   bindGoal, createGoal, recordGoalIndex, clearGoalIndex, readGoalResult, readGoalStatus,
   readGoalSpec, commitGoalResult, requestGoalCancel, goalAlreadyTerminal, transitionGoal,
-  settleGoalUncertain, GOAL_TERMINAL_STATES, MAX_SCHEDULE_MS, mintCheckpoint,
+  settleGoalUncertain, GOAL_TERMINAL_STATES, MAX_SCHEDULE_MS, goalKey, mintCheckpoint, turnHoldToken,
   resumeCheckpoint, readCheckpointSettle, readCheckpointSpec, readCheckpointStatus, expireCheckpoint, throughOutages,
   type ActionContext, type GoalRef, type GoalIndexEntry, type GoalResultFact,
   type CheckpointSettleFact, type EpServeContext, type Connector,
@@ -12,6 +12,8 @@ import {
 import type { ManagedAgent } from "./seat-types.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import { AcceptsUnderWay } from "./accepts-under-way.js";
+
+export { goalKey, turnHoldToken };
 
 /** Cadence of the turn-deadline sweep while turns are pending: the poll that turns an elapsed
  *  hold's fire into its expired settle and commits the deadline terminal. Deadlines are
@@ -168,17 +170,6 @@ export function onceTurnNote(o: { prompt: string; spawner: string; deadlineAt?: 
     spawn: o.spawn,
   } satisfies TurnNote);
   return { payload, note };
-}
-
-/** A turn hold's token, DERIVED from the relay key, so two callers' turns under one goal id never
- *  share a hold. */
-export function turnHoldToken(key: string): string {
-  return digestIdToken(`${key}:turn-deadline`);
-}
-
-/** A goal's caller-scoped relay key. */
-export function goalKey(ref: GoalRef): string {
-  return `${ref.caller.owner}.${ref.caller.actor}.${ref.caller.uid}.${ref.goalId}`;
 }
 
 /** A caught value as a lifecycle envelope, or undefined when it is not one. A thrown Proxy can throw

@@ -3,9 +3,9 @@
  *  live, superseded or lapsed. The mesh handler composes it; every input, the handler's own
  *  members included, is read through the handler at its use. */
 import {
-  AGENT_ASLEEP_CODE, EpEnvelopeError, IncompleteKvScan, isPresenceRow, isStreamNotFound, liveKvEntries, principalKey, readGoalIndex, readGoalResult, readGoalSpec, readGoalStatus,
-  replyRefusedBeforeEffect, unansweredRequest,
-  type ActionContext, type EpAttributedReply, type EpErrorCode, type EpVerbTarget, type GoalRef, type Presence, type ResolvedService,
+  AGENT_ASLEEP_CODE, EpEnvelopeError, IncompleteKvScan, goalKey, isPresenceRow, isStreamNotFound, liveKvEntries, principalKey, readCheckpointSettle, readCheckpointSpec,
+  readGoalIndex, readGoalResult, readGoalSpec, readGoalStatus, replyRefusedBeforeEffect, turnHoldToken, unansweredRequest,
+  type ActionContext, type AgentStopped, type EpAttributedReply, type EpErrorCode, type EpVerbTarget, type GoalRef, type Presence, type ResolvedService,
 } from "@cotal-ai/core";
 import { Cancelled, EffectError, stepKeyString, type CancelSignal, type CheckpointRequest, type EffectContext } from "@cotal-ai/lang";
 import type { KV } from "@nats-io/kv";
@@ -13,7 +13,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import { delay } from "./delay.js";
 import { StepDue, whenServed } from "./when-served.js";
 import {
-  MANAGER_ROUTE_ATTEMPTS, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, isAsleepRefusal, seatDownReading,
+  DESCRIBE_DEADLINE_MS, MANAGER_ROUTE_ATTEMPTS, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, isAsleepRefusal, seatDownReading,
 } from "./mesh-handler-shared.js";
 import type { MeshHandlerBinding, SeatAddress } from "./mesh-handler.js";
 import { renderRunContext } from "./run-context.js";
@@ -39,8 +39,9 @@ const PRESENCE_GAP_MS = 6_000;
  *  read began within {@link PRESENCE_GAP_MS}, otherwise this read opens a new one. */
 const lapseWindow = (lapsedSince: number | undefined, lastReadAt: number, now: number): number =>
   lapsedSince === undefined || now - lastReadAt > PRESENCE_GAP_MS ? now : lapsedSince;
-/** One caller's window across polls of the presence death watch. */
-export interface DeathWatch { lapsedSince?: number; lastReadAt?: number }
+/** One caller's window across polls of the presence death watch, and whether the last complete read
+ *  showed the incarnation asleep. */
+export interface DeathWatch { lapsedSince?: number; lastReadAt?: number; asleep?: boolean }
 
 /** The handler members the moved code calls on itself, so a patched handler member is the one used. */
 interface SeatWatchHandler {
@@ -66,6 +67,7 @@ export interface SeatWatchDeps {
   checkParticipantAdmission(): Promise<void>;
   manager(command: string, instanceId?: string): Promise<ResolvedService>;
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; participant?: boolean }): Promise<EpAttributedReply>;
+  invokeAllocator(instanceId: string, command: string, args: Record<string, unknown> | undefined, opts: { deadlineMs?: number }): Promise<EpAttributedReply | undefined>;
   relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "ask" | "checkpoint", label: string, signal: CancelSignal | undefined, deadlineAt: number): Promise<ResolvedService>;
 }
 
@@ -311,7 +313,9 @@ export class SeatWatch {
       watch.lapsedSince = undefined;
       return undefined;
     }
-    if (!rows.some((p) => p.card.name === name && p.lifecycleUid === uid)) {
+    const own = rows.find((p) => p.card.name === name && p.lifecycleUid === uid);
+    watch.asleep = own?.status === "asleep";
+    if (own === undefined) {
       const reason = rows.some((p) => p.card.name === name) ? "superseded" : "lapsed";
       watch.lapsedSince = lapseWindow(watch.lapsedSince, watch.lastReadAt ?? 0, this.now());
       if (reason === "superseded" || readAt - watch.lapsedSince >= LAPSE_CONFIRM_MS) {
@@ -324,6 +328,39 @@ export class SeatWatch {
     } else watch.lapsedSince = undefined;
     watch.lastReadAt = readAt;
     return undefined;
+  }
+
+  /** How the process that an accepted turn ran in ended for good, or `undefined` while nothing proves
+   *  that it did. Sleep alone proves nothing, because an accepted turn outlasts it. The proof starts
+   *  with `stopped` on the agent's asleep row: the manager sets it only after an unexpected exit or
+   *  `sleep` with `now: true`, and never runs the interrupted work again (SPEC 13.21).
+   *
+   *  An answer may still be on its way when the process ends. The manager marks the turn lost before its
+   *  row shows `stopped`. To save an answer it claims the turn's deadline hold, then reads that mark, then
+   *  commits. So no answer can follow a hold that is read unclaimed after that row.
+   *
+   *  Only the manager that accepted the turn counts: its clock wrote both times compared here. A miss, a
+   *  refusal, no answer, a failed read and a record that does not match this turn decide nothing, and the
+   *  turn keeps its terminal and its deadline. */
+  async turnProcessEnd(seat: SeatAddress, ref: GoalRef, limitMs: number): Promise<AgentStopped | undefined> {
+    try {
+      const actx = await this.actionCtx();
+      const turn = (await readGoalSpec(actx, ref))?.value;
+      const accepter = (await readGoalIndex(actx, ref))?.iid;
+      const target = turn?.target;
+      if (turn?.command !== "turn" || accepter === undefined || target?.owner !== seat.owner || target.actor !== seat.actor || target.lifecycleUid !== seat.uid) return undefined;
+      const answer = await this.deps.invokeAllocator(accepter, "inspect", { name: seat.name }, { deadlineMs: Math.min(DESCRIBE_DEADLINE_MS, limitMs) });
+      if (answer?.responder.instanceId !== accepter || !answer.reply.ok) return undefined;
+      const row = answer.reply.data as { lifecycleUid?: unknown; status?: unknown; stopped?: AgentStopped };
+      if (row.lifecycleUid !== seat.uid || row.status !== "asleep" || row.stopped === undefined || turn.acceptedAt > row.stopped.at) return undefined;
+      const holdRef = { endpoint: ref.endpoint, token: turnHoldToken(goalKey(ref)) };
+      const hold = await readCheckpointSpec(actx.kv, holdRef);
+      if (hold?.goal === undefined || goalKey({ endpoint: ref.endpoint, ...hold.goal }) !== goalKey(ref) || hold.holder.lifecycleUid !== accepter) return undefined;
+      return await readCheckpointSettle(actx.jsm, actx.space, holdRef) === undefined ? row.stopped : undefined;
+    } catch {
+      // The turn's own reads raise a fault that lasts.
+      return undefined;
+    }
   }
 
   /** Whether a lapse of `name#uid` confirmed from presence stands as the death, asked of the manager

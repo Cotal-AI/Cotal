@@ -252,7 +252,8 @@ export class MeshHandler {
   }
 
   /**
-   * One command to the manager that started a seat the program did not place, on the class rail.
+   * One command to one manager instance, on the class rail: the one that started a seat the program did
+   * not place, or the one that accepted a turn.
    *
    * The class queue hands each request to one random member. {@link invokeRepairingSplit} describes
    * again before every try, so both trips have to reach that manager: one chance in m^2 per try in a
@@ -1301,6 +1302,7 @@ export class MeshHandler {
     seatAddress: (name, uid) => this.seatAddress(name, uid),
     manager: (command, instanceId) => this.manager(command, instanceId),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
+    invokeAllocator: (...args) => this.invokeAllocator(...args),
     relayManagerBeforeSubmit: (...args) => this.relayManagerBeforeSubmit(...args),
     allocatorOf: (uid) => this.allocatorOf(uid),
   });
@@ -1341,6 +1343,7 @@ export class MeshHandler {
     settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),
     awayUntil: (until) => this.awayUntil(until),
     presenceDeath: (name, uid, watch, decided) => this.presenceDeath(name, uid, watch, decided),
+    turnProcessEnd: (...args) => this.seatWatch.turnProcessEnd(...args),
     relayToSeat: (...args) => this.relayToSeat(...args),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),
     recordTurnGoal: (handle, goalId) => this.recordTurnGoal(handle, goalId),
