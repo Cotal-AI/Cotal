@@ -538,10 +538,10 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
   }
   const refused = await register();
   check("an agent that registers after that restart is told the same and not that the store is broken",
-    refused.startsWith("presence registration failed") && refused.includes("has no presence bucket") && refused.includes("`cotal up`") && !refused.includes("latched"), refused);
+    refused.startsWith("presence registration failed") && refused.includes("may have no presence bucket") && refused.includes("`cotal up`") && !refused.includes("latched"), refused);
   let failure = recipient.presenceWriteFailure();
   for (const until = Date.now() + 20_000; Date.now() < until && !failure?.error?.includes("jetstream"); await wait(250)) failure = recipient.presenceWriteFailure();
-  check("an agent that was running through it names the lost bucket in its write failure", failure?.error?.includes("has no presence bucket") === true && failure.error.includes("`cotal up`"), failure);
+  check("an agent that was running through it names the lost bucket in its write failure", failure?.error?.includes("may have no presence bucket") === true && failure.error.includes("`cotal up`"), failure);
   await reconcileSpaceMemoryBuckets({ servers, space, creds: provisionerCreds });
   const stored = run(["send", "-c", "general", "after the restart", "--space", space, "--json"]);
   check("once the bucket is created again, a send is stored", stored.status === 0 && stored.envelope?.result?.stored === true, shown(stored));

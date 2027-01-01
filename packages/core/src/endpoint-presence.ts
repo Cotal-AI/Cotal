@@ -58,16 +58,20 @@ export class PresenceWriteStuckError extends Error {
   }
 }
 
-/** A presence write that no stream took. A broker that answers this way has no presence bucket, or its
- *  JetStream has stopped. */
+/** A presence write that no stream took. Without an answer that names the stream, either the broker has
+ *  no presence bucket or its JetStream has stopped. */
 function isUntakenWrite(e: unknown): boolean {
   return isStreamNotFound(e) || (e instanceof Error && e.cause instanceof RequestError && e.cause.isNoResponders());
 }
 
-/** What an operator does about a presence write that no stream took. Undefined for any other failure. */
+/** What an operator does about a presence write that no stream took. Undefined for any other failure.
+ *  Only a broker that answers that the stream is not there has confirmed the missing bucket. */
 export function lostPresenceBucketAdvice(e: unknown): string | undefined {
   if (!isUntakenWrite(e)) return undefined;
-  return "The broker has no presence bucket for this space: it is kept in memory, and a broker restart loses it. `cotal up`, run by whoever runs the space, creates it again. A broker whose JetStream has stopped answers the same way";
+  const cause = "it is kept in memory, and a broker restart loses it. `cotal up`, run by whoever runs the space, creates it again";
+  return isStreamNotFound(e)
+    ? `The broker has no presence bucket for this space: ${cause}`
+    : `The broker may have no presence bucket for this space: ${cause}. A broker whose JetStream has stopped answers the same way`;
 }
 
 /** Presence publication, local roster materialization and observer freshness for one endpoint. */
