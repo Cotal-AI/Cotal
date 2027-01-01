@@ -360,6 +360,10 @@ the previous updater died before its child was allowed to start, or that the rec
 its process group are gone. A live writer or unreadable evidence leaves the record intact.
 A successful retry also removes private update scratch when it can confirm that the updater and
 its workers have exited.
+On Windows, rerun `cotal update --self` after the update's window was closed or the computer was
+switched off. The command asks Windows whether anything of the interrupted npm run is still going.
+When nothing is, it restores the interrupted update and continues. Otherwise it waits up to ten
+minutes, then refuses and asks you to retry.
 For an older record without child custody, manual repair still requires this account's other
 application processes to exit. It stops only this installation's service after confirming its
 hosted Managers have no seats, and starts the enabled service again after the attempt.
@@ -975,7 +979,8 @@ From 0.167.1, retrying `cotal update --self` after killing its updater waits up 
 for its recorded live install or reconciliation child to finish. The reservation stays held during
 that wait. The command then restores the interrupted transaction and continues the requested
 self-update. An expired wait, an unpublished child PID or ambiguous descendant state still refuses
-without starting a competing replacement.
+without starting a competing replacement. On Windows, an interrupted npm run that is over does not
+refuse the next update.
 
 When two `cotal update --self` commands target the same npm installation, one waits up to ten
 minutes for the other update to finish. Only a command that has to wait prints a waiting line, once.

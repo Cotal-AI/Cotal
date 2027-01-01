@@ -3,7 +3,7 @@ import "@cotal-ai/smoke-kit";
 import "./update-isolation.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import {
@@ -347,32 +347,54 @@ if (process.platform !== "win32") {
 
 // Windows npm runs through a cmd.exe intermediary, so a killed wrapper can leave the real npm mutator alive. There the claim asks Windows
 // whether that npm still runs, so a computer that was switched off during an install isn't blocked for good. Elsewhere no such record is
-// written, and one that is there keeps its folder closed until an operator repairs it.
-{
+// written, and one that is there keeps its folder closed until an operator repairs it. A self-update's record is read by the same rule.
+for (const operation of [undefined, "global install"]) {
   const priorXdg = process.env.XDG_CONFIG_HOME;
   const xdg = mkdtempSync(join(tmpdir(), "cotal-update-intermediary-"));
   process.env.XDG_CONFIG_HOME = xdg;
   try {
-    const path = extensionNpmMutationPath();
+    const path = operation ? join(realpathSync(xdg), ".cotal-update-child") : extensionNpmMutationPath();
+    const claim = () => operation ? claimGlobalNpmUpdateLock(xdg) : claimExtensionMutationLock();
     mkdirSync(dirname(path), { recursive: true });
     const deadPid = spawnSync(process.execPath, ["-e", ""]).pid ?? 2 ** 30;
     const nonce = "0".repeat(24);
     const write = (record: Record<string, unknown>, written?: number) => {
-      writeFileSync(path, JSON.stringify({ ...record, intermediary: true, nonce }));
+      writeFileSync(path, JSON.stringify({ ...record, intermediary: true, nonce, operation }));
       if (written !== undefined) utimesSync(path, written / 1000, written / 1000);
     };
     const record = (owner: number, pid: number, written?: number) => write({ phase: "live", owner, pid }, written);
     // Wrapper still alive: it is trusted to finish classifying, so the claim retries rather than fails.
     record(process.pid, deadPid);
-    assert.throws(() => claimExtensionMutationLock(), process.platform === "win32" ? /extension npm mutation is still running/ : /still classifying descendant state/);
+    assert.throws(claim, process.platform === "win32" ? /(?:extension npm mutation|global install) is still running/ : /still classifying descendant state/);
     assert.equal(existsSync(path), true);
     record(deadPid, deadPid);
     if (process.platform !== "win32") {
-      assert.throws(() => claimExtensionMutationLock(), /intermediary exited after its wrapper died/);
+      assert.throws(claim, /intermediary exited after its wrapper died/);
       assert.equal(existsSync(path), true, "wrapper-first death keeps the intermediary evidence for operator repair");
     } else {
-      const runs = (why: string) => { assert.throws(() => claimExtensionMutationLock(), /extension npm mutation is still running/, why); assert.equal(existsSync(path), true, why); };
-      const over = (why: string) => { claimExtensionMutationLock()(); assert.equal(existsSync(path), false, why); };
+      const runs = (why: string) => { assert.throws(claim, /(?:extension npm mutation|global install) is still running/, why); assert.equal(existsSync(path), true, why); };
+      const over = (why: string) => { claim()(); assert.equal(existsSync(path), false, why); };
+      const ambiguous = (reason: string) => writeFileSync(path, JSON.stringify({ phase: "ambiguous", owner: deadPid, nonce, operation, reason }));
+      const intermediary = "Windows npm intermediary exited 1; descendant completion is unproved", job = "Windows npm job completion could not be verified";
+      ambiguous(operation ? job : intermediary);
+      over("npm had ended when this was written");
+      ambiguous(operation ? intermediary : job);
+      assert.throws(claim, /ended ambiguously/);
+      assert.equal(existsSync(path), true, "what the other kind of run writes proves nothing here");
+      if (operation) {
+        writeFileSync(path, JSON.stringify({ phase: "live", owner: deadPid, pid: deadPid, intermediary: true, nonce }));
+        assert.throws(claim, /intermediary exited after its wrapper died/);
+        assert.equal(existsSync(path), true, "a record that does not name its operation stays");
+        // The updater goes on during the wait, writes something else and ends.
+        const text = "Windows npm was left by its updater", other = JSON.stringify({ phase: "ambiguous", owner: 1, nonce, operation, reason: text });
+        const updater = spawn(process.execPath, ["-e", `const fs = require("node:fs"), [path, other] = process.argv.slice(1); setTimeout(() => { fs.writeFileSync(path + ".new", other.replace('"owner":1', '"owner":' + process.pid)); fs.renameSync(path + ".new", path); }, 2500);`, path, other], { stdio: "ignore", windowsHide: true });
+        record(updater.pid!, deadPid);
+        const from = Date.now();
+        assert.throws(() => claimGlobalNpmUpdateLock(xdg, { waitMs: 30_000 }), new RegExp(`ended ambiguously \\(${text}`));
+        assert.ok(Date.now() - from > 1_000 && !pidAlive(updater.pid!), "it was waited for");
+        assert.equal(existsSync(path), true, "what the updater wrote last stays");
+      }
+      record(deadPid, deadPid);
       over("where neither the wrapper nor npm runs any more, its record goes");
       const minute = 60_000, before = Date.now();
       /** A process that has ended, and one that it started and that goes on. */
