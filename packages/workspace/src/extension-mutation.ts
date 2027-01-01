@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync, constants, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { acquireLock, acquireLockAsync, inspectLock, processStartToken, WaitBudget, type AcquireOptions, type HeldLock } from "./advisory-lock.js";
+import { macStartEvidence, processStartMatches, writeSecretFileAtomic } from "@cotal-ai/core";
+import { readLocalRecordSource } from "./local-record-source.js";
 import { extensionMutationLockPath } from "./extensions.js";
 import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync } from "./update-closure.js";
 import { readWindowsBinding, windowsProcesses } from "./win32-process.js";
@@ -394,6 +396,14 @@ function beginProcessMutation(path: string, operation: string, intermediary: boo
         throw new Error(`${operation} marker changed before the child PID was published`);
       const start = processStartToken(pid);
       if (gated && !start) throw new Error(`cannot identify the ${operation} child`);
+      // Older versions reject extra marker keys, even after the child exits.
+      if (process.platform === "darwin") {
+        const { darwinStartMs } = macStartEvidence(pid);
+        if (darwinStartMs !== undefined) {
+          try { writeSecretFileAtomic(`${path}.utc`, JSON.stringify({ nonce, pid, darwinStartMs })); }
+          catch { /* Still publish the live PID. Without UTC, a running PID keeps the marker. */ }
+        }
+      }
       writeMarker(path, {
         phase: "live",
         owner: process.pid,
@@ -443,7 +453,7 @@ function assertNoProcessMutation(path: string, operation: string, budget?: WaitB
   let marker = readMarker(path);
   const childAlive = (live: Extract<ProcessMutationRecord, { phase: "live" }>): boolean =>
     live.seedGroup ? process.platform !== "linux" || seedProcessGroupAlive(live.pid) :
-    sameProcessAlive(live.pid, live.start) || (process.platform === "linux" &&
+    sameProcessAlive(live.pid, live.start, childStartMs(path, live)) || (process.platform === "linux" &&
       (live.operation === "global install" || live.operation === "global reconcile") && processGroupAlive(live.pid));
   while (marker?.phase === "live" && childAlive(marker) && budget && budget.remaining() > 0) {
     const pause = Math.min(100, budget.remaining());
@@ -513,16 +523,25 @@ function windowsNpmRuns(marker: Extract<ProcessMutationRecord, { phase: "pending
   return rows.some(({ pid, born }) => born !== undefined && (recorded(pid) ? born <= written + RECORD_LAG_MS : born >= written - RECORD_LAG_MS && born < reused));
 }
 
-function sameProcessAlive(pid: number, start: string | undefined): boolean {
+/** An old installer may have replaced the marker without knowing about the UTC record. */
+function childStartMs(path: string, marker: Extract<ProcessMutationRecord, { phase: "live" }>): number | undefined {
+  if (process.platform !== "darwin") return undefined;
+  try {
+    const bytes = readLocalRecordSource(`${path}.utc`, 512, true);
+    if (!bytes) return undefined;
+    const saved = JSON.parse(bytes.toString("utf8"));
+    return saved?.nonce === marker.nonce && saved.pid === marker.pid ? saved.darwinStartMs : undefined;
+  } catch { return undefined; }
+}
+
+function sameProcessAlive(pid: number, start: string | undefined, darwinStartMs?: number): boolean {
   try {
     process.kill(pid, 0);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ESRCH") return false;
     if ((e as NodeJS.ErrnoException).code !== "EPERM") throw e;
   }
-  if (start === undefined) return true;
-  const now = processStartToken(pid);
-  return now === undefined || now === start;
+  return processStartMatches(pid, start, darwinStartMs) !== false;
 }
 
 function processGroupAlive(pid: number): boolean {
@@ -625,5 +644,9 @@ function writeMarker(path: string, marker: ProcessMutationRecord): void {
 
 function removeMarker(path: string, nonce: string): void {
   const marker = readMarker(path);
-  if (marker?.nonce === nonce) rmSync(path, { force: true });
+  if (marker?.nonce !== nonce) return;
+  if (process.platform === "darwin") {
+    try { rmSync(`${path}.utc`, { force: true }); } catch { /* A later marker has a different nonce. */ }
+  }
+  rmSync(path, { force: true });
 }

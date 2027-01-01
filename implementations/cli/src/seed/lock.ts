@@ -1,7 +1,8 @@
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { acquireLock, inspectLock, processStartToken, type HeldLock } from "@cotal-ai/workspace";
+import { processStartMatches } from "@cotal-ai/core";
+import { acquireLock, inspectLock, type HeldLock } from "@cotal-ai/workspace";
 import { SEED_BUILTINS, reconcileChildPath, reconcileCursorPath, reconcileLockPath, reconcileRecoveryPath, readJsonFile, writeJsonAtomic } from "./paths.js";
 
 /**
@@ -148,11 +149,7 @@ function pidAliveMatching(pid: number, start: string | undefined): boolean {
     if ((e as NodeJS.ErrnoException).code === "ESRCH") return false;
     // EPERM ⇒ alive under another user; fall through to the start-token check.
   }
-  if (start !== undefined) {
-    const now = processStartToken(pid);
-    if (now !== undefined && now !== start) return false; // recycled PID
-  }
-  return true;
+  return processStartMatches(pid, start) !== false;
 }
 
 /**
