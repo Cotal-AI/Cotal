@@ -620,6 +620,8 @@ async function runGlobalChild(
   const watchers: FSWatcher[] = [];
   let elapsed: RunningTimer | undefined;
   let idle: RunningTimer | undefined;
+  let watched = true;
+  let limitStaging: (() => void) | undefined;
   let stopping: Promise<void> | undefined;
   try {
     if (operation === "reconcile") env = npmUpdateChildEnvironment(env);
@@ -647,7 +649,7 @@ async function runGlobalChild(
       // the private prefix changes as packages unpack. Neither depends on terminal output.
       for (const path of [cache, staging]) {
         const watcher = watch(path, { recursive: true }, () => idle?.refresh());
-        watcher.on("error", () => { idle?.clear(); idle = undefined; watcher.close(); });
+        watcher.on("error", () => { watched = false; idle?.clear(); idle = undefined; watcher.close(); limitStaging?.(); });
         watchers.push(watcher);
       }
     }
@@ -697,12 +699,17 @@ async function runGlobalChild(
         idle?.clear();
         stopping = stopDetachedGroup(child, pgid, "staging", "SIGTERM", rejectClose);
       };
-      // Leave room for TERM and KILL within the five-minute staging budget. Idle time
-      // covers three 15-second fetch attempts plus their one- and two-second backoffs.
-      elapsed = runningTimer(300_000 - STOP_GRACE_MS - STOP_REAP_MS, stop);
-      idle = runningTimer(50_000, stop);
+      // Idle time covers three 15-second fetch attempts plus their one- and two-second backoffs. An install that
+      // keeps writing has no other limit, because a slow line or disk can need longer than any fixed time. Without
+      // a watch there is no progress to see, so the whole install gets five minutes, with room for TERM and KILL.
+      limitStaging = () => {
+        if (watched) idle = runningTimer(50_000, stop);
+        else elapsed ??= runningTimer(300_000 - STOP_GRACE_MS - STOP_REAP_MS, stop);
+      };
+      limitStaging();
     }
     const closed = await close;
+    limitStaging = undefined;
     const scrub = npm?.config?.scrub;
     if (inherit && scrub) { process.stdout.write(scrub(stdout)); process.stderr.write(scrub(stderr)); stdout = stderr = ""; }
     elapsed?.clear();

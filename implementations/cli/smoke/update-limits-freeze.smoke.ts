@@ -3,7 +3,8 @@
  * SIGSTOP, the clock moves while nothing runs; on macOS a Node timer keeps counting through a system sleep, so a plain setTimeout
  * limit comes due the moment the computer wakes, and the update refuses a step that was never slow. The limits covered here: each
  * npm call of the release archive check (60 s for metadata, 10 minutes for a group of archives), and the staging install's idle
- * (50 s) and overall limits.
+ * limit (50 s). A staging install that keeps writing has no other limit. Five minutes as a whole apply only when its folders
+ * can't be watched.
  *
  * The clock is node:test's mock timers: a pause is the mocked clock set forward while no timer ran. The release check runs the real
  * checkReleaseArchives with an npm whose answer the cell holds; staging runs the real runGlobalProcess against a child that waits
@@ -13,7 +14,8 @@
  */
 import "./update-isolation.js";
 import { mock } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, type FSWatcher } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
@@ -143,9 +145,9 @@ if (process.platform === "win32") {
         if (r.status !== 0) throw new Error(`staging child ended with ${JSON.stringify({ status: r.status, signal: r.signal, error: r.error })}`);
       }));
       await until(() => existsSync(started), "the staging child");
-      return { result, release: () => writeFileSync(release, "1") };
+      return { result, staging, release: () => writeFileSync(release, "1") };
     };
-    await check("a 400 s pause during staging, past both its idle and its overall limit, does not stop the staging install", async () => {
+    await check("a 400 s pause during staging, past its idle limit, does not stop the staging install", async () => {
       const staged = await stage("pause");
       try {
         await run(5);
@@ -154,6 +156,42 @@ if (process.platform === "win32") {
         const settled = await settle(staged.result);
         expect(settled.ok, settled.ok ? undefined : settled.error.message);
       } finally { staged.release(); }
+    });
+    await check("a staging install that keeps writing for 400 s is not stopped", async () => {
+      const staged = await stage("slow");
+      try {
+        for (let i = 0; i < 10; i++) {
+          await run(40);
+          writeFileSync(join(staged.staging, `file-${i}`), "x");
+          for (const end = performance.now() + 250; performance.now() < end;) await yieldOnce();
+        }
+        staged.release();
+        const settled = await settle(staged.result);
+        expect(settled.ok, settled.ok ? undefined : settled.error.message);
+      } finally { staged.release(); }
+    });
+    await check("a staging install whose folders can't be watched any more gets five minutes from then, and no idle limit", async () => {
+      const made: FSWatcher[] = [], watch = fs.watch;
+      // A recursive watch on Linux makes plain ones of its own, so only the two that the staging asked for count.
+      fs.watch = ((...args: Parameters<typeof watch>) => {
+        const watcher = watch(...args), options = args[1] as { recursive?: boolean } | undefined;
+        if (options?.recursive) made.push(watcher);
+        return watcher;
+      }) as typeof watch;
+      syncBuiltinESMExports();
+      const staged = await stage("unwatched");
+      try {
+        expect(made.length === 2, { watched: made.length });
+        await run(40);
+        made[0]!.emit("error", new Error("synthetic watch failure"));
+        let ended = false;
+        void staged.result.then(() => { ended = true; });
+        await run(290);
+        const early = ended;
+        await run(10);
+        const settled = await settle(staged.result);
+        expect(!early && !settled.ok && settled.error.message === "Package staging reached its time limit", { early, settled: settled.ok ? "finished" : settled.error.message });
+      } finally { staged.release(); fs.watch = watch; syncBuiltinESMExports(); }
     });
     await check("control: awake, a staging install that writes nothing for 50 s is still stopped as reaching its time limit", async () => {
       const staged = await stage("idle");
@@ -168,4 +206,4 @@ if (process.platform === "win32") {
 
 console.log(`\nupdate-limits-freeze.smoke: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
-if (failed > 0 || (process.platform !== "win32" && passed !== 5)) process.exitCode = 1;
+if (failed > 0 || (process.platform !== "win32" && passed !== 7)) process.exitCode = 1;
