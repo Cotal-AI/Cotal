@@ -42,6 +42,8 @@ const failed = (account: Person) => ({ account, state: "failed", error: "the ser
 
 /** What the accounts answer, and how many times the provider applies each answer. */
 let answers: (() => AuthSpaceCatalogResult)[] = [], times = 1;
+// The bridge brings the real provider with it, and only one may be there.
+registry.unregister("auth-provider", "cotal");
 registry.register({
   kind: "auth-provider",
   name: "taken-space-name-smoke",
