@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, type Stats } from "node:fs";
 import { join } from "node:path";
+import { processStartMatches } from "@cotal-ai/core";
 import { logicalExecutionEntry, processGroupMembers, protectedLocalDirectory, recoveryProcessStartToken } from "@cotal-ai/workspace";
 
 const gateFileName = /^update-posix-gate\.m[jt]s$/;
@@ -87,7 +88,10 @@ export function collectUpdateCaches(parent: string): void {
     if (!info.isFile() || info.uid !== uid || info.size > 256 || (info.mode & 0o077) !== 0) return false;
     const owner = /^([1-9]\d*)\n([^\r\n]+)\n(?:([a-f0-9]{64})\n)?$/.exec(readFileSync(file, "utf8"));
     const pid = Number(owner?.[1]);
-    return !!owner && owner[3] === key && Number.isSafeInteger(pid) && pid > 1 && recoveryProcessStartToken(pid) !== owner[2];
+    if (!owner || owner[3] !== key || !Number.isSafeInteger(pid) || pid <= 1) return false;
+    // The cache has only local start text. A different Mac display cannot prove PID reuse.
+    const current = recoveryProcessStartToken(pid);
+    return current === undefined || processStartMatches(pid, owner[2], undefined, current) === false;
   };
   const absentGroup = (pid: number): boolean => {
     if (!Number.isSafeInteger(pid) || pid < 2) return false;

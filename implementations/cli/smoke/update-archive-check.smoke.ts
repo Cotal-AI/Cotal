@@ -7,13 +7,14 @@
 import assert from "node:assert/strict";
 import childProcess, { ChildProcess, spawn } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import * as workspace from "@cotal-ai/workspace";
 import { defaultStartToken, processGroupMembers, processStartToken, updateStep, withUpdateTiming, withWindowsUpdateIdentity } from "@cotal-ai/workspace";
 import { checkReleaseArchives, ReleaseCheckTimedOut, ReleaseDateExcluded, ReleaseNotAvailable, startRecoveryArchiveCheck, waitForReleasePreflight } from "../src/commands/update-release.js";
+import { collectUpdateCaches } from "../src/commands/update-caches.js";
 import { runNpmAsync, type CommandResult } from "../src/commands/update-process.js";
 import type { UpdateRuntime } from "../src/commands/update.js";
 
@@ -108,6 +109,21 @@ const specsOf = (calls: Fake["calls"]): string[][] => calls.filter(call => call.
   const caches = new Set(run.calls.map(call => call.cache));
   check("clean check: every npm call uses the one private cache, and the same digest-checking options", caches.size === 1 && !caches.has(undefined) && run.calls.every(call => call.args.includes("--prefer-online") && call.args.includes("--cache")), [...caches]);
   check("clean check: archive downloads run with scripts off, as before", run.calls.filter(call => call.args[0] === "cache").every(call => call.args.includes("--ignore-scripts") && call.args.includes("--json")));
+}
+
+if (process.platform === "darwin") {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "archive-cleanup-")));
+  try {
+    const cache = (pid: number) => {
+      const dir = mkdtempSync(join(root, "cotal-release-check-"));
+      writeFileSync(join(dir, ".owner"), `${pid}\nanother local time\n`, { mode: 0o600 });
+      return dir;
+    };
+    const running = cache(process.pid), ended = cache(2147483647);
+    collectUpdateCaches(root);
+    check("a different local display keeps a running archive cache", existsSync(running));
+    check("an absent owner permits archive cache cleanup", !existsSync(ended));
+  } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
 // The first failure in discovery order is the one reported, whichever request failed first, and nothing is left running.
