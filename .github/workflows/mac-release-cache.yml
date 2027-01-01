@@ -1,0 +1,28 @@
+name: macOS release cache lifetime
+on:
+  push:
+    branches: [lane/mac-release-cache]
+permissions:
+  contents: read
+jobs:
+  cache:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: pnpm
+      - name: Confirm product revision
+        run: |
+          test "$(git rev-parse HEAD^)" = 2bfd0e09e157b2666cbef59f6e0f9503dede4e23
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/mac-release-cache.yml implementations/cli/smoke/mac-release-cache.mjs)"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter '@cotal-ai/cli...' build
+      - name: Check archive cache ownership
+        run: env -i PATH="$PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" LC_ALL=C TZ=UTC node implementations/cli/smoke/mac-release-cache.mjs
