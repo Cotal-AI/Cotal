@@ -41,29 +41,38 @@ async function run(prepare: (proc: pty.IPty) => void): Promise<{ output: string;
 }
 
 const alone = await run(() => {});
-// The 4095 bytes of the first read end in three bytes of a character, which the decoder may show as U+FFFD.
-const firstRead = alone.output.replace(/\ufffd$/, "");
-const complete = alone.output === text;
-check(`libuv ${process.versions.uv}: node-pty alone delivered ${complete ? "the whole output" : "only the first read"}`,
-  alone.code === 3 && (complete || (early && firstRead === "\u{1f642}".repeat(1023))), { length: alone.output.length, of: text.length });
+const bytes = Buffer.from(text);
+const cuts = [4095, 8190];
+// Early libuv can stop at either boundary. The decoder may omit the unfinished character or emit U+FFFD.
+const partialAt = (output: string) => cuts.find((cut) => {
+  const prefix = bytes.subarray(0, cut).toString("utf8");
+  return output === prefix || output === prefix.replace(/\ufffd$/, "");
+});
+const split = partialAt(alone.output);
+check(`libuv ${process.versions.uv}: node-pty alone delivered ${alone.output.length} of ${text.length} UTF-16 units`,
+  alone.code === 3 && (alone.output === text || (early && split !== undefined)), { code: alone.code, split });
+const twoReads = "\u{1f642}".repeat(2047);
+check("the raw control recognizes the second split by content, not length",
+  partialAt(twoReads) === 8190 && partialAt(`${twoReads}\ufffd`) === 8190 && partialAt(`${twoReads}x`) === undefined);
 const notes: string[] = [];
 const kept = await run((proc) => keepPtyRest(proc, (line) => notes.push(line)));
 check("the whole output arrives before the exit", kept.code === 3 && kept.output === text && notes.length === 0, { length: kept.output.length, of: text.length, notes });
 
-// Even when the raw pty delivered everything, exercise EOF with a split character and two reads left.
+// Exercise both splits even when the raw pty delivered everything.
 const dir = mkdtempSync(join(tmpdir(), "pty-rest-"));
 try {
-  const bytes = Buffer.from(text);
   const rest = join(dir, "rest");
-  writeFileSync(rest, bytes.subarray(4095));
-  const fd = openSync(rest, "r");
-  try {
-    const stream = new Readable({ encoding: "utf8", read() {} });
-    keepPtyRest({ fd, _socket: stream } as unknown as pty.IPty, line => notes.push(line));
-    stream.push(bytes.subarray(0, 4095));
-    stream.push(null);
-    check("the drain completes the split character before EOF", stream.read() === text && notes.length === 0, notes);
-  } finally { closeSync(fd); }
+  for (const cut of cuts) {
+    writeFileSync(rest, bytes.subarray(cut));
+    const fd = openSync(rest, "r");
+    try {
+      const stream = new Readable({ encoding: "utf8", read() {} });
+      keepPtyRest({ fd, _socket: stream } as unknown as pty.IPty, line => notes.push(line));
+      stream.push(bytes.subarray(0, cut));
+      stream.push(null);
+      check(`the drain completes the character split at byte ${cut} before EOF`, stream.read() === text && notes.length === 0, notes);
+    } finally { closeSync(fd); }
+  }
 } finally { rmSync(dir, { recursive: true, force: true }); }
 
 // A descriptor that cannot be read says nothing about the output, so it is reported.
