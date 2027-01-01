@@ -1319,7 +1319,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   if (hangup) return 129;
   rt.out(`Reconciling installed cotal-ai@${targetVersion}`);
   updateStep("reconcile"); const reconcileStarted = Date.now();
-  const child = await rt.spawnGlobal(root, "reconcile", rt.nodePath, [entry, "update", ...targetArgv(target)], env, true);
+  const child = await stillWorking(rt.out, `finishing the update to cotal-ai@${targetVersion}`, () => rt.spawnGlobal(root, "reconcile", rt.nodePath, [entry, "update", ...targetArgv(target)], env, true), rt.stillWorkingEveryMs);
   if (hangup) return 129;
   rt.out(`✓ installed reconciliation finished (${((Date.now() - reconcileStarted) / 1000).toFixed(1)} s)`);
   if (child.stderr) rt.stderr(child.stderr);
@@ -1361,7 +1361,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     const verified = execution ? (execution.verify(version), version === targetVersion ? execution.entry : join(root, "cotal-ai", "dist/cotal.js")) : rt.verifyGlobalEntry(root, version);
     const repairEnv: NodeJS.ProcessEnv = { ...rt.env, ...(prefix ? { npm_config_prefix: prefix } : {}), [UPDATE_TARGET_ENV]: version, [UPDATE_PARENT_ENV]: String(rt.pid), ...(rt.env.COTAL_AUTO_UPDATE !== "1" ? { [UPDATE_PARENT_WAITS_ENV]: "1" } : {}) };
     delete repairEnv[EXT_UPDATE_PARENT_ENV];
-    const result = await rt.spawnGlobal(root, "reconcile", rt.nodePath, [verified, "update", ...targetArgv(target)], repairEnv, true);
+    const result = await stillWorking(rt.out, `finishing the update to cotal-ai@${version}`, () => rt.spawnGlobal(root, "reconcile", rt.nodePath, [verified, "update", ...targetArgv(target)], repairEnv, true), rt.stillWorkingEveryMs);
     if (result.stderr) rt.stderr(result.stderr);
     if (result.stdout) rt.stdout(result.stdout);
     if (result.status !== 0) return false;
