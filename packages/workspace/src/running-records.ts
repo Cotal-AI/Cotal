@@ -63,8 +63,8 @@ function loadedVersion(): { store: string; id: string } | undefined {
 export interface SeatHolder { active: boolean; launched(pid?: number): void; ended(): void }
 
 /** Record an agent that this process is about to start from its own version. The record is there before the agent has a process, so a Manager
- *  that dies in between leaves the version protected until the computer starts again. After `launched` it names the agent's process alone and
- *  outlives the Manager. Undefined where this process does not run from a kept version. A write that fails is said once and tried again every
+ *  that dies in between leaves the version protected until the computer starts again, and on Windows, where the record has no boot, for good.
+ *  After `launched` it names the agent's process alone and outlives the Manager. Undefined where this process does not run from a kept version. A write that fails is said once and tried again every
  *  minute: it never stops a start. */
 function recordRunningSeat(report: (line: string) => void = line => console.error(line)): Omit<SeatHolder, "active"> | undefined {
   const at = loadedVersion();
