@@ -4,7 +4,8 @@
  *
  * Usage: pnpm release:cut <main-sha>
  *
- * Refuses a commit that is not main's head or carries no changeset. Waits for a packed version PR
+ * Refuses a commit that is not main's head or carries no changeset, and a release with a public package
+ * that has no readable npm record. Waits for a packed version PR
  * based on that commit, refusing source drift instead of selecting a newer release. Merges the
  * version PR by its head commit; the merge's push run publishes that pack. Then follows the run and
  * polls npm for the new `cotal-ai` version until it answers.
@@ -20,6 +21,7 @@
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertPackageRecords, cutRefusal, publishableNamesAt } from "./npm-package-records.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const RELEASE_BRANCH = "changeset-release/main";
@@ -85,6 +87,11 @@ const sha = attempt("git", ["rev-parse", "--verify", `${want}^{commit}`]);
 if (!sha) fail(`refused: ${want} is not a known commit`);
 requireRequestedMain(sha);
 if (changesets(sha).length === 0) fail(`refused: ${short(sha)} carries no changeset, so there is nothing to release`);
+try {
+  await assertPackageRecords({ names: publishableNamesAt(sha) });
+} catch (error) {
+  fail(cutRefusal(error));
+}
 
 let rel;
 let base;
