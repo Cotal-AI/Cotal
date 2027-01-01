@@ -21,7 +21,8 @@
  *    Manager starts another by itself. The next Manager must take both over, and the run must end by itself. With
  *    `--old-records` the first Manager records the starters as 0.255.1 does, and a Manager that compares as 0.255.1
  *    does runs in between and takes neither. With `--answer-first` the agent answers its step while the next Manager
- *    still checks whether it may take it over.
+ *    still checks whether it may take it over. With `--step-first` the run hands it that step only then, and with
+ *    `--end-first` the run ends then.
  *
  * Lines, live form:
  *  - L0 control: this process runs in a unit of this login's user service manager;
@@ -230,8 +231,8 @@ const stopCut = process.argv.includes("--requested-cut");
 const noteCut = stopCut ? "stopped-requested" : process.argv.includes("--sleep-cut") ? "sleep" : undefined;
 const unreadable = process.argv.includes("--unreadable-sign-in");
 const workflowCase = process.argv.includes("--workflow-agents"), oldRecords = process.argv.includes("--old-records");
-const answerFirst = process.argv.includes("--answer-first");
-assert.ok((!workflowCase || (live && !workerCase)) && (!oldRecords || workflowCase) && (!answerFirst || (workflowCase && !oldRecords)),
+const answerFirst = process.argv.includes("--answer-first"), endFirst = process.argv.includes("--end-first"), stepFirst = endFirst || process.argv.includes("--step-first");
+assert.ok((!workflowCase || (live && !workerCase)) && (!oldRecords || workflowCase) && (!(answerFirst || stepFirst) || (workflowCase && !oldRecords && !(answerFirst && stepFirst))),
   "--workflow-agents requires --real-user-manager on an isolated Linux test machine");
 assert.ok(!crash || live, "--manager-crash requires --real-user-manager on an isolated Linux test machine");
 assert.ok(!(noteCut && unreadable) && (crash || (!noteCut && !unreadable)));
@@ -610,12 +611,14 @@ async function checkWorkflowAgents(args: HostedStart, owner: string, m1: Hosted,
   const line = (text: string, ok: boolean, facts: unknown) => { lines.push([text, ok]); console.log(`${ok ? "PASS" : "FAIL"} ${text} ${JSON.stringify(facts)}`); };
   const held = (m: Hosted) => names.map((n) => agentsOf(m).get(n)).map((seat) => seat && { lifecycleUid: seat.lifecycleUid, pid: seat.handle.pid! });
   const starters = () => names.map((n) => readSeatRecord(args.root, args.space, n)?.agent.authorityParent ?? null);
-  const source = `const a = await spawn("${name}", { placement: { endpoint: "manager", instanceId: "${m1.state.instanceId}" }, events: false });\nconst r = await turn(a, { name: "check", deadline: "4m" });\nif (r.status !== "blocked") { throw "the step ended as " + r.status; }\n`;
+  const source = `const a = await spawn("${name}", { placement: { endpoint: "manager", instanceId: "${m1.state.instanceId}" }, events: false });\n${stepFirst ? 'await checkpoint("go", "Go on?", { timeout: "10m" });\n' : ""}${endFirst ? "" : 'const r = await turn(a, { name: "check", deadline: "4m" });\nif (r.status !== "blocked") { throw "the step ended as " + r.status; }\n'}`;
   const begun = await call("run-start", { source, file: "restart.cotal.js" }), { data } = begun;
   assert.ok(data?.runId, `the run must start: ${JSON.stringify(begun).slice(0, 300)}`);
   const alone = await m1.manager.startAgent({ name: "own_seat", events: false });
   assert.ok(alone.ok, `the Manager must start its own agent: ${JSON.stringify(alone).slice(0, 300)}`);
-  assert.ok(await until(() => runStep.asked && held(m1).every(Boolean), 90_000), "the step must reach the run's agent");
+  assert.ok(await until(() => (stepFirst || runStep.asked) && held(m1).every(Boolean), 90_000), "the step must reach the run's agent");
+  const status = async () => (await call("run-status", { runId: data.runId }).catch(() => undefined))?.data;
+  if (stepFirst) for (let i = 0; i < 60 && !JSON.stringify(await status() ?? "").includes("checkpoint:go"); i++) await wait(500);
   const before = held(m1), starts = before.map((seat) => processStartToken(seat!.pid));
   for (const n of names) { const seat = agentsOf(m1).get(n)!; recordedUnits.add(`cotal-seat-${seat.lifecycleUid}-${seat.handle.reference?.id}.scope`); }
   const running = () => before.every((seat, i) => processStartToken(seat!.pid) === starts[i]);
@@ -634,7 +637,7 @@ async function checkWorkflowAgents(args: HostedStart, owner: string, m1: Hosted,
   }
   let check = () => {};
   const checked = new Promise<void>((done) => { check = done; });
-  const next = second = await startHosted(args, answerFirst ? async (kind) => { if (kind === "manager-retained-agent-validation") await checked; } : undefined);
+  const next = second = await startHosted(args, answerFirst || stepFirst ? async (kind) => { if (kind === "manager-retained-agent-validation") await checked; } : undefined);
   if (answerFirst) {
     await until(() => (next.manager as unknown as { goalWriterComponent: { goalReconcileDone: boolean } }).goalWriterComponent.goalReconcileDone, 30_000);
     runStep.go();
@@ -643,9 +646,29 @@ async function checkWorkflowAgents(args: HostedStart, owner: string, m1: Hosted,
       runStep.told.includes("still taking over") && runStep.told.includes("The result is kept"), { told: runStep.told.slice(0, 300) });
     check();
   }
+  if (stepFirst) {
+    await until(() => (next.manager as unknown as { goalWriterComponent: { goalReconcileDone: boolean } }).goalWriterComponent.goalReconcileDone, 30_000);
+    let answered: any;
+    for (let i = 0; i < 60 && !answered?.ok; i++) { answered = await call("run-answer", { runId: data.runId, stepKey: "/checkpoint:go#0", value: true }).catch(() => undefined); if (!answered?.ok) await wait(500); }
+    assert.ok(answered?.ok, `the pause must take its answer: ${JSON.stringify(answered).slice(0, 300)}`);
+    await wait(8_000);
+    if (endFirst) {
+      check();
+      await until(() => held(next)[1] !== undefined && held(next)[0] === undefined && processStartToken(before[0]!.pid) !== starts[0], 30_000);
+      line("W8 a run that ends before the take-over still ends its own agent, and only that one", held(next)[0] === undefined && processStartToken(before[0]!.pid) !== starts[0] &&
+        isDeepStrictEqual(held(next)[1], before[1]), { held: held(next).map(Boolean), running: before.map((seat, i) => processStartToken(seat!.pid) === starts[i]), state: (await status())?.status?.state ?? null });
+      return lines;
+    }
+    const now = await status();
+    line("W7 a step that comes before the take-over waits for it", held(next).every((seat) => seat === undefined) && !runStep.asked && now?.status?.state === "running",
+      { state: now?.status?.state ?? null, held: held(next).map(Boolean), asked: runStep.asked });
+    if (now?.status?.state !== "running") console.log(`RUN ${JSON.stringify(now).slice(0, 1800)}`);
+    check();
+  }
   await until(() => held(next).every(Boolean), 60_000);
   line("W3 the next Manager holds both agents with their lifecycle and process", isDeepStrictEqual(held(next), before) && running(), { held: held(next).map(Boolean), running: running() });
   line("W4 each record names the starter the service stores", isDeepStrictEqual(starters(), stored), { recorded: starters() });
+  if (stepFirst) await until(() => runStep.asked, 30_000);
   runStep.go();
   let run: any;
   for (let i = 0; i < 90 && !["completed", "failed", "cancelled"].includes(run?.status?.state); i++) { await wait(1_000); run = (await call("run-status", { runId: data.runId }).catch(() => undefined))?.data; }
@@ -723,7 +746,8 @@ form: try {
   if (workflowCase) {
     await import("../../runtime/dist/index.js");
     workflowLines = await checkWorkflowAgents(start, owner, first!, async (command, input) =>
-      (await invokeCommand(nc, acc.space, await resolveService(nc, acc.space, "manager", epCaller, { instanceId: firstIdentity.instanceId }), command, input, { deadlineMs: 25_000 })).reply);
+      (await invokeCommand(nc, acc.space, await resolveService(nc, acc.space, "manager", epCaller, { instanceId: firstIdentity.instanceId }), command, input,
+        { deadlineMs: 25_000, ...(command === "run-answer" ? { target: { mode: "self" as const } } : {}) })).reply);
     break form;
   }
   // Idle presence can precede the launch record. The Manager writes it before settling the spawn goal.
@@ -856,7 +880,7 @@ if (workerCase) {
   process.exitCode = ok ? 0 : 1;
 } else if (workflowCase) {
   const left = (seatUnits() ?? [...recordedUnits]).filter((unit) => recordedUnits.has(unit));
-  const wanted = oldRecords || answerFirst ? 5 : 4, good = workflowLines.filter(([, ok]) => ok).length;
+  const wanted = endFirst ? 2 : oldRecords || answerFirst || stepFirst ? 5 : 4, good = workflowLines.filter(([, ok]) => ok).length;
   if (left.length) console.log(`FAIL ${left.length} seat scopes are still listed after the run`);
   emitSentinel({ passed: good, failed: Math.max(wanted, workflowLines.length) - good });
   process.exit(good === wanted && !fatal && !left.length ? 0 : 1);

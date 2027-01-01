@@ -627,7 +627,7 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     new EpEnvelopeError(outcome === "unknown" ? "deadline-exceeded" : "unavailable", "no reply", [{ kind: EP_UNANSWERED, endpoint: EP, command, rail: "versioned" }] as never, outcome);
   const refusal = { reply: { ok: false, error: { code: "internal", message: "timeout" } } } as never;
   const unrun = { reply: { ok: false, error: { code: "unavailable", message: "not reconciled yet", outcome: "not-executed" } } } as never;
-  const step = async (fail: () => never | Promise<never>, how: { stays?: number; leaves?: number; holds?: boolean; until?: number; cancelAt?: number; accepted?: unknown; host?: string }) => {
+  const step = async (fail: () => never | Promise<never>, how: { stays?: number; leaves?: number; holds?: boolean; until?: number; cancelAt?: number; accepted?: unknown; host?: string; again?: number }) => {
     const { link, nc } = linked(), started = Date.now(), signal = { cancelled: false, reason: "the race was lost", onCancel: () => {} };
     if (how.cancelAt !== undefined) setTimeout(() => { signal.cancelled = true; }, how.cancelAt);
     if (how.stays) setTimeout(() => back(link), how.stays);
@@ -640,7 +640,7 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
       else if (how.stays) link.away = true;
       else if (!how.holds && calls === 1) back(link);
       return fail();
-    }, { nc, own: IID, ...(how.host === undefined ? {} : { host: how.host }), accepted: async () => { readAway ||= link.away; return how.accepted; }, signal, ...(how.until === undefined ? {} : { until: started + how.until }), now: () => Date.now() })
+    }, { nc, own: IID, ...(how.host === undefined ? {} : { host: how.host }), accepted: async () => { readAway ||= link.away; return how.accepted; }, signal, ...(how.until === undefined ? {} : { until: started + how.until }), ...(how.again === undefined ? {} : { refusedUntil: started + how.again }), now: () => Date.now() })
       .catch((e: unknown) => e), 20_000, "the step");
     return { out, calls, lastCall, readAway, ms: Date.now() - started };
   };
@@ -687,6 +687,20 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
   c("one whose broker goes away as well is given back when the broker answers, and not read before", openAway.out === nobody && openAway.calls === 2 && !openAway.readAway && openAway.ms >= 4_900, openAway);
   c("or ends by its deadline, when that comes first", openAwayDue.out instanceof StepDue && openAwayDue.calls === 2 && !openAwayDue.readAway && openAwayDue.ms < 5_000, openAwayDue);
   c("one that is not cancelled asks its Manager again", openOn.out instanceof StepDue && openOn.calls > 1, openOn);
+
+  // A Manager that says that nothing ran, as while it is still taking over the step's agent.
+  const served = { reply: { ok: true } } as never;
+  let refused = 0;
+  const [taken, neverTaken, atOnce, elsewhere] = await Promise.all([
+    step(() => refused++ < 3 ? unrun : served, { holds: true, again: 10_000 }),
+    step(() => unrun, { holds: true, again: 1_000 }),
+    step(() => unrun, { holds: true }),
+    step(() => { throw nobody; }, { holds: true, again: 10_000, host: "another" }),
+  ]);
+  c("a step is asked for again after a refusal that ran nothing, until its Manager serves it", taken.out === served && taken.calls === 4, taken);
+  c("the asking ends with the time that the step gave it", neverTaken.out instanceof StepDue && neverTaken.out.message.endsWith("not reconciled yet") && neverTaken.calls > 2 && neverTaken.ms >= 1_000 && neverTaken.ms < 2_500, neverTaken);
+  c("a step that gives it no time gets the refusal at once", atOnce.out === unrun && atOnce.calls === 1, atOnce);
+  c("and silence from a placed host is not waited for", elsewhere.out === nobody && elsewhere.calls === 1, elsewhere);
 
   // A wait pulls once for each look at its cancel and its deadline.
   {
@@ -981,7 +995,7 @@ done();
 // from this file produced exactly that, a passing run one cell lighter. An assertion silently
 // stops being paid for the moment nobody counts it, which is the same way a displaced mutation
 // anchor stops grading without anything going red.
-const EXPECTED_CELLS = 98;
+const EXPECTED_CELLS = 102;
 const ran = ok + fail;
 if (ran !== EXPECTED_CELLS) {
   console.error(

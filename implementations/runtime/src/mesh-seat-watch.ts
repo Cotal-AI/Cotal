@@ -165,7 +165,7 @@ export class SeatWatch {
           target: { mode: "owner", owner: seat.owner, actor: seat.actor, lifecycleUid: uid },
           ...(seat.participant ? { participant: true } : {}),
         });
-      }, { nc: this.deps.nc(), own: this.binding.instanceId, host: seat.host, accepted: () => readGoalStatus(actx, ref), signal, until: deadlineAt, now: () => this.now(), ...(seat.participant ? { retryUnavailable: true } : {}) });
+      }, { nc: this.deps.nc(), own: this.binding.instanceId, host: seat.host, accepted: () => readGoalStatus(actx, ref), signal, until: deadlineAt, now: () => this.now(), ...(seat.participant ? { retryUnavailable: true } : { refusedUntil: deadlineAt }) });
     } catch (err) {
       // Nobody is left to tell, and the pause ends by its deadline.
       if (err instanceof StepDue) return;
