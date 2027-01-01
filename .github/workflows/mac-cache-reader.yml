@@ -1,0 +1,31 @@
+name: macOS release cache reader
+on:
+  push:
+    branches: [lane/mac-cache-reader]
+permissions:
+  contents: read
+jobs:
+  cache:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: pnpm
+      - name: Confirm product, unchanged writer and original cache fixture
+        run: |
+          test "$(git rev-parse HEAD^)" = dc6bdfd1a587795bbae59b731a8b9f53f90239d6
+          test "$(git rev-parse HEAD~3)" = 6b1353060b65738981756e97fcc61b8927488ac7
+          git diff --exit-code HEAD~3 HEAD^ -- implementations/cli/src/commands/update-release.ts
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/mac-cache-reader.yml implementations/cli/smoke/mac-release-cache.mjs)"
+          test "$(git rev-parse HEAD:implementations/cli/smoke/mac-release-cache.mjs)" = d5b30de999d415815f50757f4fe60b6a93468754
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter '@cotal-ai/cli...' build
+      - name: Live and exited cache owners
+        run: env -i PATH="$PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" LC_ALL=C TZ=UTC node implementations/cli/smoke/mac-release-cache.mjs
