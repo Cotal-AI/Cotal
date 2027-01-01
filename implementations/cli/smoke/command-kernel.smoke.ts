@@ -2135,6 +2135,30 @@ for (const [code, summary, deferred] of [
   assert.equal(fixture.events.some(event => event === "global:reconcile"), !deferred, "only a real install failure enters repair");
 }
 
+// npm's own folder can hold an older release than the one in use, because a staged update keeps its version beside it. A stopped
+// update names the version in use, in its message and in the saved record.
+{
+  const root = mkdtempSync(join(tmpdir(), "cotal-stopped-version-"));
+  mkdirSync(join(root, "cotal-ai"));
+  writeFileSync(join(root, "cotal-ai", "package.json"), '{"name":"cotal-ai","version":"0.9.0"}');
+  try {
+    const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : root }), spawn: () => ({ status: 1 }) });
+    fixture.rt.globalVersion = () => "0.13.1";
+    fixture.rt.prepareExecution = async () => ({
+      entry: join(root, "cotal-ai/dist/cotal.js"), journal: "/private/execution.json",
+      async preflight() {}, publish() {}, restore() {}, verify() {},
+    });
+    assert.equal(await executeUpdate(true, fixture.rt), 1);
+    const saved = readUpdateRecovery();
+    assert.equal(saved?.phase, "paused");
+    assert.equal(saved?.installed, "0.13.1", "the saved record names the version in use");
+    assert.match(fixture.events.filter(event => event.startsWith("err:")).join("\n"), /Update stopped: installed cotal-ai 0\.13\.1; .*repair failed/);
+  } finally {
+    clearUpdateRecovery();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 // A waiting updater rechecks the selected release, releases its reservation before re-entry,
 // preserves the user's selection and consent, and never rolls back another updater's result.
 for (const installed of ["0.13.2", "0.13.3"]) {
