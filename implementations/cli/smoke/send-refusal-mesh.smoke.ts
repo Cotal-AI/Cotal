@@ -15,20 +15,22 @@
  * stored, because the one-shot sender consumes nothing and so never created the space's streams
  * (#7045). It now creates them, as a chat session does. A space this machine started whose streams
  * are gone still refuses `TARGET_UNAVAILABLE`.
+ * A restart of the broker alone keeps the stored streams and loses the presence bucket, which is kept
+ * in memory. `send`, `who` and an agent name that bucket and `cotal up`, not a broken store.
  *
  * Starts one static-auth broker and one open broker owned by this suite, registers the auth space
  * under a sandboxed COTAL_HOME, and drives the built binary from the space's root.
  *
  * Run: pnpm smoke:send-refusal-mesh
  */
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
-import { chatStream, CotalEndpoint, createSpaceAuth, DEFAULT_SPACE, dmStream, isReachable, mintCreds, mintLifecycleUid, newIdentity, presenceBucket, provisionAgent, seedChannelRegistry, serverConfig, setupSpaceStreams, taskStream } from "@cotal-ai/core";
+import { chatStream, CotalEndpoint, createSpaceAuth, DEFAULT_SPACE, dmStream, isReachable, mintCreds, mintLifecycleUid, newIdentity, presenceBucket, provisionAgent, reconcileSpaceMemoryBuckets, seedChannelRegistry, serverConfig, setupSpaceStreams, taskStream } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, recordMesh, removeMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -131,6 +133,7 @@ async function sleepingPresenceEvents(
 let issuer: CotalEndpoint | undefined;
 let recipient: CotalEndpoint | undefined;
 let inspector: Awaited<ReturnType<typeof connect>> | undefined;
+let restarted: ChildProcess | undefined;
 
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 25, delayMs: 200 });
@@ -514,6 +517,36 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
     releaseCapBroker();
     removeMesh(capSpace);
   }
+
+  const late = newIdentity(), lateUid = mintLifecycleUid();
+  const lateCreds = await provisionAgent(issuer, auth, late, { lifecycleUid: lateUid, subscribe: [], allowSubscribe: [], durableMembership: false });
+  const register = async (): Promise<string> => {
+    const agent = new CotalEndpoint({ servers, space, creds: lateCreds, lifecycleUid: lateUid, channels: [], consume: false, watchPresence: false, registerPresence: true, card: { name: "late", kind: "agent", id: late.id } });
+    agent.on("error", () => {});
+    try { await agent.start(); return "registered"; } catch (error) { return (error as Error).message; } finally { await agent.stop().catch(() => {}); }
+  };
+  recipient.on("error", () => {});
+  await killAndAwaitExit(broker);
+  restarted = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
+  teardownOnSignal(restarted, dir);
+  await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 25, delayMs: 200 });
+  for (const args of [["send", "-c", "general", "never stored"], ["who"]]) {
+    const r = run([...args, "--space", space, "--json"]);
+    check(`${args[0]} after a restart of the broker alone names the lost presence bucket and the start that creates it, exit 2`,
+      r.status === 2 && r.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && r.envelope.error.message?.startsWith(`the broker of ${space} has no presence bucket`) === true
+        && r.envelope.error.remedy === `run \`cotal up\` in ${root}, which creates it again`, shown(r));
+  }
+  const refused = await register();
+  check("an agent that registers after that restart is told the same and not that the store is broken",
+    refused.startsWith("presence registration failed") && refused.includes("has no presence bucket") && refused.includes("`cotal up`") && !refused.includes("latched"), refused);
+  let failure = recipient.presenceWriteFailure();
+  for (const until = Date.now() + 20_000; Date.now() < until && !failure?.error?.includes("jetstream"); await wait(250)) failure = recipient.presenceWriteFailure();
+  check("an agent that was running through it names the lost bucket in its write failure", failure?.error?.includes("has no presence bucket") === true && failure.error.includes("`cotal up`"), failure);
+  await reconcileSpaceMemoryBuckets({ servers, space, creds: provisionerCreds });
+  const stored = run(["send", "-c", "general", "after the restart", "--space", space, "--json"]);
+  check("once the bucket is created again, a send is stored", stored.status === 0 && stored.envelope?.result?.stored === true, shown(stored));
+  const registered = await register();
+  check("and the same agent registers", registered === "registered", registered);
 } catch (error) {
   check("scenario completed", false, (error as Error).stack ?? String(error));
 } finally {
@@ -521,6 +554,7 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
     if (result.status === "rejected") check("fixture connections closed", false, result.reason);
   }
   await killAndAwaitExit(broker);
+  if (restarted) await killAndAwaitExit(restarted);
   await killAndAwaitExit(openBroker);
   releaseBroker();
   releaseOpenBroker();

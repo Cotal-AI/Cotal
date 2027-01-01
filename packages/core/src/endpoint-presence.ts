@@ -58,6 +58,18 @@ export class PresenceWriteStuckError extends Error {
   }
 }
 
+/** A presence write that no stream took. A broker that answers this way has no presence bucket, or its
+ *  JetStream has stopped. */
+function isUntakenWrite(e: unknown): boolean {
+  return isStreamNotFound(e) || (e instanceof Error && e.cause instanceof RequestError && e.cause.isNoResponders());
+}
+
+/** What an operator does about a presence write that no stream took. Undefined for any other failure. */
+export function lostPresenceBucketAdvice(e: unknown): string | undefined {
+  if (!isUntakenWrite(e)) return undefined;
+  return "The broker has no presence bucket for this space: it is kept in memory, and a broker restart loses it. `cotal up`, run by whoever runs the space, creates it again. A broker whose JetStream has stopped answers the same way";
+}
+
 /** Presence publication, local roster materialization and observer freshness for one endpoint. */
 export class EndpointPresence {
 
@@ -515,13 +527,12 @@ export class EndpointPresence {
       this.presencePutSettled = Math.max(this.presencePutSettled ?? 0, generation);
       if (epoch === this.lifecycle.presenceEpoch && !this.lifecycle.stopped && !superseded) {
         this.presenceWriteFailingSince ??= Date.now();
-        this.lastPresenceWriteError = (e as Error)?.message ?? String(e);
+        const advice = lostPresenceBucketAdvice(e), message = (e as Error)?.message ?? String(e);
+        this.lastPresenceWriteError = advice ? `${message}. ${advice}` : message;
         this.presenceWriteFailures++;
         this.escalatePresenceWriteFailureIfStuck();
       }
-      if (retryMissing && this.presenceRecoveryAfter !== undefined && generation > this.presenceRecoveryAfter &&
-        (isStreamNotFound(e) ||
-        (e instanceof Error && e.cause instanceof RequestError && e.cause.isNoResponders()))) {
+      if (retryMissing && this.presenceRecoveryAfter !== undefined && generation > this.presenceRecoveryAfter && isUntakenWrite(e)) {
         if (await this.restorePresence(epoch)) return;
       }
       if (e instanceof TimeoutError)
