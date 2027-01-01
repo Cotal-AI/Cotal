@@ -947,6 +947,18 @@ try {
         const open = existsSync(join(setupHome, 'service-update.json')) ? JSON.parse(readText(join(setupHome, 'service-update.json'))) : null;
         check('The handover stays open for a later run to finish', open?.phase === 'copying');
         check('The unrelated program was left running', running(again));
+        // With a handover nobody can read, setup doesn't know whether the service ran, so it says nothing about it.
+        const handoverFile = join(setupHome, 'service-update.json'), kept = readFileSync(handoverFile);
+        writeFileSync(handoverFile, '{');
+        try {
+          const unread = await runUser(candidate, ['/P', '/UPDATE'], 420_000);
+          report.unreadRun = unread;
+          const said = JSON.parse(readText(join(setupHome, 'result.json')));
+          report.unreadDiagnostic = said;
+          check('With an unreadable handover the refusal names the program and says nothing about the service', unread.code === 21 && said.code === 21
+            && said.message.includes(`node.exe (${again.pid})`) && said.message.endsWith('. An earlier setup did not finish.'));
+          check('That run left the program running and the handover as it was', running(again) && readText(handoverFile) === '{');
+        } finally { writeFileSync(handoverFile, kept); }
       } finally { if (running(again)) { const ended = new Promise(resolve => again.once('exit', resolve)); again.kill(); await ended; } }
       const third = await runUser(candidate, ['/P', '/UPDATE'], 420_000);
       report.finishRun = third;

@@ -427,7 +427,10 @@ public static class HeldFiles {
     $live=@($ownedRows | Where-Object { !$apps.Contains([int]$_.pid) })
     if ($live.Count -ne 0) {
       $names=@($live | ForEach-Object { '{0} ({1})' -f $_.name,$_.pid }) -join ', '
-      throw "Close programs using this installation before retrying: $names. An earlier setup did not finish, so the background service stays off until setup finishes."
+      # The service is only called off where that was read: it ran before the earlier setup, and has no instance now.
+      $serviceOff=!$damaged -and $state.installed -and $state.running -and $owned -and !$owned.foreign -and $owned.task.GetInstances(0).Count -eq 0
+      $unfinished=$(if ($serviceOff) { 'An earlier setup did not finish, so the background service stays off until setup finishes.' } else { 'An earlier setup did not finish.' })
+      throw "Close programs using this installation before retrying: $names. $unfinished"
     }
     if ($owned -and !$owned.foreign -and $owned.task.GetInstances(0).Count -ne 0) { throw 'The owned task still has a native instance. No replacement was authorized.' }
     if ($damaged) {
