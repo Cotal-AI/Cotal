@@ -1,4 +1,4 @@
-import { ConnectionError, wsconnect, type WsConnectionOptions, type NatsConnection } from "@nats-io/nats-core";
+import { ConnectionError, TimeoutError, wsconnect, type WsConnectionOptions, type NatsConnection } from "@nats-io/nats-core";
 
 /** How long a close waits for the peer to answer the websocket closing handshake. */
 export const CLOSE_ANSWER_MS = 5_000;
@@ -52,6 +52,8 @@ class DialedWebSocket {
   private readonly target: string;
   private readonly startedAt = Date.now();
   private openedAt?: number;
+  /** Whether the server has sent anything. */
+  private heard = false;
   private closeTimer?: ReturnType<typeof setTimeout>;
   private finished = false;
   private errorHandler: Handler = null;
@@ -67,7 +69,10 @@ class DialedWebSocket {
       this.openedAt = Date.now();
       this.onopen?.(event);
     };
-    this.socket.onmessage = (event) => this.onmessage?.(event);
+    this.socket.onmessage = (event) => {
+      this.heard = true;
+      this.onmessage?.(event);
+    };
     this.socket.onerror = (event) => {
       if (this.finished) return;
       const reason = givenReason(event) || "the runtime gave no reason";
@@ -109,6 +114,13 @@ class DialedWebSocket {
 
   get opened(): boolean {
     return this.openedAt !== undefined;
+  }
+
+  /** How far a dial got that ran out of time. */
+  get unanswered(): string {
+    const waited = duration(Date.now() - this.startedAt);
+    if (this.heard) return `${this.target} did not finish the sign-in within ${waited}`;
+    return `${this.target} gave no answer within ${waited}: the websocket ${this.openedAt === undefined ? "did not open" : "opened, but nothing came"}`;
   }
 
   get url(): string {
@@ -175,7 +187,11 @@ export async function connectWebSocket(options: WsConnectionOptions): Promise<Na
       socket = new DialedWebSocket(url);
       return { socket: socket as unknown as WebSocket };
     },
-  }).catch((error: unknown) => { throw describe(error); });
+  }).catch((error: unknown) => {
+    // nats-core ends a dial at its time limit with the bare word "timeout". The type stays, which unansweredDial reads.
+    if (error instanceof TimeoutError && socket) error.message = socket.unanswered;
+    throw describe(error);
+  });
   const closed = nc.closed().then(describe);
   nc.closed = () => closed;
   return nc;
