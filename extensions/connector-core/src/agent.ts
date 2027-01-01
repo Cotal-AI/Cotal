@@ -346,16 +346,15 @@ export class MeshAgent extends EventEmitter {
     return this._transportConnected;
   }
 
-  /** Current connection failure, including repeated presence writes refused on a live transport.
-   *  A successful write clears that diagnosis. Pre-bind failures survive stop for post-mortem use. */
+  /** Current connection failure, including repeated presence writes or acknowledgements refused on a
+   *  live transport. A successful write clears the first. Pre-bind failures survive stop for post-mortem use. */
   get connectionIssue(): string | undefined {
-    const presence = this._connected && this._transportConnected && !this._stopping
-      ? this.presenceWriteFailure
-      : undefined;
+    const live = this._connected && this._transportConnected && !this._stopping;
+    const presence = live ? this.presenceWriteFailure : undefined;
     if (presence !== undefined && presence.consecutiveFailures >= 2) {
       return `presence writes to bucket ${JSON.stringify(presence.bucket)} have failed ${presence.consecutiveFailures} consecutive times: ${presence.error ?? "write failed"}`;
     }
-    return this.lastConnectionError;
+    return (live ? this.ep.acknowledgementRefusal() : undefined) ?? this.lastConnectionError;
   }
 
   /** #1356: the space's presence bucket has been refusing writes since this time, or `undefined`.
@@ -490,7 +489,7 @@ export class MeshAgent extends EventEmitter {
     if (this._connected) {
       if (this.channelDeliveryIssue) return "degraded";
       if ((this.presenceWriteFailure?.consecutiveFailures ?? 0) >= 2) return "degraded";
-      if (!this._transportConnected) return "degraded";
+      if (!this._transportConnected || this.ep.acknowledgementRefusal() !== undefined) return "degraded";
       const held = this.automaticQueueStalledForMs();
       return held !== undefined && held >= AUTOMATIC_QUEUE_STALL_MS ? "stalled" : "ready";
     }

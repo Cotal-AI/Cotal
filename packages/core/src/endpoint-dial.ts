@@ -10,6 +10,7 @@ import {
   TimeoutError,
   ConnectionError,
 } from "@nats-io/transport-node";
+import { brokerAckSubjects } from "./broker-floor.js";
 import { allowSlowConnects, slowConnectWithin } from "./slow-connects.js";
 import { connectWebSocket } from "./websocket-dial.js";
 import { type PushConsumer } from "@nats-io/jetstream";
@@ -146,6 +147,18 @@ export function describeStatusError(err: Error): Error {
     );
   }
   return err;
+}
+
+/** Why the broker refused an acknowledgement in the longer form of nats-server 2.16, which Cotal's
+ *  credentials do not allow. Undefined for every other error. */
+export function refusedAcknowledgement(err: unknown, version: string | undefined): string | undefined {
+  // `$JS.ACK.<stream>.<consumer>…` has nine tokens. The longer form adds the domain and the account.
+  if (!(err instanceof PermissionViolationError) || err.operation !== "publish"
+    || !err.subject.startsWith("$JS.ACK.") || err.subject.split(".").length < 11) return undefined;
+  const cure = version !== undefined && brokerAckSubjects(version) === "unavailable"
+    ? "Cotal supports nats-server up to 2.16"
+    : "add `feature_flags { js_ack_fc_v2: false }` to its configuration";
+  return `the broker (nats-server ${version ?? "of an unknown version"}) refuses this session's message acknowledgements and delivers the same messages again: ${cure}`;
 }
 
 /** Keep expected broker expiry observable without requiring an error listener. */

@@ -53,6 +53,8 @@ const AGENT_OWNER_SIDE: Record<string, string> = {
   'this.ep.on("transport", (e: TransportState) => {': "edge listener",
   'this.ep.on("connection", (e: { connected: boolean }) => {': "edge listener",
   "return this.ep.presenceWriteFailure();": "lifecycle: connection health",
+  "return (live ? this.ep.acknowledgementRefusal() : undefined) ?? this.lastConnectionError;": "lifecycle: connection health",
+  'if (!this._transportConnected || this.ep.acknowledgementRefusal() !== undefined) return "degraded";': "lifecycle: connection health",
   "const { owner, actor } = this.ep.principal;": "lifecycle: the local consumer claim",
   "if (!this._connected) await this.ep.start();": "lifecycle",
   "await this.ep.stop();": "lifecycle",

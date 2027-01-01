@@ -1,5 +1,7 @@
 /** D10 broker-floor gate proofs: version parsing, floor comparison, and loud refusals. */
+import { PermissionViolationError } from "@nats-io/transport-node";
 import { brokerAckSubjects, meetsBrokerFloor, parseServerVersion, requireBrokerFloor } from "../src/broker-floor.js";
+import { refusedAcknowledgement } from "../src/endpoint-dial.js";
 
 let pass = 0;
 const ok = (name: string, cond: boolean, extra?: unknown) => {
@@ -32,6 +34,13 @@ for (const [version, want] of [
   ["2.12.0", "default"], ["2.15.9", "default"], ["2.16.0-RC.1", "setting"], ["2.16.0-dev", "setting"], ["2.16.4", "setting"],
   ["2.17.0", "unavailable"], ["3.0.0", "unavailable"], ["nightly", null],
 ] as const) ok(`acknowledgement subjects of ${version}: ${want}`, brokerAckSubjects(version) === want);
+
+const LONG_ACK = "$JS.ACK._.ACCOUNT.CHAT_lab.reader.1.7.7.1.0";
+const refusal = (subject: string, operation: "publish" | "subscription" = "publish") => new PermissionViolationError("refused", operation, subject);
+ok("a refused long acknowledgement names the line for 2.16", refusedAcknowledgement(refusal(LONG_ACK), "2.16.0")?.includes("add `feature_flags { js_ack_fc_v2: false }`") === true);
+ok("from 2.17 on it names the newest supported version", refusedAcknowledgement(refusal(LONG_ACK), "2.17.0")?.endsWith("Cotal supports nats-server up to 2.16") === true);
+ok("any other refusal stays an ordinary one", [refusal("$JS.ACK.CHAT_lab.reader.1.7.7.1.0"), refusal(LONG_ACK, "subscription"), refusal("a.b.c.d.e.f.g.h.i.j.k"), new Error(LONG_ACK)]
+  .every((error) => refusedAcknowledgement(error, "2.16.0") === undefined));
 
 requireBrokerFloor({ info: { version: "2.12.0" } });
 ok("gate passes at the floor", true);

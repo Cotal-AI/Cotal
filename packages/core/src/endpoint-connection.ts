@@ -17,7 +17,7 @@ import { openChannelRegistry } from "./channels.js";
 import { drainAndClose } from "./connection-cleanup.js";
 import { withDeadline } from "./deadline.js";
 import { watchCleanupScope } from "./endpoint-reply-waits.js";
-import { bearerExpiryMs, bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, decodeBearerScope, describeStatusError, expiryAwareErrorEvent, isAuthRejection, isPublishPermissionDenied, kvWatchConsumer } from "./endpoint-dial.js";
+import { bearerExpiryMs, bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, decodeBearerScope, describeStatusError, expiryAwareErrorEvent, isAuthRejection, isPublishPermissionDenied, kvWatchConsumer, refusedAcknowledgement } from "./endpoint-dial.js";
 import type { TransportState } from "./endpoint-options.js";
 import { credsRenewalDelayMs } from "./identity.js";
 import { connectionAcceptedToken, type IssuedSubjectPermissions, issuedPermitsSubject, readAcceptedRow } from "./issued-authority.js";
@@ -35,6 +35,10 @@ import type { CotalMessage } from "./types.js";
 import { type Consumer, type ConsumerInfo, type PushConsumer, JetStreamApiCodes, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { type KV, Kvm } from "@nats-io/kv";
 import { PermissionViolationError, RequestError, type NatsConnection } from "@nats-io/transport-node";
+
+/** How long a refused acknowledgement describes the connection. The broker delivers an unacknowledged
+ *  message again within this time, so a refusal that lasts renews itself. */
+const ACK_REFUSAL_CURRENT_MS = 5 * 60_000;
 
 /** A Direct Get cannot distinguish a missing bucket from an unanswered read. Ask for the
  *  bucket's status and accept only a broker-confirmed absence. */
@@ -762,6 +766,7 @@ export class EndpointConnection {
           continue;
         }
         if (s.type === "reconnect") {
+          this.conn.ackRefusal = undefined;
           this.parts.credentials.armAuthExpiryReconnectFence(nc);
           try {
             if (this.identity.issuedUserAuthority) await this.readIssuedGeneration(nc);
@@ -818,6 +823,14 @@ export class EndpointConnection {
         if (s.error instanceof PermissionViolationError && s.error.operation === "publish"
           && this.isOwnWatchDelete(s.error.subject))
           continue;
+        const ackRefused = refusedAcknowledgement(s.error, nc.info?.version);
+        if (ackRefused !== undefined) {
+          const known = this.acknowledgementRefusal() !== undefined;
+          this.conn.ackRefusal = { nc, at: Date.now(), reason: ackRefused };
+          // One line for the condition. The broker refuses every further acknowledgement the same way.
+          if (!known) this.emit("error", new Error(ackRefused, { cause: s.error }));
+          continue;
+        }
         if (!this.reportSubscriptionDenial(s.error)) this.emit(expiryAwareErrorEvent(s.error, this.deps.listenerCount("error") > 0), describeStatusError(s.error));
       }
     })().catch((e) => {
@@ -838,6 +851,13 @@ export class EndpointConnection {
     if (this.lifecycle.stopped) return;
     this.emit("transport", { connected: true, server: nc.getServer() } satisfies TransportState);
     this.publishBearerScope(nc);
+  }
+
+  /** Why the broker refuses the acknowledgements of the current connection, while the last refusal is
+   *  recent. A refusal for any other reason is an ordinary permission error and is not reported here. */
+  acknowledgementRefusal(): string | undefined {
+    const last = this.conn.ackRefusal;
+    return last !== undefined && last.nc === this.conn.nc && Date.now() - last.at < ACK_REFUSAL_CURRENT_MS ? last.reason : undefined;
   }
 
   private publishBearerScope(nc: NatsConnection): void {
