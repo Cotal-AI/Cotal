@@ -51,6 +51,10 @@ curl -fsSL https://get.cotal.ai | sh -s -- --version <target-version> --no-setup
 npm install -g cotal-ai@<target-version>
 ```
 
+npm removes the installed files before it writes the new ones. A `cotal` command that starts in those seconds can fail, also when an agent's hook or connector runs it. Pause that work first, or run the command again once npm has finished.
+
+On Linux and macOS, `cotal update --self` prepares the newest release beside the installed one and then switches to it. Commands that start during that update keep working.
+
 ### pnpm installation
 
 ```bash
