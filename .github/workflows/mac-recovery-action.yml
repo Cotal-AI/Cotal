@@ -1,0 +1,28 @@
+name: macOS update recovery decision
+on:
+  push:
+    branches: [lane/mac-recovery-action]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: pnpm
+      - name: Confirm unchanged product
+        run: |
+          test "$(git rev-parse HEAD^)" = d0d2a08fc42c202437ecddae0439cbbfe7991ca4
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/mac-recovery-action.yml packages/workspace/smoke/mac-recovery-action.mjs)"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter '@cotal-ai/workspace...' build
+      - name: Read the recovery decision for a live writer
+        run: env -i PATH="$PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" TZ=UTC LC_ALL=C node packages/workspace/smoke/mac-recovery-action.mjs
