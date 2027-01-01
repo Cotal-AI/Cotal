@@ -56,7 +56,7 @@ const { Manager } = await import("../../manager/src/manager.js");
 const { managerRailGone, pinnedLivenessProbe, scatterResolveCommands } = await import("../../../packages/workspace/dist/control/index.js");
 const { pickFreePort } = await import("../../../packages/core/smoke/_free-port.js");
 
-const EXPECTED_CELLS = 45;
+const EXPECTED_CELLS = 46;
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -431,6 +431,13 @@ try {
     shared.status === 2 && sharedReply?.error?.code === "TARGET_UNAVAILABLE" && sharedReply.error.message === "no manager answered, so the launch was not sent and nothing was launched" &&
       sharedReply.error.remedy?.includes("--on <instance>") === true && !shared.stdout.includes("kill") && !shared.stdout.includes(`pid ${ownManager.pid}`),
     { status: shared.status, out: shared.stdout.slice(0, 900), err: shared.stderr.slice(-600) });
+  const roster = await cli(["ps", "--json", "--space", SPACE]);
+  let rosterReply: { error?: { code?: string; message?: string; remedy?: string } } | undefined;
+  try { rosterReply = JSON.parse(roster.stdout); } catch { /* reported below */ }
+  check("ps names no process for the same silence, advises no kill and points to status",
+    roster.status === 2 && rosterReply?.error?.code === "TARGET_UNAVAILABLE" && rosterReply.error.message === "no manager answered, so no agents were listed" &&
+      rosterReply.error.remedy?.includes(`status --space ${SPACE}`) === true && !roster.stdout.includes("kill") && !roster.stdout.includes(`pid ${ownManager.pid}`),
+    { status: roster.status, out: roster.stdout.slice(0, 900), err: roster.stderr.slice(-600) });
   rmSync(ownPidfile, { force: true });
   ownManager.kill("SIGKILL");
   releaseOwn();
