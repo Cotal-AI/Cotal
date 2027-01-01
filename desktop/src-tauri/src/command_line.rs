@@ -3,9 +3,11 @@
 //! The launcher sits in a `bin` folder of its own inside the installation, so an update replaces
 //! it in place and uninstalling removes it. That folder always goes last on PATH: a `cotal` that npm
 //! or the shell installer already put on PATH stays the one that runs.
-//! Windows installers add the folder to the user PATH and remove it again on uninstall. A macOS
-//! disk image runs no installer, so the app adds the line itself the first time it runs from a
-//! lasting location. Linux packages link `/usr/bin/cotal` in their own scripts.
+//! Windows installers add the folder to the PATH of the account that runs them and remove it again
+//! on uninstall. Another account of that computer never ran an installer, so from Program Files the
+//! app adds the folder there the first time it opens. A macOS disk image runs no installer either, so
+//! the app adds the line itself the first time it runs from a lasting location. Linux packages link
+//! `/usr/bin/cotal` in their own scripts.
 
 use std::path::{Path, PathBuf};
 #[cfg(any(test, all(target_os = "macos", feature = "desktop")))]
@@ -70,6 +72,71 @@ pub fn shell_path_line(shell: &str, dir: &str) -> String {
     format!("export PATH=\"$PATH:{quoted}\"")
 }
 
+/// Whether `dir` lies in one of `folders`, compared by whole parts and in any case, as Windows does.
+#[cfg(any(test, all(windows, feature = "desktop")))]
+fn lies_in(dir: &str, folders: &[String]) -> bool {
+    let parts = |path: &str| path.split(['\\', '/']).filter(|part| !part.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
+    let dir = parts(dir);
+    !dir.iter().any(|part| part == "..") && folders.iter().map(|folder| parts(folder)).any(|folder| !folder.is_empty() && dir.len() > folder.len() && dir.starts_with(&folder))
+}
+
+/// Whether `record` says that the app added `dir`. Windows gives a program its path in the spelling it was started with.
+#[cfg(any(test, all(windows, feature = "desktop")))]
+fn was_added(record: &Path, dir: &str) -> bool {
+    let record = std::fs::read(record).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    record.as_ref().and_then(|value| value["bin"].as_str()).is_some_and(|bin| bin.eq_ignore_ascii_case(dir))
+}
+
+/// Add `dir` for this account once, recorded in `record`, if it lies in one of the `protected` folders. Anywhere else another
+/// account may be able to put its own programs there, and a PATH entry would run them as this one. An entry that the person takes
+/// off afterwards stays off.
+#[cfg(any(test, all(windows, feature = "desktop")))]
+fn add_once(record: &Path, dir: &str, protected: &[String], add: impl FnOnce() -> Result<String, String>) -> Result<(), String> {
+    if !lies_in(dir, protected) { return Err(format!("{dir} is not in Program Files, so the app leaves PATH as it is")); }
+    if was_added(record, dir) { return Ok(()); }
+    add()?;
+    std::fs::create_dir_all(record.parent().ok_or("the record has no folder")?)
+        .and_then(|()| std::fs::write(record, serde_json::json!({ "bin": dir }).to_string()))
+        .map_err(|error| format!("{}: {error}", record.display()))
+}
+
+/// This installation's `bin` folder, as a PATH entry names it.
+#[cfg(all(windows, feature = "desktop"))]
+fn bin_folder() -> Result<String, String> {
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let bin = executable.parent().ok_or("the application has no directory")?.join("bin");
+    let dir = bin.to_str().ok_or("the installation folder name is not valid Unicode")?;
+    if dir.contains(';') { return Err(format!("{dir} contains a semicolon, so it cannot be a PATH entry")); }
+    Ok(dir.to_string())
+}
+
+/// A folder as Windows itself names it. The environment can hold anything.
+#[cfg(all(windows, feature = "desktop"))]
+fn known_folder(id: &windows::core::GUID) -> Option<String> {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT}};
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as *const std::ffi::c_void));
+        text
+    }
+}
+
+/// Where this account's app records the folder that it added.
+#[cfg(all(windows, feature = "desktop"))]
+fn added_record() -> Option<PathBuf> {
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_RoamingAppData).map(|folder| Path::new(&folder).join(crate::presence::APP_ID).join("command-line.json"))
+}
+
+/// Put the command on this account's PATH the first time the app opens there from Program Files.
+#[cfg(all(windows, feature = "desktop"))]
+fn ensure_on_user_path() -> Result<(), String> {
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86};
+    let record = added_record().ok_or("Windows names no folder for this account's settings")?;
+    let protected: Vec<String> = [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86].iter().filter_map(known_folder).collect();
+    add_once(&record, &bin_folder()?, &protected, || set_on_user_path(true))
+}
+
 /// Add (`present`) or remove this installation's `bin` folder on the current user's PATH, keeping
 /// the value's registry type so `%VAR%` entries stay as they are, then tell running programs the
 /// environment changed. The Windows installers call this through `--add-command-line` and
@@ -84,13 +151,13 @@ pub fn set_on_user_path(present: bool) -> Result<String, String> {
         REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
     };
     use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
-    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    let bin = executable.parent().ok_or("the application has no directory")?.join("bin");
-    if present && !bin.join("cotal.cmd").is_file() {
-        return Err(format!("{} has no cotal.cmd. Run the installer again.", bin.display()));
+    let bin = bin_folder()?;
+    let dir = bin.as_str();
+    if present && !Path::new(dir).join("cotal.cmd").is_file() {
+        return Err(format!("{dir} has no cotal.cmd. Run the installer again."));
     }
-    let dir = bin.to_str().ok_or("the installation folder name is not valid Unicode")?;
-    if dir.contains(';') { return Err(format!("{dir} contains a semicolon, so it cannot be a PATH entry")); }
+    // After an uninstall, the next installation in this folder counts as a new one.
+    if let Some(record) = added_record().filter(|record| !present && was_added(record, dir)) { let _ = std::fs::remove_file(record); }
     let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
     let (mut kind, mut bytes) = (REG_VALUE_TYPE::default(), 0u32);
     let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Environment"), w!("Path"), flags, Some(&mut kind), None, Some(&mut bytes)) };
@@ -149,7 +216,13 @@ pub(crate) mod desktop_commands {
             }
         }).await.unwrap_or_default();
         #[cfg(not(target_os = "macos"))]
-        { let _ = app; None }
+        {
+            let _ = app;
+            // Everything in Cotal works without the command, so the reason only goes to the log.
+            #[cfg(windows)]
+            if let Ok(Err(reason)) = tauri::async_runtime::spawn_blocking(super::ensure_on_user_path).await { eprintln!("Desktop command setup: {reason}"); }
+            None
+        }
     }
 
     #[tauri::command]
@@ -221,6 +294,42 @@ mod tests {
             let installed = windows_path_with(path, DIR, &expand).unwrap();
             assert_eq!(windows_path_without(&installed, DIR, &expand).as_deref(), Some(path), "{path}");
         }
+    }
+
+    #[test]
+    fn an_account_gets_the_command_once_for_each_installation_folder() {
+        let home = Scratch::new();
+        let record = home.0.join("app-config").join("command-line.json");
+        let protected = [r"C:\Program Files".to_string(), r"C:\Program Files (x86)".to_string()];
+        let (first, second) = (r"C:\Program Files\Cotal\bin", r"c:\program files (x86)\Work\Cotal\bin");
+        let adds = std::cell::Cell::new(0);
+        let add = || { adds.set(adds.get() + 1); Ok("was added".to_string()) };
+        assert_eq!(add_once(&record, first, &protected, || Err("the user PATH could not be written (5)".into())), Err("the user PATH could not be written (5)".into()));
+        assert!(!record.exists(), "a failed try is made again");
+        add_once(&record, first, &protected, add).unwrap();
+        // The person may have taken the entry off since, and then it stays off.
+        add_once(&record, &first.to_uppercase(), &protected, add).unwrap();
+        assert_eq!(adds.get(), 1);
+        add_once(&record, second, &protected, add).unwrap();
+        add_once(&record, second, &protected, add).unwrap();
+        assert_eq!(adds.get(), 2);
+        std::fs::write(&record, "{").unwrap();
+        add_once(&record, second, &protected, add).unwrap();
+        assert_eq!(adds.get(), 3, "a damaged record is written again");
+    }
+
+    #[test]
+    fn a_folder_that_others_may_change_is_never_added() {
+        let home = Scratch::new();
+        let record = home.0.join("app-config").join("command-line.json");
+        let protected = [r"C:\Program Files".to_string(), String::new()];
+        for dir in [DIR, r"D:\Cotal\bin", r"C:\Program Files Other\Cotal\bin", r"C:\Program Files", r"D:\Program Files\Cotal\bin",
+            r"C:\Program Files\..\Users\Ada\Cotal\bin", r"\\server\C:\Program Files\Cotal\bin"] {
+            assert!(add_once(&record, dir, &protected, || panic!("{dir} was added")).unwrap_err().contains("is not in Program Files"), "{dir}");
+        }
+        // Where Windows names no such folder, nothing is added.
+        assert!(add_once(&record, r"C:\Program Files\Cotal\bin", &[], || panic!("added")).is_err());
+        assert!(!record.parent().unwrap().exists(), "and nothing is recorded");
     }
 
     #[test]
