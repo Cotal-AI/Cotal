@@ -186,7 +186,7 @@ check(
   simultaneousAppendsConflict,
 );
 
-const EXPECTED = 27;
+const EXPECTED = 30;
 check(
   `every cell ran - ${EXPECTED} expected, so a cell that stops existing is not mistaken for one that passed`,
   passed() + failed() === EXPECTED,
