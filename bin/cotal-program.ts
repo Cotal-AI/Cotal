@@ -35,6 +35,8 @@ function ensureHomeFolder(): void {
 }
 
 async function start(): Promise<void> {
+  // Before anything reads the path of this Node.js.
+  if (process.platform === "darwin" && process.ppid === 1) (await import("./daemon/homebrew-node.js")).keepHomebrewNode();
   const commandWord = process.argv.slice(2).find((word) => !word.startsWith("-"));
   if (!commandWord?.startsWith("__")) (await import("./startup-interrupt.js")).holdStartupInterrupt();
   const { executionIdentity } = await import("@cotal-ai/workspace");
