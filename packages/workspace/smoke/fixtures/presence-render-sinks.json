@@ -8099,7 +8099,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "rt.globalVersion?.(root)",
+      "anchor": "{\n    const installed = rt.globalVersion?.(root);\n    if (installed && c",
       "class": "non-render/control",
       "rationale": "The updater reads the installed package version after acquiring custody, not an agent work state."
     },

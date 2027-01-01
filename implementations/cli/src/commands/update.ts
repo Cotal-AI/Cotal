@@ -1423,7 +1423,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     } catch (error) {
       if (keepRestorePending(error, current)) { rt.err(waitingRestore); return interrupted || failureStatus; }
       let installedVersion = "unknown";
-      try { installedVersion = JSON.parse(readFileSync(join(root, "cotal-ai", "package.json"), "utf8")).version ?? "unknown"; } catch { /* Report an unknown install instead of claiming the previous tree survived. */ }
+      try { installedVersion = rt.globalVersion?.(root) ?? "unknown"; } catch { /* Report an unknown install instead of claiming the previous tree survived. */ }
       const detail = `${reason}; repair failed: ${message(error)}`;
       const recovery = readUpdateRecovery();
       if (recovery) writeUpdateRecovery({ ...recovery, previous: current, target: targetVersion, installed: installedVersion, phase: "paused", reason: detail });
