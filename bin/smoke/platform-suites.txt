@@ -16,3 +16,4 @@ smoke:program-compile-cache
 smoke:desktop-waiting-bridge
 smoke:daemon-agent-app-status-win
 smoke:manager-claude-mac-sleep
+smoke:daemon-old-copies

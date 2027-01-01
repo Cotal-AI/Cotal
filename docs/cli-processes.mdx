@@ -1692,12 +1692,13 @@ from the Manager implementation it loaded.
 On macOS and Linux, a desktop app daemon starts its Managers from a verified private copy of
 its runtime. Daemon status remains available while the copy is prepared or verified. A running
 Manager can load an installed connector and launch new seats after the app path disappears.
-On Linux the service and its Managers share one copy of each version. Once a day the service removes
-the copies of earlier versions that nothing uses any more. A copy stays for seven days after its
-version was replaced, and for as long as a program, a Manager, an agent, a start line or the setup of
-an agent app uses it. It also stays while a Claude Code or Codex chat from that time is open. The
-version that an update can go back to always stays. The service's log names what was removed, and what
-stays and why. If something can't be read, no copy is removed.
+On Linux the service and its Managers share one copy of each version. On every system the service
+removes the copies of earlier versions by itself, once a day, when nothing uses them any more. A copy
+stays for seven days after its version was replaced, and for as long as a program, a Manager, an agent,
+a start line or the setup of an agent app uses it. It also stays while a Claude Code or Codex chat from
+that time is open, and on Windows until everybody who is signed in to the computer has signed in again
+after the update. The version that an update can go back to always stays. The service's log names what
+was removed, and what stays and why. If something can't be read, no copy is removed.
 This does not change the service's recorded program or repair a missing app.
 Status does not wait for a starting Manager to report its hosted agents.
 Every Manager using installed extensions checks each first-party connector's manifest version

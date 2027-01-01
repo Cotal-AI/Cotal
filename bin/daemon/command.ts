@@ -56,6 +56,7 @@ import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
 import { trackOwnership } from "./ownership.js";
 import { keepProgramCache } from "./program-cache.js";
+import { clearOldRuntimes } from "./old-runtimes-watch.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, isDaemonSpaceName, SPACE_PATTERN, type ServiceDisconnectReview } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
 import { stoppedMacDaemonFailure } from "./stopped-mac-daemon.js";
@@ -1001,6 +1002,9 @@ async function serve(args: ParsedArgs): Promise<void> {
   await confirmStart(running.paths, stopRequests);
   if (home === undefined) void keepProgramCache(line => process.stderr.write(`${line}\n`));
   const ended = new AbortController(), startupCheck = ownership.start(ended.signal);
+  // On Linux the worker does this.
+  if (home === undefined && process.platform !== "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1")
+    ended.signal.addEventListener("abort", clearOldRuntimes(paths, homeCotalDir(), line => process.stderr.write(`${line}\n`), binVersion()).close);
   await new Promise<void>((resolve, reject) => {
     let closed = false, stopWatching = () => {};
     let recoveryTimer: ReturnType<typeof setInterval> | undefined;
