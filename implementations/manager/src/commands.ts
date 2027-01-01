@@ -394,7 +394,7 @@ function serveParentGeneration(mgr: Manager, control: MachineManagerControl, sto
       return;
     }
     if (frame.kind === "machine-agents" && typeof frame.attemptId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(frame.attemptId)) {
-      try { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: mgr.hostedAgents() }); }
+      try { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: mgr.hostedAgents(), ...mgr.hostedEndings() }); }
       catch { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: false }); }
       return;
     }

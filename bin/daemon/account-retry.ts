@@ -4,6 +4,7 @@ import type { AuthSpaceCatalogAccount } from "@cotal-ai/core";
 import { fetchIdpJwt, IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, requestAccountMachine } from "@cotal-ai/auth";
 import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import { isCotalCloudIdp } from "@cotal-ai/workspace";
+import type { AccountAgents, AgentHeartbeat, KeyUse } from "./account-agents.js";
 import { accountHost } from "./account-host.js";
 import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
@@ -111,6 +112,7 @@ export function accountSignInRequired(reason?: "computer-removed"): { mode: "sig
 
 interface AccountPollContext {
   state: AccountComputerStatus;
+  keyUse: KeyUse;
   etag?: string;
   intentGeneration?: number;
   lastHeartbeat: number;
@@ -155,7 +157,7 @@ function repairMetadata(repair: CloudRepair | undefined, ack: ReturnType<CloudRe
 }
 
 /** One registration and one desired-spaces read. A refusal retries or asks for a sign-in, and never empties the desired set. */
-export async function pollAccountComputer(home: string, account: AuthSpaceCatalogAccount, machineId: string, name: string, version: string, vitals: { sampledAt: string } | undefined, vitalsError: string | undefined, reconciler: ReturnType<typeof createAccountReconciler>, context: AccountPollContext, signal: AbortSignal, hooks: AccountPollHooks, repair?: CloudRepair): Promise<{ transient: boolean }> {
+export async function pollAccountComputer(home: string, account: AuthSpaceCatalogAccount, machineId: string, name: string, version: string, vitals: { sampledAt: string } | undefined, vitalsError: string | undefined, reconciler: ReturnType<typeof createAccountReconciler>, context: AccountPollContext, signal: AbortSignal, hooks: AccountPollHooks, repair?: CloudRepair, agents?: AccountAgents): Promise<{ transient: boolean }> {
   const state = context.state;
   context.reading = undefined;
   // The host can name a Manager after this computer only when the computer says which ones it hosts.
@@ -168,11 +170,11 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const sampled = vitals, host = accountHost(account);
   // While this poll runs, a change of one space can learn that this computer must sign in again. An older answer then says nothing any more.
   const overtaken = () => state.mode === "sign-in-required";
-  const call = async (method: "PUT" | "GET") => {
+  const call = async (method: "PUT" | "GET", own?: AgentHeartbeat) => {
     const reading: AccountRead = { method };
     context.reading = reading;
     const result = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
-      ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack), ...(host ? { host } : {}) } }) });
+      ...(method === "GET" ? { etag: context.etag } : { proof: own?.proof, metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack), ...(own?.processes ? { processes: own.processes } : {}), ...(host ? { host } : {}) } }) });
     reading.status = result.status;
     return result;
   };
@@ -186,9 +188,10 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     return outcome;
   };
   // A new repair ack goes out on this poll, not at the next minute's heartbeat.
-  if (Date.now() - context.lastHeartbeat >= 60_000 || name !== context.sentName || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
+  if (Date.now() - context.lastHeartbeat >= 60_000 || name !== context.sentName || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck) || agents?.due(context.keyUse)) {
+    const own = await agents?.heartbeat(account, context.keyUse);
     context.abort.signal.throwIfAborted();
-    const result = await call("PUT");
+    const result = await call("PUT", own);
     const outcome = await settle("PUT", result);
     if (outcome.kind !== "answered") return { transient: outcome.kind === "transient" };
     if (result.status === 404) { state.mode = "per-space"; state.hostSupport = "unsupported"; state.message = "account computers unsupported; existing per-space connections remain local"; hooks.finishRetry(context); return { transient: false }; }
@@ -196,6 +199,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
     if (result.repairOmitted && ackKey !== context.sentAck) hooks.log(`daemon: the answer to Repair request ${ack!.revision} does not fit in this computer's report to the account, so the account cannot show it`);
+    if (agents && own) agents.answered(account, context.keyUse, own, result);
     context.lastHeartbeat = Date.now(); context.sentName = name; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
   }
   context.abort.signal.throwIfAborted();

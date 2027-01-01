@@ -46,7 +46,7 @@ export function hostMachine(): string | undefined {
  *  principal fail-closes to an empty `ps` instead of an unbounded one. */
 const NO_OWNER_MATCHES = "-no-owner-";
 
-import type { AsleepPsRow } from "./sleep-relaunch.js";
+import { endedAgent, type AsleepPsRow, type EndedAgent } from "./sleep-relaunch.js";
 import type { RecoveryResult } from "./restart-recovery.js";
 
 /** A catalog probe that ran out of the read's budget. */
@@ -62,6 +62,8 @@ export interface StatusAndModelsDeps {
   accessReason: (...args: Parameters<EndedAccess["reason"]>) => ReturnType<EndedAccess["reason"]>;
   agents: () => Manager["agents"];
   asleepRows: (ownerFilter?: string) => AsleepPsRow[];
+  endedAgents: () => EndedAgent[];
+  takingBack: () => boolean;
   recoveryFor: (uid: string) => RecoveryResult | { state: "waiting" } | undefined;
   ep: () => Manager["ep"];
   leaseStopping: () => Manager["leaseStopping"];
@@ -90,6 +92,8 @@ export function statusAndModelsDeps(m: Manager): StatusAndModelsDeps {
     accessReason: (...args) => m["endedAccess"].reason(...args),
     agents: () => m["agents"],
     asleepRows: (ownerFilter) => m["sleepComponent"].listRows(ownerFilter),
+    endedAgents: () => [...m["sleepComponent"].asleep.values()].flatMap(({ name, record }) => m["agents"].has(name) ? [] : endedAgent(name, record) ?? []),
+    takingBack: () => m["preservationComponent"].takingBack(),
     recoveryFor: uid => m["sleepComponent"]["recoveryResults"].get(uid),
     ep: () => m["ep"],
     leaseStopping: () => m["leaseStopping"],
@@ -282,6 +286,13 @@ export class StatusAndModels {
       ...(a.handedOff || a.delegated ? { networkStop: true as const } : {}),
       ...(a.launch.seatMode === "first-run-structured" ? { terminalReason: "claude-first-run" as const } : {}),
     }));
+  }
+
+  /** The kept agents whose process ended, newest first, on the same channel as {@link hostedAgents}. With `takingBack` more agents
+   *  may run here than that list has yet. */
+  hostedEndings(): { ended: EndedAgent[]; takingBack?: true } {
+    const ended = this.deps.endedAgents().sort((a, b) => b.endedAt.localeCompare(a.endedAt)).slice(0, 64);
+    return { ended, ...(this.deps.takingBack() ? { takingBack: true as const } : {}) };
   }
 
   /** Return current connector observations and let admitted Claude wake setup continue in the background. */

@@ -192,6 +192,16 @@ function stoppedRow({ signal, ...stopped }: StoppedSeat): AgentStopped {
   return { ...stopped, signal: name ?? `signal ${signal}` };
 }
 
+/** A kept agent whose process ended, for the service on this computer. */
+export interface EndedAgent { name: string; lifecycleUid: string; startedAt: string; endedAt: string; reason?: StoppedSeat["reason"] }
+
+/** `exited` without an exit code is what a Manager writes where it only found the process gone, so no reason goes with it. */
+export function endedAgent(name: string, { state, stopped, agent }: AsleepSeatRecord): EndedAgent | undefined {
+  if (state !== "asleep" || !stopped || !Number.isFinite(Date.parse(agent.startedAt))) return undefined;
+  return { name, lifecycleUid: agent.identity.lifecycleUid, startedAt: agent.startedAt, endedAt: new Date(stopped.at).toISOString(),
+    ...(stopped.reason !== "exited" || stopped.exitCode !== undefined ? { reason: stopped.reason } : {}) };
+}
+
 /** Project one sleeping seat record into a `ps` / `inspect` row. */
 export function buildAsleepPsRow(
   config: Readonly<ManagerConfig>,

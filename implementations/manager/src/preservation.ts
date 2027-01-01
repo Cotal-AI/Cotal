@@ -937,6 +937,9 @@ export class Preservation {
     return !!key && (JSON.parse(key) as unknown[])[0] === lifecycleUid;
   }
 
+  /** Whether any seat may still be taken back. */
+  takingBack(): boolean { return this.adoptionScan !== undefined || Date.now() < this.adoptionLimitUntil || this.releasedAdoptions.size > 0; }
+
   /** Try each released seat that is due. Returns when the next one is, or Infinity. */
   private async scanReleasedSeats(quiet: boolean): Promise<number> {
     if (Date.now() < this.adoptionLimitUntil) return this.adoptionLimitUntil;

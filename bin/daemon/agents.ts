@@ -6,7 +6,17 @@ import type { HostedAgent, HostedManager } from "./protocol.js";
 /** Leave room in the 64 KiB local status frame for Manager and daemon metadata. */
 export const HOSTED_AGENT_INVENTORY_BYTES = 48 * 1024;
 
-type InventoryAgent = HostedAgent & { networkStop?: true };
+export type InventoryAgent = HostedAgent & { networkStop?: true };
+
+/** A kept agent whose process ended. Without a reason nobody knows why. */
+export interface EndedAgent {
+  readonly name: string;
+  readonly lifecycleUid: string;
+  readonly startedAt: string;
+  readonly endedAt: string;
+  readonly reason?: "exited" | "killed" | "out-of-memory" | "host-restarted" | "requested";
+}
+const END_REASONS: readonly unknown[] = ["exited", "killed", "out-of-memory", "host-restarted", "requested"] satisfies EndedAgent["reason"][];
 
 /** A Stop follows one route only. Keep the Manager's custody hint out of public inventory. */
 export function needsNetworkStop(agent: InventoryAgent, retained?: boolean): boolean {
@@ -27,6 +37,17 @@ export function parseHostedAgents(value: unknown, forAction = false): InventoryA
       ...(forAction && a.networkStop === true ? { networkStop: true as const } : {}),
       state: a.state as HostedAgent["state"], ...(a.model !== undefined ? { model: a.model as string } : {}), ...(a.terminal === false ? { terminal: false as const } : {}),
       ...(a.terminal === false && a.terminalReason === "claude-first-run" ? { terminalReason: "claude-first-run" as const } : {}) };
+  });
+}
+
+/** An older Manager sends none. */
+function parseEndedAgents(value: unknown = []): EndedAgent[] {
+  if (!Array.isArray(value) || Buffer.byteLength(JSON.stringify(value)) > HOSTED_AGENT_INVENTORY_BYTES) throw new Error("invalid ended agents");
+  const time = (v: unknown): v is string => typeof v === "string" && v.length <= 32 && Number.isFinite(Date.parse(v));
+  return value.map((row: Record<string, unknown> | null) => {
+    if (typeof row?.name !== "string" || typeof row.lifecycleUid !== "string" || !time(row.startedAt) || !time(row.endedAt)) throw new Error("invalid ended agent");
+    return { name: row.name, lifecycleUid: row.lifecycleUid, startedAt: row.startedAt, endedAt: row.endedAt,
+      ...(END_REASONS.includes(row.reason) ? { reason: row.reason as EndedAgent["reason"] } : {}) };
   });
 }
 
@@ -62,6 +83,11 @@ function askChild<T>(child: ManagerChild, kind: string, parse: (frame: Record<st
 
 export function readHostedAgents(child: ManagerChild, forAction = false): Promise<InventoryAgent[]> {
   return askChild(child, "machine-agents", frame => parseHostedAgents(frame.agents, forAction), "could not read local agents");
+}
+
+/** The same answer with the kept agents whose process ended, and whether the Manager still takes running ones back. */
+export function readHostedProcesses(child: ManagerChild): Promise<{ agents: InventoryAgent[]; ended: EndedAgent[]; takingBack?: true }> {
+  return askChild(child, "machine-agents", frame => ({ agents: parseHostedAgents(frame.agents), ended: parseEndedAgents(frame.ended), ...(frame.takingBack === true ? { takingBack: true as const } : {}) }), "could not read local agents");
 }
 
 /** Never retry an unanswered Stop: the selected process may already have exited. */

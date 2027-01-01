@@ -22,7 +22,7 @@ import { readSeatRecord, writeSeatRecord, writeReleasedSeatReference } from "../
 if (process.platform === "win32") skipSuite("a tab agent's process is not recorded on Windows");
 
 const { check, finish, passed, failed } = createSuite();
-const CELLS = 34;
+const CELLS = 36;
 const space = "stopped-agents", owner = `u_${"a".repeat(26)}`;
 const home = privateUserHome();
 process.env.COTAL_HOME = home.dir;
@@ -113,6 +113,23 @@ class Computer {
 const LOOKS_MS = 4_500;
 
 try {
+  {
+    // What the service on this computer hears about the kept agents whose process ended.
+    const computer = new Computer(), manager = computer.manager(), at = Date.parse("2026-12-31T10:00:00.000Z"), startedAt = new Date(at).toISOString();
+    const keep = (name: string, record: object) => manager["sleepComponent"].asleep.set(name, { name, record: { state: "asleep", agent: { startedAt, identity: { lifecycleUid: `uid_${name}` } }, ...record } } as never);
+    keep("killed", { stopped: { at: at + 1_000, reason: "killed", signal: "SIGKILL" } });
+    keep("ended", { stopped: { at: at + 3_000, reason: "exited", exitCode: 0 } });
+    keep("found-gone", { stopped: { at: at + 2_000, reason: "exited" } });
+    keep("resting", {});
+    keep("waking", { state: "waking", stopped: { at, reason: "killed" } });
+    keep("running", { stopped: { at, reason: "killed" } });
+    computer.run(manager, "running", undefined);
+    const rows = manager.hostedEndings(), row = (name: string, seconds: number, reason?: string) => ({ name, lifecycleUid: `uid_${name}`, startedAt, endedAt: new Date(at + seconds * 1_000).toISOString(), ...(reason ? { reason } : {}) });
+    check("the service hears which kept agents ended, newest first, with a reason only where it was seen, and of no resting or running one",
+      JSON.stringify(rows) === JSON.stringify({ ended: [row("ended", 3, "exited"), row("found-gone", 2), row("killed", 1, "killed")] }), rows);
+    manager["preservationComponent"]["releasedAdoptions"].set("builder", { key: "[]", retryAt: 0, failures: 0, refused: false });
+    check("while the Manager still takes agents back it says so", manager.hostedEndings().takingBack === true);
+  }
   {
     const computer = new Computer(), pinned = await program(), name = "ordered", uid = computer.leave(name, pinned);
     const { root, instanceId } = computer, hash = "0".repeat(64);
