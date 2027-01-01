@@ -48,6 +48,7 @@ Cotal lets you, your teammates, and AI coding agents work together in shared spa
 | [Integrations](integrations.mdx) | Connect external tools and understand Integrations vs Service endpoints. |
 | [GitHub](integration-github.mdx) | Connect the Cotal GitHub App to link pull requests and issues. |
 | [Linear](integration-linear.mdx) | Connect Linear on Cotal Cloud or with the self-hosted CLI extension. |
+| [Floo](integration-floo.mdx) | Add the Floo MCP server beside Cotal so agents can deploy and run the apps they build. |
 | [Service endpoints](endpoints.mdx) | Approve services, grant caller access, test live calls, and invoke endpoints. |
 
 ### Workspace
