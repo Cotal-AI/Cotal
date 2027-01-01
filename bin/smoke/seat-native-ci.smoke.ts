@@ -167,8 +167,17 @@ check("publication does not invoke custom qualification or publication wrappers"
 
 console.log("\nD. Desktop host artifacts");
 const hostTargets = ["darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64"];
-check("PR pack needs the shared host builder", needsList(pack).includes("workspace-native"));
-check("PR pack requests the macOS host builds", /^\s+darwin: true\s*$/m.test(ciJobs.get("workspace-native") ?? ""));
+const windows = ciJobs.get("workspace-native") ?? "", mac = ciJobs.get("workspace-native-mac") ?? "";
+const recipe = "uses: ./.github/workflows/workspace-native.yml";
+check("the shared recipe defaults to Windows only", /windows:\s+type: boolean\s+default: true/.test(windowsRecipe)
+  && /darwin:\s+type: boolean\s+default: false/.test(windowsRecipe) && /build:\s+if: inputs\.windows/.test(windowsRecipe));
+check("CI requests each host build once", windows.includes(recipe) && !/\bwith:/.test(windows) && mac.includes(recipe) && !/architectures:/.test(mac)
+  && /^\s+windows: false\s*$/m.test(mac) && /^\s+darwin: true\s*$/m.test(mac));
+check("platform suites wait only for the Windows builder", needsList(ciJobs.get("platforms") ?? "").join() === "workspace-native");
+for (const name of ["smoke", "seat-pack"]) {
+  const needs = needsList(ciJobs.get(name) ?? "");
+  check(`${name} needs both host builders`, needs.includes("workspace-native") && needs.includes("workspace-native-mac"));
+}
 for (const [name, body] of [["PR", pack], ["cold", candidate]]) {
   check(`${name} pack downloads all four desktop host artifacts`, hostTargets.every((target) => downloaded(body).some((spec) => spec === `seat-native-${target}` || (spec.endsWith("*") && `seat-native-${target}`.startsWith(spec.slice(0, -1))))));
 }

@@ -129,7 +129,7 @@ jobs:
 
   smoke:
     if: ${{ github.event_name != 'workflow_dispatch' }}
-    needs: [workspace-native, seat-native-linux-x64, seat-native-linux-arm64]
+    needs: [workspace-native, workspace-native-mac, seat-native-linux-x64, seat-native-linux-arm64]
     timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
@@ -333,19 +333,22 @@ jobs:
       - name: Transport liveness unit baseline
         run: pnpm smoke:transport-liveness
 
-  # The Windows identity binding needs an MSVC Developer Command Prompt, so it is built once here and
-  # downloaded by the Windows platforms leg, as windows.yml does. The smoke shards take both
-  # architectures of the Windows and the macOS bindings: their pack suites pack @cotal-ai/workspace
-  # and @cotal-ai/seat, whose prepacks require them all.
+  # Only the Windows platform tests download native helpers. The Mac and Linux tests build
+  # theirs locally. The smoke and pack jobs need both architectures from both builders.
   workspace-native:
     if: ${{ github.event_name != 'workflow_dispatch' }}
     uses: ./.github/workflows/workspace-native.yml
+
+  workspace-native-mac:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    uses: ./.github/workflows/workspace-native.yml
     with:
+      windows: false
       darwin: true
 
   platforms:
     if: ${{ github.event_name != 'workflow_dispatch' }}
-    needs: workspace-native
+    needs: [workspace-native]
     name: platforms (${{ matrix.os }})
     timeout-minutes: 45
     runs-on: ${{ matrix.os }}
@@ -480,7 +483,7 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' }}
     name: seat pack (assembled)
     timeout-minutes: 20
-    needs: [seat-native-linux-x64, seat-native-linux-arm64, workspace-native]
+    needs: [seat-native-linux-x64, seat-native-linux-arm64, workspace-native, workspace-native-mac]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

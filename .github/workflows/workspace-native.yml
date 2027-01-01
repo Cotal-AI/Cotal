@@ -8,6 +8,9 @@ on:
       test_controls:
         type: boolean
         default: false
+      windows:
+        type: boolean
+        default: true
       darwin:
         type: boolean
         default: false
@@ -15,6 +18,7 @@ permissions:
   contents: read
 jobs:
   build:
+    if: inputs.windows
     runs-on: ${{ fromJSON('{"x64":"windows-latest","arm64":"windows-11-arm"}')[matrix.arch] }}
     timeout-minutes: 10
     strategy:

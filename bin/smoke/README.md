@@ -6,6 +6,9 @@ pre- and post-scripts only for the suite step. Keep platform pre-scripts limited
 and put cleanup in the suite itself. Standalone commands such as `pnpm smoke:who-roster`
 use pnpm's default pre-scripts to build their dependencies first.
 
+The platform matrix waits for the Windows helpers. Linux and macOS build their own helpers
+in the test job. The hosted smoke and package jobs wait for all native builds.
+
 The gate needs the native helpers for every platform assembled into `@cotal-ai/seat` and
 `@cotal-ai/workspace` by `scripts/seat-assemble-natives.mjs` and `scripts/workspace-assemble-natives.mjs`.
 A one-machine build has only its own, so `smoke:post-publish-install-probe` and
