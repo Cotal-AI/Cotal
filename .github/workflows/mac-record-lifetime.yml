@@ -1,0 +1,34 @@
+name: macOS process record lifetime
+on:
+  push:
+    branches: [lane/mac-record-lifetime]
+permissions:
+  contents: read
+jobs:
+  records:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: pnpm
+      - name: Check unchanged product and install pinned loopback broker
+        run: |
+          test "$(git rev-parse HEAD^)" = d0d2a08fc42c202437ecddae0439cbbfe7991ca4
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/mac-record-lifetime.yml implementations/cli/smoke/mac-records.mjs)"
+          test "$RUNNER_ARCH" = ARM64
+          dest=$(mktemp -d "$RUNNER_TEMP/nats.XXXXXXXX")
+          curl -fsSL https://github.com/nats-io/nats-server/releases/download/v2.12.12/nats-server-v2.12.12-darwin-arm64.tar.gz -o "$dest/server.tgz"
+          echo "19981a9c7234fc1182c913f4590c2feb8704eb67dae0d7682c9aeba3b524cc8f  $dest/server.tgz" | shasum -a 256 -c -
+          tar -xzf "$dest/server.tgz" -C "$dest"
+          echo "$dest/nats-server-v2.12.12-darwin-arm64" >> "$GITHUB_PATH"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter '@cotal-ai/cli...' build
+      - name: Compare live records across two time zones
+        run: env -i PATH="$PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" TZ=UTC LC_ALL=C node --import tsx implementations/cli/smoke/mac-records.mjs
