@@ -151,7 +151,8 @@ jobs:
           !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
             github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # It presses every control in a fresh window, which takes 18 to 20 minutes.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
