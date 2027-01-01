@@ -118,12 +118,12 @@ import {
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
 import { reportUpdateNotices } from "./update-notices.js";
 import { repairLocalSplitDelivery } from "./update-delivery-repair.js";
-import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./update-legacy-cutover-live.js";
+import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover, olderManagerLines } from "./update-legacy-cutover-live.js";
 import { enterUpdateFolder, updateServices } from "./update-services.js";
 import { preflightDetail, recordUpdateStop, standingUpdateRefusal, takeStandingStop, updateCheckRefusal, updateStopReason } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 export { noRestartNeededYet } from "./update-legacy-cutover-live.js";
-export { restartStep } from "./update-stay.js";
+export { keepsVersionLine } from "./update-stay.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
 export { UpdateStepTimeout } from "./update-failure-note.js";
@@ -912,6 +912,7 @@ async function reconcileCurrent(
 
   if (windows) {
     reportManagedPiUpdate(rt);
+    if (selfUpdate) for (const line of await olderManagerLines(target, current)) rt.out(line);
     const latest = selfUpdate ? undefined : latestVersion(rt);
     return finish(await refreshClients(rt), false, latest);
   }

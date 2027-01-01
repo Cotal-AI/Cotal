@@ -734,6 +734,10 @@ the agents on it to sleep first and wakes them after the move, each in its conve
 [Agents that run during an update](cli-maintenance.mdx#running-agents) for what it waits for, and for
 the agents and earlier managers where it changes nothing and exits 1.
 
+On Windows, no update moves the manager of a local stack. An update beside the running version leaves
+that manager and its agents running, and prints the commands that restart it on the installed version.
+They end its agents, so finish their work first.
+
 When `update` moves a manager to the new version, the manager and its delivery service start with the
 `TMPDIR` you had when you ran `update`. They do not get `TMP` or `TEMP`. If `TMPDIR` names a folder you
 can't write to, `update` leaves the running manager as it is, names the folder and exits 1. Set `TMPDIR`
@@ -952,7 +956,12 @@ If connector retention refuses because another account can delete a folder's con
 self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop
 installer and cannot retry the npm update.
 
-While npm replaces the installed package on Windows, the update's npm worker uses a private copy of
+When npm installed Cotal on Windows, `cotal update --self` puts the new version beside the one that
+runs. You don't have to stop a local stack first. Its Manager and agents go on with the version they
+started with, and your next `cotal` command runs the new one. An update that is cut off leaves a
+working `cotal`. The first update from a release without this change still replaces the files in place.
+
+When an update on Windows replaces the installed package in place, its npm worker uses a private copy of
 the installed identity helper, `creation.node`, so the worker does not hold that file in the tree
 npm is replacing. An update with a background service installed can still map another helper from
 that tree. The copy is made in a new folder in the update's temporary scratch folder that only
@@ -974,6 +983,7 @@ If an installation owned by another account is not writable, the update refuses 
 For a root-owned npm installation, have an administrator follow the printed npm install command.
 The command uses `sudo` if it is on PATH, otherwise `doas` if it is on PATH. If neither is
 available, the administrator runs `npm install -g --prefix '<install-prefix>' cotal-ai@latest` as root.
+On Windows, the administrator runs the printed command in a terminal opened with **Run as administrator**.
 Then run `cotal update` as your normal account to reconcile your connectors and extensions.
 Keep any `--space`, `--server`, `--creds` or `--on` selection from the original command.
 
@@ -1089,13 +1099,15 @@ when that earlier release is still the installed package. Windows keeps its own 
 
 ### When older versions are removed [#older-versions-removed]
 
-On Linux and macOS, `cotal update --self` keeps each version in a folder of its own beside the
-installation. A minute after the background service starts, it removes the versions that nothing needs.
+On Linux, macOS and Windows, `cotal update --self` keeps each version in a folder of its own beside the
+installation. On Windows it does so when npm installed Cotal. A version takes about 165 MB there, and its
+folder has the rights of npm's folder. A minute after the background service starts, it removes the
+versions that nothing needs. Without the background service they stay.
 The selected version and the one it replaced always stay. Any other version stays while a program or
 an agent still runs from it, also one that belongs to another Cotal home of your account.
 
 Each program and agent says so with a small record in `.cotal-generations/.running`. The record holds
-the process, the start of the computer and the computer's name. A version also stays when Cotal can't
+the process and the computer's name, and on Linux and macOS the start of the computer. A version also stays when Cotal can't
 show that the program has ended, for example on another computer that shares the folder. Cotal tells
 those computers apart by name, so give each its own. Versions from before these records don't write
 any, so they stay too. The service's log names each version that it keeps and why.

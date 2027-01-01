@@ -18,6 +18,8 @@ export interface RetainedExecutionGeneration {
 }
 
 export function unwritableInstallation(installedRoot: string, directory?: string): Error {
+  if (process.platform === "win32")
+    return new Error(`installation is not writable; have an administrator run this in a terminal opened with "Run as administrator": npm install -g --prefix "${dirname(dirname(installedRoot))}" cotal-ai@latest; then run \`cotal update\` as your normal account`);
   const tool = ["sudo", "doas"].find(name => resolveOnPath(name));
   const prefix = dirname(dirname(dirname(installedRoot))).replace(/'/g, "'\\''");
   const install = `npm install -g --prefix '${prefix}' cotal-ai@latest`;
@@ -41,6 +43,17 @@ export function assertWritableExecutionDirectory(path: string, installed: string
     if (owned) throw new Error(`installation directory is not writable: ${path}; restore write access to this user-owned directory, then run \`cotal update --self\` again without sudo`);
     throw unwritableInstallation(installed, setMode ? path : undefined);
   }
+}
+
+/** Windows says only at a write whether this account may add to a folder. This asks for npm's folder, where the kept versions lie. */
+export function assertWritableNpmFolder(installed: string): void {
+  let probe: string;
+  try { probe = mkdtempSync(join(dirname(executionStore(installed)), ".cotal-write-")); }
+  catch (error) {
+    if (["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw unwritableInstallation(installed);
+    throw error;
+  }
+  rmSync(probe, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 
 export function writableExecutionStore(installed: string, shared: boolean): string {

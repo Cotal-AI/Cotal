@@ -55,7 +55,7 @@ import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
 import { unusableTempFolder } from "./update-services.js";
 import { readRestRecord, reopensAfterSleep, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestHost, type WakeDeps } from "./update-rest.js";
-import { finishLaterLines, listedAgents, managerStack, moveRight, noMoveLines, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
+import { finishLaterLines, keepsVersionLine, listedAgents, managerStack, moveRight, noMoveLines, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
 import {
   cutoverRefusal,
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
@@ -198,9 +198,9 @@ async function managerToMove(
 }
 
 /** Why a person needs no restart command for this Manager before the update goes on. `answered-later`:
- *  {@link cutoverLocalLegacyManagers} is going to move it or say why it stays. `current`: it has the
- *  version already. Undefined when neither is known. */
-export async function noRestartNeededYet(manager: OwnUpdateManager, target: Record<string, unknown>, targetVersion: string): Promise<"answered-later" | "current" | undefined> {
+ *  {@link cutoverLocalLegacyManagers} is going to move it or say why it stays, which no update does on
+ *  Windows. `current`: it has the version already. Undefined when neither is known. */
+export async function noRestartNeededYet(manager: OwnUpdateManager, target: Record<string, unknown>, targetVersion: string, platform: NodeJS.Platform = process.platform): Promise<"answered-later" | "current" | undefined> {
   try {
     if (!await hasEligibleLocalLegacyCutover(target)) return undefined;
     const own = (await selectUpdateManagers(target)).managers;
@@ -208,9 +208,20 @@ export async function noRestartNeededYet(manager: OwnUpdateManager, target: Reco
     const found = await managerToMove(manager, targetVersion);
     if (!found || found === "silent") return undefined;
     if (found === "current") return found;
+    if (platform === "win32") return undefined;
     announced.add(manager.instanceId);
     return "answered-later";
   } catch { return undefined; }
+}
+
+/** What a person reads about the Managers of this computer that a self-update on Windows leaves on their version. */
+export async function olderManagerLines(target: Record<string, unknown>, targetVersion: string): Promise<string[]> {
+  const lines: string[] = [];
+  for (const manager of (await selectUpdateManagers(target)).managers) {
+    const found = await managerToMove(manager, targetVersion).catch(() => undefined);
+    if (typeof found === "object") lines.push(keepsVersionLine(manager));
+  }
+  return lines;
 }
 
 function isOwnedLoopbackBroker(root: string, space: string, servers: string): boolean {

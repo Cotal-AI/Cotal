@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSy
 import { basename, dirname, join, resolve } from "node:path";
 import { fileReplacer } from "@cotal-ai/core";
 import { executionBinding, executionLaunchBinding, executionDescriptorPath, executionLocation, executionRecord, executionSha256, executionShared, executionStore, leftGeneration, protectedExecutionEntry, replacedGeneration, selectExecutionProgram, type ExecutionBinding, type ExecutionDescriptor } from "./cotal.js";
-import { assertWritableExecutionDirectory, heldFileBudgetMs, retainExecutionGeneration, type RetainedExecutionGeneration, writableExecutionStore, writeExecutionDescriptor } from "./execution-store.js";
+import { assertWritableExecutionDirectory, assertWritableNpmFolder, heldFileBudgetMs, retainExecutionGeneration, type RetainedExecutionGeneration, writableExecutionStore, writeExecutionDescriptor } from "./execution-store.js";
 
 interface ExecutionTransaction {
   v: 1;
@@ -26,6 +26,7 @@ export function assertExecutionDestination(installed: string): boolean {
   let repaired = false;
   for (const path of [installed, join(installed, "dist"), dirname(installed), dirname(dirname(installed))])
     if (assertWritableExecutionDirectory(path, installed)) repaired = true;
+  if (process.platform === "win32") assertWritableNpmFolder(installed);
   selectExecutionProgram(installed);
   return repaired;
 }

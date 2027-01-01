@@ -1,15 +1,15 @@
 /** The versions that Cotal keeps beside npm's package, on Windows: how one is made, selected, checked at a start and taken back. Small packages around
  *  the built start file stand in for a release, and no npm runs. */
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
 import { executionDescriptorPath, executionStore, selectExecutionProgram } from "../cotal.js";
 import { cleanupExecutionStore } from "../execution-store.js";
-import { completeExecutionTransaction, executionStagingPrefix, journalExecutionTransaction, publishExecutionTransaction, retainExecutionGeneration } from "../execution-transaction.js";
+import { assertExecutionDestination, completeExecutionTransaction, executionStagingPrefix, journalExecutionTransaction, publishExecutionTransaction, retainExecutionGeneration } from "../execution-transaction.js";
 
 if (process.platform !== "win32") skipSuite("npm's folder has this shape only on Windows");
 if (process.env.STORE_SUITE_CLAIM) {
@@ -56,6 +56,15 @@ try {
   release(installed, "0.1.0");
   const store = executionStore(installed);
   check("without a kept version npm's package runs, and no folder is made", runs("0.1.0") && !existsSync(store));
+
+  const rights = (...change: string[]): void => { execFileSync("icacls", [prefix, ...change], { stdio: "ignore", windowsHide: true }); };
+  rights("/deny", `${userInfo().username}:(AD,WD)`);
+  try {
+    assert.throws(() => assertExecutionDestination(installed), (error: Error) => error.message.includes(`"Run as administrator": npm install -g --prefix "${prefix}" cotal-ai@latest`));
+  } finally { rights("/remove:d", userInfo().username); }
+  check("npm's folder that this account can't write to is refused with the administrator's command, and nothing is written", readdirSync(prefix).join() === "node_modules", readdirSync(prefix));
+  assertExecutionDestination(installed);
+  check("with the rights back it is accepted, and the check leaves nothing", readdirSync(prefix).join() === "node_modules", readdirSync(prefix));
 
   const elsewhere = join(scratch, "elsewhere");
   mkdirSync(elsewhere);

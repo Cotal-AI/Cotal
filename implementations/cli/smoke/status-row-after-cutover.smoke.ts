@@ -93,8 +93,8 @@ import {
   writePidPair,
 } from "@cotal-ai/workspace";
 import type { LocalLegacyCutoverSeat } from "../src/commands/update-legacy-cutover.js";
-import { cutoverLocalLegacyManagers, noRestartNeededYet } from "../src/commands/update-legacy-cutover-live.js";
-import { runningAgentsLines, type StayingManager } from "../src/commands/update-stay.js";
+import { cutoverLocalLegacyManagers, noRestartNeededYet, olderManagerLines } from "../src/commands/update-legacy-cutover-live.js";
+import { restartStep, runningAgentsLines, type StayingManager } from "../src/commands/update-stay.js";
 import { updateRuntime } from "../src/commands/update.js";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
 import { MANAGER_PROCESS } from "../src/lib/manager-proc.js";
@@ -648,7 +648,7 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
 
   // Asked before the connectors are updated, to decide whether a restart command belongs there.
   const version = updateRuntime.version();
-  let silent: unknown[] = [];
+  let silent: unknown[] = [], onWindows: string[] = [];
   const answers = await withCliIn(live.cotalHome, distCli, async () => {
     const own = selectOwnManagers({ space: SPACE }, undefined).managers;
     const cut = async () => {
@@ -657,10 +657,11 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
       finally { delete live.reported.fails; }
     };
     const before = await cut();
-    const asked = async (reports: string, custody: ReportedStatus["custody"]) => {
+    const asked = async (reports: string, custody: ReportedStatus["custody"], platform?: NodeJS.Platform) => {
       Object.assign(live.reported, { version: reports, custody });
-      return String(await noRestartNeededYet(own[0]!, { space: SPACE }, version));
+      return String(await noRestartNeededYet(own[0]!, { space: SPACE }, version, platform));
     };
+    onWindows = [await asked(version, "legacy", "win32"), ...await olderManagerLines({ space: SPACE }, version), await asked(SOURCE_VERSION, "legacy", "win32"), ...await olderManagerLines({ space: SPACE }, version)];
     const early = [await asked(SOURCE_VERSION, "custodied"), await asked(version, "legacy"), await asked(SOURCE_VERSION, "legacy")];
     const after = await cut();
     silent = [before.userLines.length, before.stayed, after.userLines.length, after.ok, after.stayed, after.userLines[0]];
@@ -668,6 +669,7 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
   });
   Object.assign(live.reported, { version: SOURCE_VERSION, custody: "legacy" });
   record("the-update-knows-early-which-managers-it-will-answer-for", answers.join(",") === "1,undefined,current,answered-later", `own,held-elsewhere,current,legacy=${answers.join(",")}`);
+  record("an-update-on-windows-says-that-an-older-manager-stays", onWindows.length === 3 && onWindows.slice(0, 2).join(",") === "current,undefined" && onWindows[2]!.includes("takes the installed version at its next restart") && onWindows[2]!.includes("cotal down --with-agents --yes"), onWindows.join(" | "));
   const said = String(silent.pop());
   record(
     "a-manager-the-update-announced-gets-an-answer-when-it-stops-answering",
@@ -702,6 +704,10 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
   ];
   record("the-way-that-keeps-the-agents-is-named-only-where-it-works", inOrder && wrong.length === 0, `at=${at.join(",")} wrong=${wrong.join(",") || "none"}`);
   record("the-restart-command-fits-the-kind-of-stack", commands.every(Boolean), `recorded,from-a-file,remote=${commands.join(",")}`);
+  const windowsSteps = (["recorded", "unrecorded", "remote"] as const).map((stack) => restartStep({ ...host, root: "C:\\work\\my demo" }, stack, "win32"));
+  const folder = "open a terminal in C:\\work\\my demo, run `cotal ";
+  record("on-windows-each-step-of-the-restart-stands-alone", windowsSteps.join("|") === [folder + "down --with-agents --yes --space demo`, then `cotal up --space demo`",
+    folder + "down --with-agents --yes`, then start it again the way you started it.", folder + "manager restart --with-agents --yes --space demo`"].join("|"), windowsSteps.join(" | "));
   const many = (count: number) => lines({}, Array.from({ length: count }, (_, index) => ({ ...claude, name: `a${index + 1}` })));
   const cut = many(10).includes("on it: a1, a2, a3, a4, a5, a6, a7, a8 and 2 more. `cotal ps --space demo` lists them all. They keep working");
   const whole = many(8).includes("a7, a8. They keep working") && !many(8).includes("lists them all");
