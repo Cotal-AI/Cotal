@@ -14,8 +14,11 @@ type StartingSession = EventEmitter & { readonly connected: boolean };
  *  A mesh that does not answer is tried every `retryMs`. A sign-in that was refused (`signedIn`: this
  *  session signs in as a user or an agent) rarely changes within seconds, and each try starts a sign-in
  *  command and draws on the owner's budget. So a run of refusals slows down to the waits of a refused
- *  renewal. A wait that the sign-in service names is kept. */
-export function startRetryPause(session: StartingSession, retryMs: number, signedIn: boolean, log: (line: string) => void): (diagnosis: string, error: Error) => Promise<void> {
+ *  renewal. A wait that the sign-in service names is kept.
+ *
+ *  `joined` says that the try had joined and a later step failed. That the session is connected is then
+ *  no reason to go on at once: the next try would fail in the same turn of the event loop, without end. */
+export function startRetryPause(session: StartingSession, retryMs: number, signedIn: boolean, log: (line: string) => void): (diagnosis: string, error: Error, joined?: boolean) => Promise<void> {
   let refusedSinceMs: number | undefined;
   let slowed = 0;
   const waitMs = (error: Error): number => {
@@ -25,7 +28,7 @@ export function startRetryPause(session: StartingSession, retryMs: number, signe
     refusedSinceMs ??= Date.now();
     return Date.now() - refusedSinceMs < REFUSED_AT_FULL_PACE_MS ? retryMs : Math.max(retryMs, signInRetryMs(slowed++, refusedSinceMs));
   };
-  return (diagnosis, error) => {
+  return (diagnosis, error, joined = false) => {
     const ms = Math.round(waitMs(error));
     log(`${diagnosis}; retrying in ${ms}ms`);
     return new Promise<void>((resolve) => {
@@ -39,7 +42,7 @@ export function startRetryPause(session: StartingSession, retryMs: number, signe
       const timer = setTimeout(done, ms);
       session.on("connection", onConnection);
       session.on("stopping", done);
-      if (session.connected) done();
+      if (session.connected && !joined) done();
     });
   };
 }

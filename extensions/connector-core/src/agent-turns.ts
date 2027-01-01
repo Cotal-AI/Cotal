@@ -4,7 +4,6 @@
  *  state a suite reaches into, and one forwarder per member called from outside the family. */
 import {
   assertLifecycleToken,
-  type EpCaller,
   type ControlReply,
   turnNoticeFilter,
   renderOnceTask,
@@ -367,10 +366,10 @@ export class AgentTurns {
       if (uid === this.onceUid() && sealOnceHandoff(uid, goalId)) void this.reportUnconfirmed(goalId);
     });
     if (!this.turnNoticeArmed) {
-      let caller: EpCaller;
-      try { caller = this.port.call.serviceRailCaller(); }
+      let notices: string;
+      try { notices = turnNoticeFilter(this.config.space, this.config.managerInstanceId!, this.port.call.serviceRailCaller()); }
       catch (e) { this.log(`the run-turn relay cannot name this seat's reply rail (${(e as Error).message}); no turn will reach this seat`); return; }
-      this.port.call.tap(() => this.requestTurnPull(), turnNoticeFilter(this.config.space, this.config.managerInstanceId!, caller));
+      this.port.call.tap(() => this.requestTurnPull(), notices);
       this.turnNoticeArmed = true;
     }
     this.requestTurnPull();
