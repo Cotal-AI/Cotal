@@ -50,6 +50,8 @@ const RESTART: UpdateButton = { step: "restart-service", label: "Restart backgro
 const INSTALLER: UpdateButton = { step: "installer", label: "Download installer" }, AGAIN: UpdateButton = { step: "result", label: "Check again" };
 
 const occupied = (receipt: AppUpdateReceipt | undefined): boolean => receipt?.phase === "failed" && (receipt.code === 20 || /^Setup code 20:/.test(receipt.reason ?? ""));
+/** Nothing restarts the service by itself here: it was stopped on purpose, or it needs something else first. */
+const RESTS: readonly ServiceState["phase"][] = ["stopped", "problem", "setup-interrupted", "setup-running"];
 const answering = (service: ServiceState): ServiceState["status"] => service.phase === "ready" ? service.status : undefined;
 
 /** Setup took back the very version that is offered. Trying it once more is one press, and a newer version is an offer like any other. */
@@ -72,7 +74,7 @@ export function updateProgress({ updates, facts, service }: Pick<UpdateInput, "u
   if (app?.phase === "installing") return { text: appUpdateSummary(app, auto, facts.platform) };
   // Once Cotal gave up waiting for the result, nothing says any more that a setup still runs.
   if (result === "held" || result === undefined && service.phase === "setup-running" || receipt?.phase === "installing") return { text: "Installing Cotal…" };
-  if (receipt?.phase !== "installed" || finished || noService || receipt.target !== facts.version || ["stopped", "problem", "setup-interrupted", "setup-running"].includes(service.phase)) return undefined;
+  if (receipt?.phase !== "installed" || finished || noService || receipt.target !== facts.version || RESTS.includes(service.phase)) return undefined;
   if (status && activationSummary(status, receipt)) return undefined;
   const waiting = restartWaitProgress(receipt, status, slow ? 30_000 : undefined, service.phase !== "checking");
   return waiting?.failed ? { ...waiting, action: RESTART } : waiting;
@@ -190,7 +192,9 @@ export function updateView(input: UpdateInput): UpdateView {
     return { policy, summary: text, state: "reopen-app", ended: { text, problem: false } };
   }
 
-  const said = receipt && (finished || noService ? `Updated to Cotal ${receipt.target}.` : appliedUpdateSummary(receipt, facts.version, status, auto, service.phase !== "checking", facts.platform));
+  // What a service that rests needs has a row of its own. This one says only what is known about the update.
+  const rests = receipt?.phase === "installed" && receipt.target === facts.version && !continuityLoss(receipt) && RESTS.includes(service.phase);
+  const said = receipt && (finished || noService || rests && service.phase === "stopped" ? `Updated to Cotal ${receipt.target}.` : rests ? `Cotal ${receipt.target} is installed.` : appliedUpdateSummary(receipt, facts.version, status, auto, service.phase !== "checking", facts.platform));
   const wrong = receipt?.phase === "failed" || receipt?.phase === "installed" && (!linux && receipt.target !== facts.version || !!continuityLoss(receipt));
   const again = Boolean(app?.version) && ["available", "ready", "failed"].includes(app!.phase);
   // A service of another version has a row of its own, which says when it changes over.
