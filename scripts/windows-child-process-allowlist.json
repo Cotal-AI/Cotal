@@ -1,6 +1,7 @@
 {
   "bin/cotal.ts": {
-    "execFileSync(\"/bin/ps\", [\"-o\", \"lstart=\", \"-p\", String(pid)])": "macOS native daemon start guard; Windows cannot enter nativeOwnerStart."
+    "execFileSync(\"/bin/ps\", [\"-o\", \"lstart=\", \"-p\", String(pid)])": "macOS native daemon start guard; Windows cannot enter nativeOwnerStart.",
+    "execFileSync(program, args)": "macOS start time and boot of this process for its record beside the kept versions; Windows keeps none."
   },
   "bin/daemon/computer-name.ts": {
     "execFileSync(\"/usr/sbin/scutil\", [\"--get\", key])": "macOS computer name probe."
@@ -143,5 +144,8 @@
   "packages/workspace/src/pid.ts": {
     "spawnSync(\"ps\", [\"-U\", String(uid), \"-o\", \"pid=,command=\"])": "Non-Linux POSIX process enumeration after the Windows early return.",
     "spawnSync(\"ps\", [\"-p\", String(pid), \"-o\", \"command=\"])": "Non-Linux POSIX command inspection after the Windows early return."
+  },
+  "packages/workspace/src/running-records.ts": {
+    "execFileSync(\"/bin/ps\", [\"-o\", \"lstart=\", \"-p\", String(pid)])": "macOS start time of a program that runs a kept version; Windows keeps none."
   }
 }

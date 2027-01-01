@@ -24,6 +24,7 @@ export * from "./extension-core-peer.js";
 export * from "./harness-install.js";
 export * from "./connector-retention.js";
 export { keepRunningVersion } from "./running-version.js";
+export { forgetEndedPrograms, keptVersionRuns, markGoing } from "./running-records.js";
 export { connectorSetKey } from "./connector-set-key.js";
 export * from "./materialize.js";
 export * from "./local-process.js";
