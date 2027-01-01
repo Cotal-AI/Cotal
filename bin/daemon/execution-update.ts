@@ -59,7 +59,7 @@ export async function prepareExecutionUpdate(version: string, globalRoot: string
     verifySelected(source, version);
     updateStep("stage-retain");
     generation = retainExecutionGeneration(installed, source);
-  } finally { rmSync(staging, { recursive: true, force: true }); }
+  } finally { rmSync(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
   let journal: string | undefined;
   let accepted = false;
   let admittedDaemon: ExecutionPreinstallReceipt["daemon"];

@@ -198,7 +198,7 @@ export interface ConnectorSetCleanup {
 
 /** Retire abandoned update data and optional connector sets under one installation update lock. */
 export function cleanupExecutionStore(installed: string, report: (line: string) => void = line => process.stderr.write(`${line}\n`), sets?: ConnectorSetCleanup): void {
-  const executionSupported = (process.platform === "linux" || process.platform === "darwin") && !existsSync(join(installed, "desktop-runtime.json"));
+  const executionSupported = ["linux", "darwin", "win32"].includes(process.platform) && !existsSync(join(installed, "desktop-runtime.json"));
   if (!executionSupported && !sets) return;
   let release: (() => void) | undefined;
   let warned = false;
@@ -221,14 +221,15 @@ export function cleanupExecutionStore(installed: string, report: (line: string) 
           }
         }
       }
-      return;
+      if (!info) return;
     }
-    if (info && info.uid !== process.getuid()) return;
-    const uid = process.getuid();
+    // Windows names 0 as the owner of every file. Whoever may change npm's folder there may remove what an update left in it.
+    const uid = process.getuid?.() ?? 0;
+    if (info && info.uid !== uid) return;
     if (info && (!info.isDirectory() || info.isSymbolicLink())) throw new Error("store is not a real directory");
     if (info) protectedExecutionEntry(store);
     if (!info && !sets) return;
-    if (sets) {
+    if (sets && typeof process.getuid === "function") {
       if (lstatSync(installed).uid !== uid) return;
       if (!isAbsolute(sets.root) || resolve(sets.root) !== sets.root || realpathSync.native(sets.root) !== sets.root || realpathSync.native(sets.installRoot) !== realpathSync.native(installed)) throw new Error("connector sets do not name this installation's canonical root");
       for (let parent = dirname(sets.root); parent !== dirname(parent); parent = dirname(parent)) {
@@ -246,6 +247,8 @@ export function cleanupExecutionStore(installed: string, report: (line: string) 
       try { release = claimGlobalNpmUpdateLock(modules); }
       catch (error) {
         if (inspectLock(join(modules, ".cotal-update.lock")).state === "active") return;
+        // An account that may not change npm's folder on Windows is known only by this refusal.
+        if (process.platform === "win32" && ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
         // Cleanup is optional. The update itself can wait for this child and owns any refusal.
         if (error instanceof Error && /^global (?:install|reconcile) is still running \(pid \d+\) - retry once it finishes$/.test(error.message)) return;
         throw error;
@@ -356,7 +359,7 @@ export function cleanupExecutionStore(installed: string, report: (line: string) 
           for (const name of readdirSync(entry)) writable(join(entry, name));
         };
         writable(path);
-        rmSync(path, { recursive: true, force: true });
+        rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       } catch (error) { warn(error); }
     };
     for (const name of names) {
@@ -364,7 +367,7 @@ export function cleanupExecutionStore(installed: string, report: (line: string) 
     }
     for (const row of transactions.filter(row => row.finished && row.path !== protectedJournal)) remove(row.directory);
     }
-    if (sets) {
+    if (sets && typeof process.getuid === "function") {
       const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
       if (!version.test(sets.current) || (sets.previous !== undefined && !version.test(sets.previous)) || !Array.isArray(sets.holders)) throw new Error("invalid connector set retention record");
       const keep = new Set([sets.current, ...(sets.previous ? [sets.previous] : [])]);

@@ -6,10 +6,19 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
 import { executionDescriptorPath, executionStore, selectExecutionProgram } from "../cotal.js";
-import { executionStagingPrefix, journalExecutionTransaction, publishExecutionTransaction, retainExecutionGeneration } from "../execution-transaction.js";
+import { cleanupExecutionStore } from "../execution-store.js";
+import { completeExecutionTransaction, executionStagingPrefix, journalExecutionTransaction, publishExecutionTransaction, retainExecutionGeneration } from "../execution-transaction.js";
 
 if (process.platform !== "win32") skipSuite("npm's folder has this shape only on Windows");
+if (process.env.STORE_SUITE_CLAIM) {
+  // Another update of the same installation, until its parent closes its input.
+  claimGlobalNpmUpdateLock(process.env.STORE_SUITE_CLAIM);
+  process.stdout.write("claimed\n");
+  await new Promise<void>(done => process.stdin.resume().once("end", () => done()));
+  process.exit(0);
+}
 
 const repo = join(import.meta.dirname, "../.."), scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-store-win32-")));
 const prefix = join(scratch, "npm"), installed = join(prefix, "node_modules", "cotal-ai"), entry = join(installed, "dist", "cotal.js");
@@ -98,8 +107,35 @@ try {
   renameSync(`${store}.real`, store);
   check("and taking a version back refuses it too, and changes nothing", runs("0.2.0"));
 
+  const outside = join(scratch, "outside"), warnings: string[] = [], clean = (): void => { warnings.length = 0; cleanupExecutionStore(installed, line => warnings.push(line)); };
+  const names = (): string => readdirSync(store).filter(name => /^\.(?:installing|preparing|transaction)-/.test(name)).sort().join(" ");
+  mkdirSync(outside);
+  writeFileSync(join(outside, "kept"), "");
+  for (const name of [".installing-Cut001", ".preparing-Cut002"]) {
+    mkdirSync(join(store, name, "node_modules", "cotal-ai"), { recursive: true });
+    writeFileSync(join(store, name, "node_modules", "cotal-ai", "part"), "downloaded");
+  }
+  symlinkSync(outside, join(store, ".installing-Cut001", "link"), "junction");
+  const journals = [journal, secondJournal].map(path => dirname(path).slice(store.length + 1)).sort().join(" "), left = names();
+  const update = spawn(process.execPath, [...process.execArgv, import.meta.filename], { env: { ...env, STORE_SUITE_CLAIM: dirname(installed) }, stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
+  await new Promise<void>((ready, failed) => { update.stdout.once("data", () => ready()); update.once("exit", code => failed(new Error(`the other update ended with ${code}`))); });
+  clean();
+  check("while another update runs, nothing is removed", names() === left && warnings.length === 0, warnings);
+  await new Promise<void>(done => { update.removeAllListeners("exit"); update.once("exit", () => done()); update.stdin.end(); });
+  clean();
+  check("what a cut-off update staged is removed, and a folder that it links to is not", names() === journals && existsSync(join(outside, "kept")), { names: names(), warnings });
+  check("the kept versions stay, and the selected one runs", existsSync(first.root) && existsSync(second.root) && runs("0.2.0"));
+
   publishExecutionTransaction(installed, journal, true);
   check("taking the first version back leaves npm's package running", runs("0.1.0") && !existsSync(executionDescriptorPath(installed)));
+
+  completeExecutionTransaction(installed, journal);
+  clean();
+  check("the record of a finished switch goes, and one that isn't finished stays", names() === dirname(secondJournal).slice(store.length + 1), { names: names(), warnings });
+  completeExecutionTransaction(installed, secondJournal);
+  symlinkSync(outside, join(store, ".installing-Link03"), "junction");
+  clean();
+  check("a link with such a name is left alone and named", names() === ".installing-Link03" && existsSync(join(outside, "kept")) && warnings.join("").includes(".installing-Link03"), { names: names(), warnings });
 } finally { rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 console.log(`execution store on Windows: ${cells} checks passed`);
 emitSentinel({ cells, passed: cells, failed: 0 });
