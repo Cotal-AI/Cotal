@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { processStartToken } from "./advisory-lock.js";
-import { bootIdentity, isBootIdentity } from "./connector-holder-identity.js";
+import { bootIdentity, isBootIdentity, windowsProcessEnded } from "./connector-holder-identity.js";
 import { executionIdentity } from "./execution-identity.js";
 import { probeLiveness } from "./liveness.js";
+import { nativeWin32CreationToken } from "./win32-process.js";
 
 /** What runs from a kept version, written beside the versions themselves. Every Cotal home that shares the installation reads the same
  *  folder, and a home's own records lie in its settings folder, which another home never sees. A record names a process and where its
@@ -15,7 +16,7 @@ import { probeLiveness } from "./liveness.js";
 interface RunningRecord {
   v: 1;
   host: string;
-  /** Without one it is not known from which start of the computer the process is. */
+  /** Without one it is not known from which start of the computer the process is. Never there on Windows, where the creation time decides. */
   boot?: string;
   /** Linux: the process ids of a container are its own, also where it has the computer's name. */
   space?: string;
@@ -33,6 +34,7 @@ function processSpace(): string | undefined {
 
 /** When a process started. macOS writes it in the language and time zone of the program that asks, so both are fixed here. */
 function startOf(pid: number): string | undefined {
+  if (process.platform === "win32") try { return nativeWin32CreationToken(pid); } catch { return undefined; }
   if (process.platform !== "darwin") return processStartToken(pid);
   try {
     return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)],
@@ -40,20 +42,21 @@ function startOf(pid: number): string | undefined {
   } catch { return undefined; }
 }
 
+/** Windows names no owner here. The records there have the rights of npm's folder, as the versions beside them do. */
+const own = (info: Stats | undefined): boolean => process.platform === "win32" ? info !== undefined : info?.uid === process.getuid!();
+
 function assertPrivate(directory: string): void {
   const info = lstatSync(directory);
-  if (!info.isDirectory() || info.uid !== process.getuid!() || (info.mode & 0o077) !== 0) throw new Error(`${directory} is not private to this account`);
+  if (!info.isDirectory() || !own(info) || (process.platform !== "win32" && (info.mode & 0o077) !== 0)) throw new Error(`${directory} is not private to this account`);
 }
 
 /** The store and the id of the kept version that this process loaded, where this account owns the store. Another account can read a shared
  *  installation and can't write beside it. */
 function loadedVersion(): { store: string; id: string } | undefined {
-  // npm replaces the package in place on Windows, so no version has a folder of its own there.
-  if (process.platform === "win32") return undefined;
   const entry = executionIdentity()?.loadedEntry;
   if (!entry) return undefined;
   const container = dirname(dirname(dirname(entry))), store = dirname(container), id = basename(container);
-  if (basename(store) !== ".cotal-generations" || !/^[a-f0-9]{32}$/.test(id) || lstatSync(store, { throwIfNoEntry: false })?.uid !== process.getuid!()) return undefined;
+  if (basename(store) !== ".cotal-generations" || !/^[a-f0-9]{32}$/.test(id) || !own(lstatSync(store, { throwIfNoEntry: false }))) return undefined;
   return { store, id };
 }
 
@@ -66,7 +69,7 @@ export interface SeatHolder { active: boolean; launched(pid?: number): void; end
 function recordRunningSeat(report: (line: string) => void = line => console.error(line)): Omit<SeatHolder, "active"> | undefined {
   const at = loadedVersion();
   if (!at) return undefined;
-  const boot = bootIdentity(), space = processSpace();
+  const boot = process.platform === "win32" ? undefined : bootIdentity(), space = processSpace();
   const record: RunningRecord = { v: 1, host: hostname(), ...(boot ? { boot } : {}), ...(space ? { space } : {}) };
   let file: string | undefined, timer: ReturnType<typeof setInterval> | undefined, failed = false;
   const settle = (): void => { clearInterval(timer); timer = undefined; };
@@ -120,12 +123,14 @@ function hasEnded(path: string): boolean {
   let record: RunningRecord;
   try {
     const info = lstatSync(path);
-    if (!info.isFile() || info.uid !== process.getuid!() || info.size > 4096) return false;
+    if (!info.isFile() || !own(info) || info.size > 4096) return false;
     record = JSON.parse(readFileSync(path, "utf8")) as RunningRecord;
   } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; /* Its process removed it just now. */ }
   if (!record || record.v !== 1 || !text(record.host) || (record.boot !== undefined && !isBootIdentity(record.boot)) || (record.space !== undefined && !text(record.space)) ||
       (record.start !== undefined && !text(record.start)) || (record.pid !== undefined && (!Number.isSafeInteger(record.pid) || record.pid <= 0))) return false;
-  const boot = bootIdentity(), here = record.host === hostname();
+  const here = record.host === hostname();
+  if (process.platform === "win32") return here && record.pid !== undefined && windowsProcessEnded(record.pid, record.start);
+  const boot = bootIdentity();
   // The computer was started again since, and that ended everything on it. Another computer's processes can't be seen from here.
   if (record.boot && boot && record.boot.toLowerCase() !== boot.toLowerCase()) return here;
   if (record.space !== processSpace() || (!(record.boot && boot) && !here) || record.pid === undefined) return false;

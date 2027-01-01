@@ -49,17 +49,22 @@ export function holderStart(pid: number): string | undefined {
   catch { return undefined; }
 }
 
+/** Whether Windows shows that the process with this number and creation time has ended. The same number with the same creation time is the same
+ *  process, whatever the boot number says: nothing shows that Windows keeps that number while a process lives. Without a creation time only a
+ *  number that no process has shows it. What can't be read shows nothing. */
+export function windowsProcessEnded(pid: number, start: string | undefined): boolean {
+  try {
+    const now = windowsHolderEvidence(pid);
+    return now.exited || (!!start && !!now.start && now.start !== start);
+  } catch { return false; }
+}
+
 export function holderDead(holder: ConnectorHolder): boolean {
   const c = holder.custody;
   if (!c || !Number.isSafeInteger(c.pid) || c.pid <= 0 || typeof c.start !== "string" || !c.start || !isBootIdentity(c.boot)) return false;
   if (process.platform === "win32") {
     if (!/^[1-9]\d{0,19}$/.test(c.start) || BigInt(c.start) > 0xffffffffffffffffn) return false;
-    // The same number with the same creation time is the same process, whatever the boot number says: nothing shows that Windows keeps that number
-    // while a process lives.
-    try {
-      const { start, exited } = windowsHolderEvidence(c.pid);
-      return exited || (!!start && start !== c.start);
-    } catch { return false; }
+    return windowsProcessEnded(c.pid, c.start);
   }
   const boot = bootIdentity()?.toLowerCase();
   const storedBoot = c.boot.toLowerCase();

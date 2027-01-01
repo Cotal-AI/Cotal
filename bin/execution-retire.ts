@@ -1,8 +1,10 @@
 import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { fileReplacer } from "@cotal-ai/core";
 import { claimGlobalNpmUpdateLock, connectorSetHeld, forgetEndedPrograms, keptVersionRuns, markGoing, readUpdateRecovery } from "@cotal-ai/workspace";
 import { executionDescriptorPath, executionRecord, executionStore, type ExecutionDescriptor } from "./cotal.js";
-import { writeExecutionDescriptor } from "./execution-store.js";
+import { heldFileBudgetMs, writeExecutionDescriptor } from "./execution-store.js";
 
 const ID = /^[a-f0-9]{32}$/;
 
@@ -19,11 +21,24 @@ export function removeOwned(path: string): void {
   rmSync(path, { recursive: true, force: true });
 }
 
-/** The version in a generation's own package file and whether its programs record that they run, or undefined when it cannot be read as one. */
+/** Whether Windows refused to move a folder because another program has a file in it open. */
+const heldOpen = (error: unknown): boolean => process.platform === "win32" && ["EACCES", "EPERM", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "");
+
+/** Delete a generation that was moved aside. Windows needs seconds for its files, so there they go while the service answers, and `later` gets the end
+ *  of it. No link is followed. What can't be deleted stays for the next clean-up. */
+function removeAside(path: string, report: (line: string) => void, later: Promise<unknown>[]): void {
+  if (process.platform !== "win32") return removeOwned(path);
+  later.push(rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    .catch((error: Error) => report(`some files of a removed version stay until the next clean-up: ${error.message.replace(/[\r\n]+/g, " ")}`)));
+}
+
+/** The version in a generation's own package file and whether its programs record that they run, or undefined when it cannot be read as one. Windows
+ *  has a sign of its own, because the first version with the other sign makes no record there. */
 function generationPackage(container: string): { version: string; records: boolean } | undefined {
   try {
-    const { version, cotalRunningRecords } = JSON.parse(readFileSync(join(container, "cotal-ai", "package.json"), "utf8")) as { version?: unknown; cotalRunningRecords?: unknown };
-    return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) ? { version, records: cotalRunningRecords === 1 } : undefined;
+    const { version, cotalRunningRecords, cotalRunningRecordsOnWindows } = JSON.parse(readFileSync(join(container, "cotal-ai", "package.json"), "utf8")) as Record<string, unknown>;
+    const sign = process.platform === "win32" ? cotalRunningRecordsOnWindows : cotalRunningRecords;
+    return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) ? { version, records: sign === 1 } : undefined;
   } catch { return undefined; }
 }
 
@@ -32,18 +47,22 @@ const stillRuns = (version: string): string => `kept Cotal ${version}: a program
 /** Remove a generation that nothing runs from, or return why it stays. The records beside the generations speak for every Cotal home on the
  *  installation, and the ones in this home's settings folder for this home. A program records itself before it loads anything and then looks for the mark made here.
  *  Without one its record is found here, and with one it waits for the decision. The second look is for a clean-up that was paused for longer than
- *  a program waits. */
-function removeUnused(installed: string, store: string, id: string): string | undefined {
+ *  a program waits. The records alone say that nothing runs from it. Windows can also refuse the move while a file is open, and then it stays too. */
+function removeUnused(installed: string, store: string, id: string, report: (line: string) => void, later: Promise<unknown>[]): string | undefined {
   const found = generationPackage(join(store, id));
   if (!found) return `kept the generation ${id}: its version could not be read`;
   if (!found.records) return `kept Cotal ${found.version}: that version does not record which programs run from it, so their end can't be shown`;
   const aside = join(store, `.removing-${id}`), decided = markGoing(store, id);
   try {
     if (connectorSetHeld(join(installed, "dist", "cotal.js"), found.version) || keptVersionRuns(store, id)) return stillRuns(found.version);
-    renameSync(join(store, id), aside);
-    if (keptVersionRuns(store, id)) { renameSync(aside, join(store, id)); return stillRuns(found.version); }
+    try { renameSync(join(store, id), aside); }
+    catch (error) {
+      if (heldOpen(error)) return `kept Cotal ${found.version}: another program has one of its files open`;
+      throw error;
+    }
+    if (keptVersionRuns(store, id)) { fileReplacer(heldFileBudgetMs)(aside, join(store, id)); return stillRuns(found.version); }
   } finally { decided(); }
-  removeOwned(aside);
+  removeAside(aside, report, later);
 }
 
 /** The generation ids an unfinished update transaction still needs, or undefined when one cannot be read. */
@@ -63,8 +82,9 @@ function transactionIds(store: string): Set<string> | undefined {
 /** Once a release has answered, the store keeps the generation that is selected, the one it replaced, and any other
  *  that a program can still run from: an agent started there can name files of that folder for as long as it lives.
  *  A generation the guard left is retired first: the descriptor names what it fell back to, and the
- *  failed release's directory goes with the rest. Never runs beside an update, and never waits for one. */
-export function retireSupersededGenerations(installed: string, report: (line: string) => void = line => process.stderr.write(`${line}\n`)): string[] {
+ *  failed release's directory goes with the rest. Never runs beside an update, and never waits for one. `later` gets what is still being deleted
+ *  when this returns, and the update lock is held until that is done. */
+export function retireSupersededGenerations(installed: string, report: (line: string) => void = line => process.stderr.write(`${line}\n`), later: Promise<unknown>[] = []): string[] {
   const store = executionStore(installed), removed: string[] = [];
   if (!existsSync(store)) return removed;
   let release: (() => void) | undefined;
@@ -77,8 +97,8 @@ export function retireSupersededGenerations(installed: string, report: (line: st
     for (const name of readdirSync(store)) {
       const id = /^\.removing-([a-f0-9]{32})$/.exec(name)?.[1];
       if (!id) continue;
-      if (keptVersionRuns(store, id)) renameSync(join(store, name), join(store, id));
-      else removeOwned(join(store, name));
+      if (keptVersionRuns(store, id)) fileReplacer(heldFileBudgetMs)(join(store, name), join(store, id));
+      else removeAside(join(store, name), report, later);
     }
     const descriptorPath = executionDescriptorPath(installed);
     let descriptor = existsSync(descriptorPath) ? executionRecord(descriptorPath) as ExecutionDescriptor : undefined;
@@ -101,7 +121,7 @@ export function retireSupersededGenerations(installed: string, report: (line: st
     if (failed) keep.delete(failed);
     for (const name of readdirSync(store)) {
       if (!ID.test(name) || keep.has(name)) continue;
-      const kept = removeUnused(installed, store, name);
+      const kept = removeUnused(installed, store, name, report, later);
       if (kept) report(kept);
       else if (name === failed) report(`removed the files of the generation that did not start: ${name}`);
       else removed.push(name);
@@ -122,6 +142,10 @@ export function retireSupersededGenerations(installed: string, report: (line: st
     if (removed.length) report(`removed ${removed.length} superseded generation${removed.length === 1 ? "" : "s"} from the store`);
   } catch (error) {
     report(`generation cleanup: ${error instanceof Error ? error.message.replace(/[\r\n]+/g, " ") : "could not remove old generations"}`);
-  } finally { try { release?.(); } catch { /* the lock is released by its owner's exit */ } }
+  } finally {
+    const free = (): void => { try { release?.(); } catch { /* the lock is released by its owner's exit */ } };
+    if (later.length) later.push(Promise.all(later).then(free));
+    else free();
+  }
   return removed;
 }

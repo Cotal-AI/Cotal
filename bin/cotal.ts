@@ -954,22 +954,25 @@ function ownStart(): { start: string; boot: string } {
  *  a mark this start waits for its decision, a second at most and never for a mark that was left behind. A write that fails never stops a start: it
  *  is tried again every minute, and said once when the process is still there by then. Only the account that owns the versions can write beside them.
  *  A start file from before these records can load a version that has them, while the update to it is being published. So the version calls
- *  this at its own start too, and the first call in a process is the one that records. */
+ *  this at its own start too, and the first call in a process is the one that records.
+ *  On Windows a record has the process number alone, because no file and no program of Windows gives this start file the other two values. If
+ *  Windows gives the number to another process, the version stays until that one has ended too. */
 export function recordRunningVersion(root: string): boolean {
-  const container = dirname(root), store = dirname(container), id = basename(container);
-  if (Reflect.get(globalThis, runningRecorded) || process.platform === "win32" || basename(store) !== ".cotal-generations" || !ID.test(id) || lstatSync(store).uid !== process.getuid!()) return true;
+  const container = dirname(root), store = dirname(container), id = basename(container), windows = process.platform === "win32";
+  if (Reflect.get(globalThis, runningRecorded) || basename(store) !== ".cotal-generations" || !ID.test(id) || (!windows && lstatSync(store).uid !== process.getuid!())) return true;
   const directory = join(store, ".running");
   let file = "", failures = 0, timer: ReturnType<typeof setInterval> | undefined;
   const forget = (path: string): void => { try { if (path) unlinkSync(path); } catch { /* a record too many only keeps the version */ } };
   const write = (): void => {
     // On macOS the first record goes out without the two values: short commands are over before the second.
-    const own = process.platform === "linux" || timer ? ownStart() : { start: "", boot: "" }, whole = own.start !== "" && own.boot !== "";
+    const own = process.platform === "linux" || (timer && !windows) ? ownStart() : { start: "", boot: "" }, whole = own.start !== "" && own.boot !== "";
     if (!file || whole) {
       const next = join(directory, `${id}-${nodeCrypto.randomBytes(16).toString("hex")}.json`);
       try {
         mkdirSync(directory, { recursive: true, mode: 0o700 });
         const info = lstatSync(directory);
-        if (!info.isDirectory() || info.uid !== process.getuid!() || (info.mode & 0o077) !== 0) throw new Error(`${directory} is not private to this account`);
+        // On Windows the folder has the rights of npm's folder, as the versions beside it do.
+        if (!info.isDirectory() || (!windows && (info.uid !== process.getuid!() || (info.mode & 0o077) !== 0))) throw new Error(`${directory} is not private to this account`);
         const space = process.platform === "linux" ? { space: readlinkSync("/proc/self/ns/pid") } : {};
         try {
           fs.writeFileSync(next, `${JSON.stringify({ v: 1, host: hostname(), ...space, pid: process.pid, ...(whole ? own : {}) })}\n`, { flag: "wx", mode: 0o600 });
@@ -985,7 +988,7 @@ export function recordRunningVersion(root: string): boolean {
         if (!file && failures === 2) process.stderr.write(`Cotal can't record that this version is in use, and tries again every minute. Until then a clean-up of old versions can remove its files: ${error instanceof Error ? error.message.replace(/[\r\n]+/g, " ") : String(error)}\n`);
       }
     }
-    if (file && whole) { if (timer) clearInterval(timer); }
+    if (file && (whole || windows)) { if (timer) clearInterval(timer); }
     else if (!timer) { timer = setInterval(write, 60000); timer.unref(); }
   };
   write();
