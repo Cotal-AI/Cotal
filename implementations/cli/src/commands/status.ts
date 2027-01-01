@@ -969,7 +969,7 @@ async function managerProcess(target: MeshTarget | undefined, state: PidfileStat
   }
   const running = (extra?: string): ProcessRow => ({ name: "manager", state: "running", pid: state.pid ?? null, detail: [...details, ...(extra ? [extra] : [])].join(" · ") });
   if (!target) return running("service unchecked");
-  const localId = target.mode === "user" ? localManagerInstanceId(target.root, space) : undefined;
+  const localId = localManagerInstanceId(target.root, space);
   // A live pid whose instance is not on this root must not take an unpinned answer.
   if (target.mode === "user" && localId === undefined) return running("service unchecked");
   const { endpoint } = await managerEndpoint(target, localId);

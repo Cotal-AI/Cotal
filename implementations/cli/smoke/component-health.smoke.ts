@@ -497,10 +497,14 @@ async function checkSilentQueueMembers(space: string, address: string): Promise<
     const describe = epServeFilter(space, "one", "manager").replace(/>$/, "describe.>");
     for (let member = 0; member < 200; member++) nc.subscribe(describe, { queue: epClassQueueGroup("manager"), callback: () => {} });
     await nc.flush();
-    const [status, ps] = await Promise.all([["status"], ["ps"]].map((args) => cliAsync([...args, "--space", space, "--json"], env, openRoot)));
+    const read = (command: string) => cliAsync([command, "--space", space, "--json"], env, openRoot);
+    const status = await read("status");
     const manager = (JSON.parse(status.stdout) as { result: StatusResult }).result.stackManager;
     check("status asks this stack's own manager, so silent members of the shared queue do not count against it",
       status.status === 0 && manager?.endpoint === "answered", { exit: status.status, manager });
+    // The queue may still pick the healthy manager. Such a read is answered and says nothing here, so take another.
+    let ps = await read("ps");
+    for (let answered = 1; ps.status === 0 && answered < 4; answered++) ps = await read("ps");
     const error = (JSON.parse(ps.stdout) as { error?: { code?: string; message?: string; remedy?: string } }).error;
     check("ps without an answer from the shared queue names no process and points to status",
       ps.status === 2 && error?.code === "TARGET_UNAVAILABLE" && error.message === "no manager answered, so no agents were listed" &&
