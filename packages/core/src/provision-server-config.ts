@@ -98,7 +98,7 @@ function renderJetStreamBlock(renderer: string, storeDir: string, maxFileStore: 
   return `jetstream { store_dir: ${JSON.stringify(storeDir)}, max_file_store: ${maxFileStore}${limits} }`;
 }
 
-/** When the broker drops a connection that went silent: within a minute. By nats-server's own default it keeps one for up to
+/** The broker drops a connection about a minute after it went silent. By nats-server's own default it keeps one for up to
  *  six. Until then a Manager whose computer lost its network stays in its space's queue, and a request handed to it gets no
  *  answer. Cotal's clients ping every 10 seconds, which counts as activity, so a healthy connection is not pinged more often. */
 const SILENT_CONNECTION = `ping_interval: "15s"

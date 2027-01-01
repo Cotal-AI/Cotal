@@ -572,8 +572,8 @@ includes `limits { default_max_consumers: -1 }`, removing the server's 1,000-con
 Earlier supported versions omit that key because they do not recognize it and have no such default.
 Existing streams keep `max_consumers: -1`; reloading the broker configuration applies the default
 without changing those streams. Explicit account and stream limits still apply.
-The configuration sets `ping_interval: "15s"` and `ping_max: 2`, so the broker drops a connection that
-went silent within a minute. By nats-server's default it keeps one for up to six. A Manager whose
+The configuration sets `ping_interval: "15s"` and `ping_max: 2`, so the broker drops a connection
+about a minute after it went silent. By nats-server's default it keeps one for up to six. A Manager whose
 computer lost its network stays in the queue that the Managers of a space share until its connection
 is dropped, and a request the broker hands to it gets no answer. Set both values in the configuration
 of a broker you run yourself. A reload applies them.

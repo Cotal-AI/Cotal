@@ -105,7 +105,7 @@ try {
   check("explicit fast pings detect a silently held socket within ten seconds", await until(() => overrideDown !== undefined, 10_000) && overrideDown! - cutAt < 10_000);
   check("default pings detect the same silently held socket within forty seconds", await until(() => defaultDown !== undefined, 30_000) && defaultDown! - cutAt < 40_000);
   check("disconnect was detected by client PINGs without closing the relay", clientPings >= 4 && relay.listening);
-  check("the generated configuration drops a client that answers no ping within a minute", await until(() => silentDropped !== undefined, 65_000) && silentDropped! > 15_000 && silentDropped! < 62_000);
+  check("the generated configuration drops a client that answers no ping", await until(() => silentDropped !== undefined, 65_000) && silentDropped! > 15_000 && silentDropped! < 62_000);
   check("an ordinary client of that broker stays connected", !besideDown);
   console.log(JSON.stringify({ silentDroppedMs: silentDropped }));
   console.log(JSON.stringify({ defaultDisconnectMs: defaultDown! - cutAt, overrideDisconnectMs: overrideDown! - cutAt, clientPings }));
