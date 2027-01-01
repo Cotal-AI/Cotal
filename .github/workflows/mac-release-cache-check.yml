@@ -1,0 +1,42 @@
+name: macOS release cache verification
+on:
+  push:
+    branches: [lane/mac-release-cache-check]
+permissions:
+  contents: read
+jobs:
+  cache:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: pnpm
+      - name: Confirm product and original cache fixture
+        run: |
+          test "$(git rev-parse HEAD^)" = 8bd6687753094cf611f7701867241d98f6ffd0fc
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/mac-release-cache-check.yml implementations/cli/smoke/mac-release-cache.mjs)"
+          test "$(git rev-parse HEAD:implementations/cli/smoke/mac-release-cache.mjs)" = d5b30de999d415815f50757f4fe60b6a93468754
+      - run: pnpm install --frozen-lockfile
+      - id: build
+        run: pnpm --filter 'cotal-ai...' build
+      - name: Check archive cache ownership
+        run: env -i PATH="$PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" LC_ALL=C TZ=UTC node implementations/cli/smoke/mac-release-cache.mjs
+      - name: Archive regressions
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm smoke:update-archive-check
+      - name: CLI and smoke types
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm --filter @cotal-ai/cli typecheck
+      - name: Documentation and Changesets
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          pnpm check:changeset-consumed
+          pnpm check:docs-voice
+          pnpm check:doc-comments
