@@ -26,8 +26,9 @@ const holdCells = ['copy-exe-held', 'copy-held', 'copy-reopen', 'recover-drain-u
 // copy-reopen is copy-held with the app opened again during the copy's retries, as the Start menu would:
 // each pass ends that window first, so setup still stops with code 25 and opens exactly one app, visibly.
 // recover-drain-unrelated first stops a copy partway (code 25), then runs the update again while a program
-// setup never recorded runs from the installation: setup's recovery of the open handover refuses with code 21
-// without restarting the previous service on the partly replaced files, and leaves the handover open (B5).
+// setup never recorded runs from the installation: setup's recovery of the open handover refuses with code 21,
+// names that program, restarts no previous service on the partly replaced files and leaves the handover open (B5).
+// Once that program has closed, the next run finishes the update.
 const updateMode = ['app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells].includes(cell);
 const nextHop = ['installed-candidate-to-next', 'agent-private-node', 'app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells].includes(cell);
 const appInstalled = ['app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells, 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
@@ -940,12 +941,17 @@ try {
         // Setup's recovery of the open handover finds a program it can't identify as Cotal's still running from
         // the installation, and refuses with code 21 before drain is reached. Nothing is restarted on the partly
         // replaced files, and the handover stays open for a later run.
-        check('The recovered run refused with code 21 and recovery\'s own message', second.code === 21 && recovered?.code === 21 && recovered?.message === 'Another program still uses the interrupted installation or could not be identified. Close it before running setup again.');
+        check('The recovered run refused with code 21 and named the program to close', second.code === 21 && recovered?.code === 21 && recovered?.message?.startsWith('Close programs using this installation before retrying: ')
+          && recovered.message.includes(`node.exe (${again.pid})`) && recovered.message.endsWith('. An earlier setup did not finish, so the background service stays off until setup finishes.'));
         check('The recovered run did not restart the previous service on a partly replaced install', !(await daemon('status')).stdout.includes('"state":"ready"'));
         const open = existsSync(join(setupHome, 'service-update.json')) ? JSON.parse(readText(join(setupHome, 'service-update.json'))) : null;
         check('The handover stays open for a later run to finish', open?.phase === 'copying');
         check('The unrelated program was left running', running(again));
       } finally { if (running(again)) { const ended = new Promise(resolve => again.once('exit', resolve)); again.kill(); await ended; } }
+      const third = await runUser(candidate, ['/P', '/UPDATE'], 420_000);
+      report.finishRun = third;
+      check('With that program closed, the next run finished the update', third.code === 0 && JSON.parse(readText(join(setupHome, 'result.json'))).outcome === 'updated');
+      check('The new background service answers', (await ready(expectedVersion)).version === expectedVersion);
     } else if (holdCells.includes(cell)) {
       // Checked above: code 25, no window left waiting, the app opened, the handover open, the service off.
     } else if (['occupied', 'occupied-ui', 'locker', 'locker-filtered', 'locker-short', 'early', 'cannot-start'].includes(cell)) {

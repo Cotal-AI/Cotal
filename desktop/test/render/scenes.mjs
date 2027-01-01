@@ -454,6 +454,10 @@ export const scenes = [
     await waitForText("reach the update server")(page);
     if (await page.getByRole("button", { name: "Try again" }).count()) throw new Error("two buttons install the update again");
   } },
+  { name: "update-stopped-partway-held", native: { ...working, platform: "win32", refusals: { status: { code: "SETUP_INTERRUPTED", message: "Setup was interrupted." } }, update: { phase: "available", version: "0.231.0", checkedAt: Date.now() }, receipt: { taken: "startup", attempt: "1", result: { schema: 1, from: "0.230.0", target: "0.231.0", phase: "failed", reopen: true, reason: "Setup code 25: Close programs using this installation before retrying: node.exe (5724). An earlier setup did not finish, so the background service stays off until setup finishes." } } }, expect: async page => {
+    await waitForText("Close it, then choose Install again.")(page);
+    await page.getByRole("button", { name: "Install again" }).first().waitFor();
+  } },
   { name: "updated-put-away", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { schema: 1, from: "0.229.0", target: "0.230.0", phase: "installed", reopen: true } } }, act: steps(waitForText("Updated to Cotal 0.230.0."), press("button", "Dismiss")), expect: async page => {
     if (await page.locator("#applied-update").count()) throw new Error("the update's end is still there after Dismiss");
   } },
