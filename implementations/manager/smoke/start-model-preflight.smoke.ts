@@ -178,7 +178,7 @@ async function missingHermesAssignment(root: string, space: string, sessionId: s
     try {
       const refused = await stopping.startAgent(launchAgentToStartOpts(resolved, persona));
       check("a stop after Hermes was built refuses without telling the operator to discard continuity",
-        !refused.ok && refused.error === "manager is stopping; new lifecycle/control work is fenced", refused.error);
+        !refused.ok && refused.error === "manager is stopping and takes no new requests", refused.error);
     } finally { hermesConnector.buildManagedLaunch = managedBuild; }
   } finally {
     if (savedPath === undefined) delete process.env.PATH;

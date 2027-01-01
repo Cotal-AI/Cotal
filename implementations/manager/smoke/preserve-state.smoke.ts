@@ -452,7 +452,7 @@ if (orphanEndingOnly) {
   });
   const rejected = await manager.startAgent({ name: "worker", agent: "preserve-connector" });
   await new Promise((resolve) => setTimeout(resolve, 10));
-  check("fence rejects lifecycle work after preservation begins", !rejected.ok && /fenced/.test(rejected.error ?? ""), rejected.error);
+  check("fence rejects lifecycle work after preservation begins", !rejected.ok && /takes no new requests/.test(rejected.error ?? ""), rejected.error);
   check("preservation waits for accepted in-flight work before stopping", handle.stops === 0, handle.stops);
   releaseModels();
   await accepted;

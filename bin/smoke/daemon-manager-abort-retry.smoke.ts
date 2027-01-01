@@ -145,7 +145,7 @@ async function checkRefreshDuringUpdate(managers: ReturnType<typeof createHosted
     const alreadyPending = await refusedAsPending(managers, space);
     check("(e) the update owns the fence on both Managers, without a prepare or rollback from the refresh",
       prepared === "prepared" && evidence.prepared && evidence.managers.length === 2 && evidence.managers.every(row => row.fenced)
-      && !status.ok && status.code === "unavailable" && status.error?.includes("manager is in preserving mode; new lifecycle/control work is fenced") === true
+      && !status.ok && status.code === "unavailable" && status.error?.includes("manager is in preserving mode: it is being replaced or stopped") === true
       && frames.length === 1 && frames[0]?.op === "prepare" && frames[0].ok
       && alreadyPending && "code" in result && result.code === "GENERATION_PENDING",
       { prepared, managers: evidence.managers, status, frames, result, alreadyPending });

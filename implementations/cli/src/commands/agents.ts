@@ -74,7 +74,7 @@ import { retainedOpenSpace } from "../lib/legacy-start.js";
 import { rootStoreProblem } from "../lib/store-dir.js";
 import { localDiagnostic, recordTelemetryError } from "../telemetry.js";
 import { preparedCatalogDiagnostics } from "./sync.js";
-import { askManager, scatterManager, managerFailure, readFailure, refuseUnregisteredManager, startStackManagerRemedy, unansweredDescribeRefusal, type ScatterInstanceLiveness, type ScatterInstanceReply, type ScatterReply, type ManagerPin, managersByInstance, type ManagerCandidate, askYourManagers, locateSeat, managerReadFailure, refusedManagers, seatMissRefusal } from "@cotal-ai/workspace/control";
+import { askManager, scatterManager, handoverEnd, managerFailure, readFailure, refuseUnregisteredManager, startStackManagerRemedy, unansweredDescribeRefusal, type ScatterInstanceLiveness, type ScatterInstanceReply, type ScatterReply, type ManagerPin, managersByInstance, type ManagerCandidate, askYourManagers, locateSeat, managerReadFailure, refusedManagers, seatMissRefusal } from "@cotal-ai/workspace/control";
 
 /**
  * The manager's operator clients — thin control-plane request/reply commands (`stop`/`ps`/
@@ -376,11 +376,11 @@ const inputRetryWords = (name: string, text: string, v: Pick<FlagValues<typeof i
 
 /** Resolve a targeted verb's manager and retain the presence-selected seat for its fresh caller.
  *  `rest` is the command words after the agent name that a remedy has to repeat. */
-export async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest: readonly string[] = [], options: { openMesh?: boolean; onRefusal?: "throw"; includeAsleep?: boolean } = {}): Promise<ManagerPin> {
+export async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest: readonly string[] = [], options: { openMesh?: boolean; onRefusal?: "throw"; includeAsleep?: boolean; pastHandover?: number } = {}): Promise<ManagerPin> {
   const named = onRemedyVerb(verb, v, rest);
   const on = await managerPin(v, named);
   if (on !== undefined) return { instanceId: on };
-  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal, freshRelay: verb === "cotal input", includeAsleep: options.includeAsleep });
+  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal, freshRelay: verb === "cotal input", includeAsleep: options.includeAsleep, pastHandover: options.pastHandover });
   if (loc.kind === "pin") return { instanceId: loc.instanceId, expectedSeat: loc.expectedSeat };
   if (loc.kind === "unpinned") return {};
   // Refused before anything is sent, as `ps` refuses, rather than after a describe no manager can answer.
@@ -964,12 +964,13 @@ async function readNamedSeat(values: FlagValues<typeof psFlags>, name: string): 
   if (name === "manager") return readSeats(values, "ps", on);
   const { mode } = await connectOrThrow(values, "observer", { readOnly: true });
   if (mode === "user") return readSeats(values, "ps", on);
-  const pin = on === undefined ? await pinForTarget({ ...values, name } as never, "cotal status", [], { openMesh: mode === "open" }) : { instanceId: on };
+  const end = handoverEnd();
+  const pin = on === undefined ? await pinForTarget({ ...values, name } as never, "cotal status", [], { openMesh: mode === "open", pastHandover: end }) : { instanceId: on };
   const t = await resolveControlTarget(values, "control-caller-privileged", pin.instanceId, { onRefusal: "throw" });
   recordOperationSpace(t.space);
   if (on !== undefined && !t.auth.bearer) await refuseUnregisteredManager(t.space, t.server, t.auth, on);
   const target = { space: t.space, scope: "agent", managerInstanceId: pin.instanceId ?? null };
-  const reply = await askManager(cliControl, t.space, t.server, "status", { name }, t.auth, "any", undefined, pin);
+  const reply = await askManager(cliControl, t.space, t.server, "status", { name }, t.auth, "any", undefined, { ...pin, pastHandover: end });
   if (!reply.ok) throw readFailure(reply, target);
   const instanceId = reply.managerInstanceId ?? pin.instanceId;
   if (!instanceId) throw new CommandFailure("failed", "OPERATION_FAILED", "the manager did not attribute its named agent read", { target });
@@ -1160,7 +1161,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
   if (on !== undefined || t.auth.bearer) {
     const instanceId = on ?? t.auth.managerInstanceId;
     const target = { space: t.space, scope: "manager", managerInstanceId: instanceId ?? null };
-    const reply = await askManager(cliControl, t.space, t.server, command, undefined, t.auth, "owner", undefined, on !== undefined ? { instanceId: on } : {});
+    const reply = await askManager(cliControl, t.space, t.server, command, undefined, t.auth, "owner", undefined, { ...(on !== undefined ? { instanceId: on } : {}), pastHandover: handoverEnd() });
     if (!reply.ok) {
       // The one manager the exchange picked for you did not answer, so none of yours did.
       if (t.auth.bearer && on === undefined && reply.unanswered) throw new NoManagerAnswered(readFailure(reply, target));
@@ -1174,7 +1175,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
   // freeze rows; every registered instance is attributed, and a non-answering one is labeled with
   // what this command established about it (pin 3).
   const target = { space: t.space, scope: "all-managers" };
-  const scatter = await scatterManager(cliControl, t.space, t.server, command, t.auth, t.spaceAuth, undefined, { reportHosts: true });
+  const scatter = await scatterManager(cliControl, t.space, t.server, command, t.auth, t.spaceAuth, undefined, { reportHosts: true, pastHandover: handoverEnd() });
   if (!scatter.ok) throwScatterFailure(scatter, target, t, command, v);
   return seatCensus(target, scatter.instances, command, t.mode, v);
 }
@@ -1335,7 +1336,7 @@ async function readYourManagers(v: ConnectFlags & FlagValues<typeof psFlags>, co
       remedy: liveSeatsRemedy(v, space),
     });
   }
-  const { space, mode, instances } = await askYourManagers(cliControl, v, command, managers);
+  const { space, mode, instances } = await askYourManagers(cliControl, v, command, managers, handoverEnd());
   if (space !== undefined) recordOperationSpace(space);
   if (space === undefined || !instances.some((i) => i.reachable))
     throw new NoManagerAnswered(new CommandFailure("refused", "TARGET_UNAVAILABLE", `none of the ${managers.length} managers the exchange counts live answered`, { target: { space: space ?? null, scope: "your-managers" } }));
