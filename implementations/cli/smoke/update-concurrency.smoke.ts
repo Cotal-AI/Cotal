@@ -281,7 +281,7 @@ if (process.platform !== "win32") {
     const mutation = beginGlobalUpdateChild(root, "install");
     const path = join(root, ".cotal-update-child");
     const pending = readFileSync(path, "utf8");
-    assert.throws(() => claimGlobalNpmUpdateLock(root, { waitMs: 100 }), /is starting/);
+    assert.throws(() => claimGlobalNpmUpdateLock(root, { waitMs: 100 }), process.platform === "win32" ? /global install is still running/ : /is starting/);
     assert.equal(readFileSync(path, "utf8"), pending);
     mutation.markAmbiguous("descendant completion is unproved");
     const ambiguous = readFileSync(path, "utf8");
