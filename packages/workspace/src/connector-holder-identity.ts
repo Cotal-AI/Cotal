@@ -54,9 +54,11 @@ export function holderDead(holder: ConnectorHolder): boolean {
   if (!c || !Number.isSafeInteger(c.pid) || c.pid <= 0 || typeof c.start !== "string" || !c.start || !isBootIdentity(c.boot)) return false;
   if (process.platform === "win32") {
     if (!/^[1-9]\d{0,19}$/.test(c.start) || BigInt(c.start) > 0xffffffffffffffffn) return false;
+    // The same number with the same creation time is the same process, whatever the boot number says: nothing shows that Windows keeps that number
+    // while a process lives.
     try {
-      const { boot, start, exited } = windowsHolderEvidence(c.pid);
-      return !!start && (String(boot) !== c.boot || start !== c.start || exited);
+      const { start, exited } = windowsHolderEvidence(c.pid);
+      return exited || (!!start && start !== c.start);
     } catch { return false; }
   }
   const boot = bootIdentity()?.toLowerCase();
