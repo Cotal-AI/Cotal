@@ -939,7 +939,7 @@ export class Preservation {
 
   /** Whether the agent a request names runs here and this Manager has yet to take it back. One that the service refused to
    *  validate is not waited for. The records are read only while some seat waits. */
-  takingBack(target: { owner: string; actor: string }): boolean {
+  takingBackTarget(target: { owner: string; actor: string }): boolean {
     if (!this.adoptionScan && !this.releasedAdoptions.size && Date.now() >= this.adoptionLimitUntil) return false;
     let names: string[];
     try { names = this.releasedSeats().names; } catch { return false; }

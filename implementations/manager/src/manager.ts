@@ -617,7 +617,7 @@ export class Manager {
     }
     const failed = this.seatStopComponent.failedExplicitStop(t.owner, t.actor);
     if (failed) return { lifecycleUid: failed.lifecycleUid, mappingRevision: 0 };
-    if (this.preservationComponent.takingBack(t))
+    if (this.preservationComponent.takingBackTarget(t))
       throw new EpEnvelopeError("unavailable", `the manager is still taking over ${t.actor}`, undefined, "not-executed");
     return undefined;
   }
