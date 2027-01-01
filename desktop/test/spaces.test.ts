@@ -1246,6 +1246,19 @@ test("a name that is taken has its own row, and the account's space gets it only
   assert.deepEqual(it.app.window.get().notices.map(({ text, problem }) => [text, problem]), [['"team" now means your account\'s space on this computer. Cotal kept the entry that was added by hand in this file:\n/home/ada/.cotal/meshes/space.7465616d.json.aside.1', false]]);
 });
 
+test("a list that lost the account's space while its name was being taken is read again", async context => {
+  const it = await open(context), { spaces, operations } = it.app, key = `taken:team ${CLOUD}`;
+  it.replies.spaces = without([TEAM]);
+  await spaces.refresh();
+  it.replies["space-replace"] = refused("OPERATION_PARTIAL", { message: "Your account doesn't have this space any more. The entry that was added by hand is off the list now, and a copy of it is kept." });
+  await spaces.take(TEAM);
+  assert.deepEqual([it.state(key), (operations.of(key)?.error as { code?: string }).code], ["failed", "OPERATION_PARTIAL"]);
+  it.replies.spaces = { spaces: catalog.spaces, refresh: "complete", failedProviders: [] };
+  operations.again(key);
+  await settle();
+  assert.deepEqual([it.sent("space-replace").length, spaces.get().taken, it.state(key)], [1, [], undefined]);
+});
+
 test("Cancel on a name that is being taken over doesn't say that nothing happened", async context => {
   const it = await open(context), { spaces, operations } = it.app, key = `taken:team ${CLOUD}`;
   it.replies.spaces = without([TEAM]);

@@ -541,7 +541,7 @@ export class Spaces extends Store<SpacesState> {
     return this.app.operations.run(key, {
       label: TAKEN_COPY.adding, failure: TAKEN_COPY.failed(row.label),
       // What the row says may not hold any more, so look first. Another yes is for the row as it stands then.
-      again: error => void (uncertain(error) || codeOf(error) === "CONFLICT" ? this.lookAgain(key) : this.take(row)),
+      again: error => void (uncertain(error) || codeOf(error) === "CONFLICT" || codeOf(error) === "OPERATION_PARTIAL" ? this.lookAgain(key) : this.take(row)),
     }, async ({ signal }) => {
       const { kept } = await this.app.bridge.request({ op: "space-replace", space, ...permit }, { signal });
       if (typeof kept === "string") this.app.tell(TAKEN_COPY.kept(space, kept));

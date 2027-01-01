@@ -3,7 +3,7 @@
  *  entry. In every other case the entry stays as it is. The account's list comes from a stand-in provider, and no broker or service runs.
  *  Run: pnpm smoke:taken-space-name */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -15,6 +15,7 @@ import {
 } from "@cotal-ai/workspace";
 import { parseDesktopRequest, runDesktopBridge } from "../daemon/desktop.js";
 import { desktopSpaces } from "../daemon/desktop-state.js";
+import { managerCleanupFile } from "../daemon/manager-cleanup.js";
 import type { TakenName } from "../daemon/protocol.js";
 import { takeName } from "../daemon/taken-name.js";
 
@@ -153,6 +154,16 @@ try {
     check("the other account's space then has no button", more.length === 0 && left?.held === "account" && left.permit === undefined && left.server === undefined, left);
   }
 
+  {
+    // The provider brings an earlier list to its end before it applies the one it reads now.
+    const { home } = fresh(), [row] = await shown(home), before = bytes();
+    setCurrent("team");
+    answers = [() => lists(ada, served(ada, "team")), () => lists(ada)];
+    const said = await refusal(takeName(home, permitOf(row))), kept = join(dirname(meshFile("team")), copies()[0] ?? "no copy");
+    check("a space that is gone again with the newest list isn't called unchanged, and the copy is named", said.code === "OPERATION_PARTIAL" && /^Your account doesn't have this space any more\./.test(said.message) && !/Nothing was changed/.test(said.message)
+      && said.output === kept && copies().length === 1 && readFileSync(kept, "utf8") === before && readMesh("team") === undefined && getCurrent() === undefined, { said, copies: copies() });
+  }
+
   for (const [origin, held] of [["up", "here"], ["catalog", "account"]] as const) {
     const { home } = fresh({ origin, ...(origin === "catalog" ? { catalogOwner: ben.ownerKey, catalogId: "ben-team" } : {}) }), before = bytes(), [row] = await shown(home);
     check(`an entry of origin "${origin}" gets no button`, row?.held === held && row.permit === undefined && row.server === undefined, row);
@@ -196,36 +207,64 @@ try {
   }
 
   // Everything that this computer keeps for a space is saved by its name, so it would go on in the account's space.
-  const kept: Record<string, (home: string, root: string) => void> = {
-    "a space that is on in the background service": home => { const dir = join(home, "daemon", spaceSegment("team")); mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(join(dir, "service-connect.json"), "{}"); },
-    "a Manager in a terminal whose end nobody can confirm": (_, root) => { const file = canonicalLocalProcessPath(MANAGER_PIDFILE, { root, space: "team" }); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, "unreadable identity"); },
-    "an agent that was started from a terminal": (_, root) => { const file = seatRecordPath(root, "team", "writer"); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, "{}"); },
-    "an agent that the background service keeps": home => { const file = seatRecordPath(daemonManagerRoot("team", home), "team", "writer"); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, "{}"); },
-    "agents that can't be read": (_, root) => { const dir = dirname(seatRecordPath(root, "team", "writer")); mkdirSync(dirname(dir), { recursive: true }); writeFileSync(dir, "not a folder"); },
-    "a saved service": () => { new ProtectedRecordStore("services", "team", value => value, "definitions").commit("mail", undefined, {}); },
+  const put = (file: string, text: string): void => { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileSync(file, text, { mode: 0o600 }); };
+  const service = (home: string, name: string): string => join(home, "daemon", spaceSegment("team"), name);
+  const seat = (root: string): string => seatRecordPath(root, "team", "writer"), seats = (root: string): string => dirname(seat(root)), ref = (root: string): string => join(seats(root), "writer.runtime-ref");
+  const ended = JSON.stringify({ version: "cotal-seat-record/v2", state: "ended" });
+  const cleanup = (home: string, more: object): string => {
+    const root = daemonManagerRoot("team", home);
+    return JSON.stringify({ version: 1, space: "team", provider: "cotal", root, storeIdentity: { kind: "fs", root, id: "00000000-0000-4000-8000-000000000000" }, ...more });
   };
-  const records = (root: string): string => dirname(seatRecordPath(root, "team", "writer"));
-  /** What stands under the sentence: who it is and the folder that says so. */
-  const where: Record<string, (home: string, root: string) => string> = {
-    "a Manager in a terminal whose end nobody can confirm": (_, root) => root,
-    "an agent that was started from a terminal": (_, root) => `writer: ${records(root)}`,
-    "an agent that the background service keeps": home => `writer: ${records(daemonManagerRoot("team", home))}`,
-    "agents that can't be read": (_, root) => records(root),
-  };
-  const says: Record<string, RegExp> = {
-    "a space that is on in the background service": /^"team" is still on for this computer\. Turn it off first\. Nothing was changed\.$/,
-    "a Manager in a terminal whose end nobody can confirm": /^Agents may be running in "team", which was started in a terminal\./,
-    "an agent that was started from a terminal": /^This computer still keeps agents of the other "team": writer\./,
-    "an agent that the background service keeps": /^This computer still keeps agents of the other "team": writer\./,
-    "agents that can't be read": /^Cotal couldn't read which agents this computer keeps of the other "team"\./,
-    "a saved service": /^This computer still keeps services of the other "team"\./,
-  };
-  for (const [name, leave] of Object.entries(kept)) {
+  const services = (...names: string[]): void => { const store = new ProtectedRecordStore("services", "team", value => value, "definitions"); for (const name of names) store.commit(name, undefined, {}); };
+  const agents = /^This computer still keeps agents of the other "team": writer\. Stop them first, where you started them\. Nothing was changed\.$/, on = /^"team" is still on for this computer\. Turn it off first\. Nothing was changed\.$/;
+  const halfOff = /^"team" isn't completely off for this computer yet\. Its row says what is left to do\. Nothing was changed\.$/, unread = /^Cotal couldn't read what this computer keeps of the other "team"\. Nothing was changed\.$/;
+  const mine = (root: string): string => `writer: ${seats(root)}`, its = (_: string, home: string): string => `writer: ${seats(daemonManagerRoot("team", home))}`;
+  /** What is left on this computer, the sentence for it, and what stands under that: which agents and where they are kept, or what to type. */
+  type Left = readonly [name: string, leave: (home: string, root: string) => void, says: RegExp, under?: (root: string, home: string) => string];
+  const kept: readonly Left[] = [
+    ...["manager-host.json", "service-connect.json", "service-store", "register-request.json", "service-identity.json"].map((name): Left => [`the background service's ${name}`, home => put(service(home, name), "{}"), on]),
+    ["a removal that the space hasn't confirmed", home => put(managerCleanupFile(home, "team"), cleanup(home, { phase: "pending", instanceId: "a".repeat(26) })), halfOff],
+    ["a removal that nobody confirmed", home => put(managerCleanupFile(home, "team"), cleanup(home, { phase: "unknown", instanceId: "a".repeat(26) })), halfOff],
+    ["a host that the space may still know", home => put(managerCleanupFile(home, "team"), cleanup(home, { phase: "hosted", instanceId: "a".repeat(26) })), /^"team" isn't completely off for this computer yet\. Finish that in a terminal first\. Nothing was changed\.$/, () => "cotal daemon service-disconnect --space team"],
+    ["a removal record that can't be read", home => put(managerCleanupFile(home, "team"), "{"), unread, (_, home) => dirname(service(home, "any"))],
+    ["a Manager in a terminal whose end nobody can confirm", (_, root) => put(canonicalLocalProcessPath(MANAGER_PIDFILE, { root, space: "team" }), "unreadable identity"), /^Agents may be running in "team", which was started in a terminal\. Stop it there first\. Nothing was changed\.$/, root => root],
+    ["an agent that was started from a terminal", (_, root) => put(seat(root), JSON.stringify({ version: "cotal-seat-record/v2", state: "asleep" })), agents, mine],
+    ["an agent of an earlier version", (_, root) => put(seat(root), JSON.stringify({ version: "cotal-seat-record/v1", state: "ended" })), agents, mine],
+    ["an agent of a later version", (_, root) => put(seat(root), JSON.stringify({ version: "cotal-seat-record/v9", state: "ended" })), agents, mine],
+    ["an agent whose record can't be read", (_, root) => put(seat(root), ended.slice(0, -1)), agents, mine],
+    ["a stopped agent whose program may still run", (_, root) => { put(seat(root), ended); put(ref(root), "fixture"); }, agents, mine],
+    ["an agent that only its program's record names", (_, root) => put(ref(root), "fixture"), agents, mine],
+    ["an agent that the background service keeps", home => put(seat(daemonManagerRoot("team", home)), "{}"), agents, its],
+    ["agents that can't be read", (_, root) => put(seats(root), "not a folder"), /^Cotal couldn't read which agents this computer keeps of the other "team"\. Nothing was changed\.$/, seats],
+    ["saved services", () => services("mail", "backup"), /^This computer still keeps services of the other "team": backup, mail\. Remove them in a terminal first\. Nothing was changed\.$/, () => "cotal service remove backup --space team\ncotal service remove mail --space team"],
+    ["what `cotal up` saved", () => services("stack-broker", "stack-manager"), /^This computer still keeps services of the other "team": stack-broker, stack-manager\. /, root => `In ${root}:\ncotal down --space team --yes\ncotal space forget team`],
+  ];
+  for (const [name, leave, says, under] of kept) {
     const { home, root } = fresh();
     setCurrent("team");
     leave(home, root);
     const before = bytes(), [row] = await shown(home), said = await refusal(takeName(home, permitOf(row)));
-    check(`${name} keeps the name`, said.code === "LIFECYCLE_BLOCKED" && says[name]!.test(said.message) && said.output === where[name]?.(home, root) && untouched(before) && getCurrent() === "team", said);
+    check(`${name} keeps the name`, said.code === "LIFECYCLE_BLOCKED" && says.test(said.message) && said.output === under?.(root, home) && untouched(before) && getCurrent() === "team", said);
+  }
+  // A folder that this account can't open. Root opens every folder, and Windows has no such mode.
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const { home, root } = fresh(), before = bytes(), [row] = await shown(home), folder = dirname(service(home, "any"));
+    for (const [dir, file, says] of [[folder, service(home, "service-connect.json"), unread], [seats(root), seat(root), /^Cotal couldn't read which agents/]] as const) {
+      put(file, ended);
+      chmodSync(dir, 0);
+      const said = await refusal(takeName(home, permitOf(row)));
+      chmodSync(dir, 0o700);
+      check("a folder that can't be opened doesn't count as empty", said.code === "LIFECYCLE_BLOCKED" && says.test(said.message) && said.output === dir && untouched(before), said);
+      rmSync(file);
+    }
+  }
+  {
+    const { home, root } = fresh(), [row] = await shown(home), named = managerCleanupFile(home, "team");
+    for (const folder of [root, daemonManagerRoot("team", home)]) put(seat(folder), ended);
+    put(named, cleanup(home, { phase: "hosted" }));
+    const answer = await takeName(home, permitOf(row));
+    check("stopped agents and a host that never reached its space don't keep the name", answer.kept !== undefined && readMesh("team")?.origin === "catalog" && [root, daemonManagerRoot("team", home)].every(folder => readFileSync(seat(folder), "utf8") === ended), answer);
+    check("that host's record goes, so that the account's space can start one", !existsSync(named));
   }
 
   const ask = { op: "space-replace", space: "team", owner: "a".repeat(64), id: "ada-team", entry: "b".repeat(64) } as const;
@@ -243,8 +282,7 @@ try {
   {
     const { home, root } = fresh(), before = bytes(), [row] = await shown(home), file = seatRecordPath(root, "team", "writer"), target = () => ({ paths: { socket: join(home, "no.sock"), lock: join(home, "no.lock"), state: join(home, "daemon") }, home });
     process.env.COTAL_DESKTOP_MAIN_WINDOW = "1";
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, "{}");
+    put(file, "{}");
     const blocked = await asked(row, target);
     check("the window gets the reason, and under it the folder", blocked.error?.code === "LIFECYCLE_BLOCKED" && /^This computer still keeps agents of the other "team": writer\. .* Nothing was changed\.$/.test(blocked.error.message)
       && blocked.error.native?.detail?.output === `writer: ${dirname(file)}` && untouched(before), blocked);
