@@ -77,8 +77,8 @@ function addPane(agent) {
   void openSession(agent.name, pane);
 }
 
-// The manager names loopback for the broker's websocket. That listener binds the same address as this
-// page's own, so the page dials it at the host the page was opened at, with the scheme and port it was given.
+// The manager names loopback for the broker's websocket. With `cotal up` that listener binds the same address
+// as this page's own, so the page dials it at the host the page was opened at, with the scheme and port it was given.
 function brokerAtPageHost(wsUrl) {
   const url = new URL(wsUrl);
   url.hostname = location.hostname;

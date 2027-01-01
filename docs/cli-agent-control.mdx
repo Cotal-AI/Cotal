@@ -567,7 +567,8 @@ network you trust.
 `attach` does not use that face: it redeems a signed mesh session grant over the broker instead (see above), so it reaches a
 remote manager regardless of the bind address. A
 bare `cotal supervise` and an embedded manager stay machine-local. Set it directly with
-`supervise --console-host <host>`.
+`supervise --console-host <host>`. Start the broker with the same `--host`. Otherwise the page opens at
+that address, but its terminal panes can't connect.
 
 The browser console removes its launch token from the address bar after its page scripts load.
 Its page sends `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`.
