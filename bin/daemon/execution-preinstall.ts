@@ -27,8 +27,10 @@ export interface ExecutionPreinstallRequest {
 
 export const independentServiceAdmissionReason = "the running daemon belongs to another installation or has no recorded service; it and its Managers were left running";
 
-/** Read-only target policy. Unknown custody permits software publication, never a destructive restart. */
+/** Read-only target policy. Unknown custody permits software publication, never a destructive restart.
+ *  Only an update that puts the new version beside the running one asks for it. */
 export async function readExecutionPreinstall(request: ExecutionPreinstallRequest) {
+  const watched = usesHostedGenerationWatcher(true);
   const daemon = await observeUpdateDaemon();
   const tooOld = serviceNodeTooOld({ state: join(homeCotalDir(), "daemon") }, request.daemonArgv, daemon && `/proc/${daemon.pid}/exe`);
   if (tooOld) throw tooOld;
@@ -54,11 +56,11 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
       if (!Array.isArray(reply.result.managers)) throw new Error("hosted Manager inventory is unknown");
       const active = reply.result.managers.filter(manager => manager.pid !== undefined);
       const hostedSpaces = active.map(manager => manager.space);
-      if (usesHostedGenerationWatcher() && reply.result.hostedHandoff === true && request.retainHosted === true) {
+      if (watched && reply.result.hostedHandoff === true && request.retainHosted === true) {
         if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
         return { daemon, hostedSpaces, occupied: 0, admission: { disposition: "retain-hosted", occupied: null, hostedSpaces } as const };
       }
-      if (usesHostedGenerationWatcher() && reply.result.hostedHandoff === true) {
+      if (watched && reply.result.hostedHandoff === true) {
         admission = { ...deferred(waitForHostedHandoff), hostedSpaces };
         if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
         return { daemon, hostedSpaces, occupied: 0, admission };
@@ -86,7 +88,7 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
           occupied += count as number;
           // The watching daemon checks live occupancy
           // again before restart, so an exact agent list cannot affect this admission.
-          if (count === 0 || usesHostedGenerationWatcher() && !linuxUpdateStopConsent(request.stopAgents)) return;
+          if (count === 0 || watched && !linuxUpdateStopConsent(request.stopAgents)) return;
           const rows = await askManager(client, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId });
           const agents = rows.data as { name: string; id: string; lifecycleUid: string }[];
           if (!rows.ok || !Array.isArray(agents) || agents.length !== count || agents.some(agent => !agent || [agent.name, agent.id, agent.lifecycleUid].some(value => typeof value !== "string" || !value))) throw new Error(`Manager ${manager.space} exact work inventory is unavailable`);
@@ -94,7 +96,7 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
         });
       }
       admission = occupied === 0 ? { disposition: "restart-empty", occupied: 0, hostedSpaces }
-        : usesHostedGenerationWatcher() && !linuxUpdateStopConsent(request.stopAgents) ? { ...deferred(waitForLegacySeats), occupied, hostedSpaces }
+        : watched && !linuxUpdateStopConsent(request.stopAgents) ? { ...deferred(waitForLegacySeats), occupied, hostedSpaces }
         : { disposition: "consent-stop", occupied, hostedSpaces, inventory };
     }
   } catch (error) {

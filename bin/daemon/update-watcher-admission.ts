@@ -8,8 +8,10 @@ export function linuxUpdateStopConsent(value: unknown): boolean {
   return process.platform === "linux" && value === true;
 }
 
-export function usesHostedGenerationWatcher(): boolean {
-  return process.platform === "linux" || process.platform === "darwin";
+/** Whether the background service moves to the new version by itself once the update is done. On Windows it does so only when the new version lies
+ *  `beside` the one it runs from: an update that replaces the files in place has to stop the service first. */
+export function usesHostedGenerationWatcher(beside: boolean): boolean {
+  return process.platform === "linux" || process.platform === "darwin" || (process.platform === "win32" && beside);
 }
 
 /** Old publishing parents persist a deferral to avoid requesting stop. The verified target
