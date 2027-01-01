@@ -1072,13 +1072,26 @@ to a newer version clears the record.
 
 The service log has the error text of the failed starts: `journalctl --user -u cotal-daemon` on Linux, or
 `daemon.log` in the daemon folder on macOS. Once the older release answers, the store keeps the selected
-release and the one it replaced, and removes the others.
+release and the one it replaced, and removes the others once nothing runs from them.
 
 On Linux an update swaps the daemon's worker and does not restart its owner process, so a new release's
 owner first starts at the next service restart or reboot. The version Cotal goes back to may therefore
 never have run as an owner on this computer. The guard acts only in a release that contains it, so it
 protects the update after the release that ships it, and the first update from an earlier release only
 when that earlier release is still the installed package. Windows keeps its own activation behavior.
+
+### When older versions are removed [#older-versions-removed]
+
+On Linux and macOS, `cotal update --self` keeps each version in a folder of its own beside the
+installation. A minute after the background service starts, it removes the versions that nothing needs.
+The selected version and the one it replaced always stay. Any other version stays while a program or
+an agent still runs from it, also one that belongs to another Cotal home of your account.
+
+Each program and agent says so with a small record in `.cotal-generations/.running`. The record holds
+the process, the start of the computer and the computer's name. A version also stays when Cotal can't
+show that the program has ended, for example on another computer that shares the folder. Cotal tells
+those computers apart by name, so give each its own. Versions from before these records don't write
+any, so they stay too. The service's log names each version that it keeps and why.
 
 ### Update availability [#update-availability]
 

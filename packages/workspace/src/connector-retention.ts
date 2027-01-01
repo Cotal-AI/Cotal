@@ -19,6 +19,7 @@ import { restoreManifestAccess } from "./manifest-access.js";
 import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
 import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
 import { createConnectorHolderFile } from "./connector-holder-file.js";
+import { withRunningSeat, type SeatHolder } from "./running-records.js";
 import { claimDowngradeSource, sameConnectorTree } from "./connector-copy-source.js";
 import { hostedConnectorExecution, restoreHostedSelection } from "./hosted-connector-selection.js";
 import { parseSelection, UnreadableConnectorSelection, type Selection } from "./connector-selection-record.js";
@@ -65,8 +66,13 @@ export function connectorSetHeld(logicalEntry: string, version: string): boolean
   } catch { return true; }
 }
 
-/** Reserve before launch so even a Manager killed during spawn leaves a conservative holder. */
-export async function retainConnectorSeat(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
+/** Reserve before launch so even a Manager killed during spawn leaves a conservative holder. The record beside the kept versions comes first and
+ *  from the loaded program alone: a home without a connector selection runs its version just the same. */
+export function retainConnectorSeat(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
+  return withRunningSeat(() => retainConnectorSetSeat(manager, agent, localLaunch));
+}
+
+async function retainConnectorSetSeat(manager: string, agent: string, localLaunch: boolean): Promise<SeatHolder> {
   if (!windowsPin()) {
     const id = identity();
     if (!id || currentConfig(id) === undefined) return inactiveSeatHolder;
@@ -84,7 +90,6 @@ export async function retainConnectorSeat(manager: string, agent: string, localL
   } finally { release(); }
 }
 
-type SeatHolder = { active: boolean; launched(pid?: number): void; ended(): void };
 const inactiveSeatHolder: SeatHolder = Object.freeze({ active: false, launched() {}, ended() {} });
 
 function recordSeatHolder(set: string, root: string | undefined, manager: string, agent: string): SeatHolder {
