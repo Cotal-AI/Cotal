@@ -14,7 +14,7 @@ import { executionDescriptorPath, executionStore, selectExecutionProgram } from 
 
 process.umask(0o022);
 if (process.platform !== "linux" && process.platform !== "darwin") {
-  console.log("execution start guard: retained generations exist on Linux and macOS only");
+  console.log("execution start guard: execution-start-guard-win32 has these cells for Windows");
   process.exit(0);
 }
 const repo = join(import.meta.dirname, "../..");

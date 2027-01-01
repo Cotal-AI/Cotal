@@ -1073,29 +1073,30 @@ it is not installed. Reinstall it with `cotal ext add <original-spec>` or drop t
 
 ### A release that does not start [#release-that-does-not-start]
 
-On Linux and macOS, a release that an update installed is unconfirmed until its background service has
+A release that an update put beside the running version is unconfirmed until its background service has
 started, told the service manager it is ready, and answered one status request. If the service of an
 unconfirmed release exits with an error three times in a row, the next start runs the version it
-replaced, once. The daemon records the update as failed, with the version that did not start and the
+replaced, once. Windows starts the service again once a minute, so there it takes about four minutes. The daemon records the update as failed, with the version that did not start and the
 reason, in `cotal daemon status` under Updates. A start that the service manager, the system or a person
 stopped is not counted, and a release that has answered once is never left. Another daemon home on the
 same installation counts its own starts, and a release that any home has confirmed is not left.
 
 After that, the automatic update does not install the version that did not start again by itself, and
 takes a newer version when there is one. The record says so: `Cotal 0.152.0 did not start, so Cotal went back to 0.151.2`.
-With automatic updates off, it ends with `Run cotal update --self to try 0.152.0 again, or wait for a newer version`,
+With automatic updates off, and always on Windows, it ends with `Run cotal update --self to try 0.152.0 again, or wait for a newer version`,
 and that command installs the version again and counts its starts the same way. A later successful update
 to a newer version clears the record.
 
 The service log has the error text of the failed starts: `journalctl --user -u cotal-daemon` on Linux, or
-`daemon.log` in the daemon folder on macOS. Once the older release answers, the store keeps the selected
+`daemon.log` in the daemon folder on macOS and Windows. Once the older release answers, the store keeps the selected
 release and the one it replaced, and removes the others once nothing runs from them.
 
 On Linux an update swaps the daemon's worker and does not restart its owner process, so a new release's
 owner first starts at the next service restart or reboot. The version Cotal goes back to may therefore
 never have run as an owner on this computer. The guard acts only in a release that contains it, so it
 protects the update after the release that ships it, and the first update from an earlier release only
-when that earlier release is still the installed package. Windows keeps its own activation behavior.
+when that earlier release is still the installed package. An update that replaces the installed package in place,
+as on Windows the first one from an earlier release does, has no version beside it to go back to.
 
 ### When older versions are removed [#older-versions-removed]
 

@@ -35,7 +35,7 @@ import { daemonEndpointFailure, daemonServiceRequirement, foreignDaemonUpdateRep
 import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartupReceiptForUpdate } from "./startup-recovery.js";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { activateDeferredUpdate, declinedAgentStop } from "./update-deferred-activation.js";
-import { prepareRestoreFence } from "./update-restore-fence.js";
+import { checkHostedHandoff, prepareRestoreFence } from "./update-restore-fence.js";
 import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
@@ -861,8 +861,7 @@ const composed: Command = { ...command, async run(args) {
     if (admission?.disposition === "deferred" || admission?.disposition === "retain-hosted") {
       if (!restoring && admission.disposition === "deferred" && !isWorkflowUpdateWait(admission.reason) && linuxUpdateStopConsent(args.values["stop-agents"]))
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", admission.reason);
-      if (process.platform === "win32" && paths && admission.disposition === "retain-hosted")
-        await whileWorkerSwitches(paths, () => managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true }));
+      if (process.platform === "win32" && paths && admission.disposition === "retain-hosted") await checkHostedHandoff(paths, restoring);
       targetAdmissionChecked = true;
       return async () => {};
     }

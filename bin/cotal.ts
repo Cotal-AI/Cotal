@@ -545,8 +545,12 @@ interface ExecutionStartRecord {
  *  nonzero exit. A start that was stopped from outside (systemd's timeout, a kill, an out-of-memory
  *  stop) writes nothing, so it is neither counted nor does it reset the count. */
 const FAILED_STARTS = 3;
+/** Where a service manager starts the background service again after a failed start, so that its starts can be counted. */
+const COUNTED_PLATFORMS = ["linux", "darwin", "win32"];
 
+/** When a process started, or nothing. No file and no program of Windows tells it to this start file. Task Scheduler runs one start of the service at a time. */
 function processToken(pid: number): string {
+  if (process.platform === "win32") return "";
   try {
     if (process.platform === "linux") {
       const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -586,20 +590,29 @@ function readStartRecord(path: string): ExecutionStartRecord | undefined {
   } catch { return undefined; }
 }
 
+/** Windows refuses to replace a file while another program, such as a virus scanner, has it open. There it is tried again for five seconds. */
 function writeJsonPrivately(path: string, value: unknown): void {
   const temporary = `${path}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, `${JSON.stringify(value)}\n`, { mode: 0o600 });
-  fs.renameSync(temporary, path);
+  for (let left = process.platform === "win32" ? 100 : 0; ; left--) {
+    try { fs.renameSync(temporary, path); return; }
+    catch (error) {
+      if (left === 0 || ["EPERM", "EACCES", "EBUSY"].indexOf((error as NodeJS.ErrnoException).code || "") < 0) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
 }
 
 /** Only the native daemon owner is counted, and only it can confirm a generation. */
 function nativeOwnerStart(): boolean {
-  return (process.platform === "linux" || process.platform === "darwin") && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" &&
+  return COUNTED_PLATFORMS.indexOf(process.platform) >= 0 && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" &&
     !process.env.COTAL_DAEMON_WORKER_UNIT && process.argv[2] === "daemon" && process.argv[3] === "serve";
 }
 
+/** The folder of packages/workspace/src/cotal-home.ts, homeCotalDir. */
 function cotalHomeDirectory(): string {
-  return process.env.COTAL_HOME || join(homedir(), ".cotal");
+  const local = process.platform === "win32" && process.env.LOCALAPPDATA;
+  return process.env.COTAL_HOME || (local ? join(local, "Cotal") : join(homedir(), ".cotal"));
 }
 
 function readJsonOrEmpty(path: string): Record<string, unknown> {
@@ -612,8 +625,8 @@ function readJsonOrEmpty(path: string): Record<string, unknown> {
  *  UTF-8 JSON with no repeated name, version 1, and `auto` the boolean true; no file at all is the default, on. The bootstrap cannot load
  *  that reader before it hands off, so it keeps this copy; bin/smoke/execution-fallback-settings.smoke.ts holds the two to
  *  the same answer for every file it saves. Anything else, an error included, is off, and nothing here waits on the
- *  settings lock. It is called only on Linux and macOS: guardExecutionStart returns at once unless nativeOwnerStart
- *  (:500) holds, and that requires one of the two. */
+ *  settings lock. On Windows it is always off, because this start file can't tell there who may write the file. The sentence
+ *  that it chooses is true there with automatic updates on as well. */
 function savedAutomaticUpdates(home: string): boolean {
   try {
     if (typeof process.getuid !== "function") return false;
@@ -680,7 +693,7 @@ const exitWatched = Symbol.for("cotal.execution.exit.watched");
 /** Write this process's exit into its own start record, unless it confirmed first. The process image
  *  can be replaced by the retained runtime, which drops handlers, so the owner registers this again. */
 export function watchExecutionStart(root: string): void {
-  if (Reflect.get(globalThis, exitWatched) || (process.platform !== "linux" && process.platform !== "darwin")) return;
+  if (Reflect.get(globalThis, exitWatched) || COUNTED_PLATFORMS.indexOf(process.platform) < 0) return;
   const path = startRecordPath(realpathSync.native(root)), record = readStartRecord(path);
   if (!record || record.pid !== process.pid || record.state !== "started") return;
   Object.defineProperty(globalThis, exitWatched, { value: true });
@@ -744,7 +757,7 @@ function guardExecutionStart(root: string, selected: { root: string; entry: stri
 
 /** The owner has answered: this generation starts, and its record never counts again. */
 export function confirmExecutionStart(root: string): void {
-  if (process.platform !== "linux" && process.platform !== "darwin") return;
+  if (COUNTED_PLATFORMS.indexOf(process.platform) < 0) return;
   const installed = realpathSync.native(root), path = startRecordPath(installed), record = readStartRecord(path);
   if (!record || record.pid !== process.pid || record.state === "confirmed") return;
   writeJsonPrivately(confirmedPath(installed, record.generation), { v: 1, generation: record.generation, version: record.version, at: new Date().toISOString() });
