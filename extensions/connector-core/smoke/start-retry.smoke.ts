@@ -5,6 +5,8 @@
  *  R2  a bearer that the broker refuses slows down in the same way; a session without a sign-in does not.
  *  R3  on a real broker: a manual reconnect that joins during the pause still completes the start.
  *  R4  a stop ends a long pause.
+ *  R5  a step that fails after the join is tried again after the pause, not at once; a manager id that
+ *      names no reply rail costs the session its workflow turns and nothing else.
  *
  *  R1 and R2 run on a fake clock. Run: pnpm smoke:start-retry  (needs nats-server on PATH) */
 import { spawn } from "node:child_process";
@@ -37,7 +39,8 @@ const config = (servers: string, bearer?: () => Promise<string>): AgentConfig =>
   ...(bearer ? { lifecycleUid: mintLifecycleUid(), userAuth: { owner: OWNER, actor: "refused_agent", sentinelCreds: "unused: the sign-in fails first", bearer } } : {}),
 });
 const session = (cfg: AgentConfig, lines: string[] = []): MeshAgent => {
-  const agent = new MeshAgent(cfg, {}, { writeDiagnostic: (line) => { lines.push(line); } });
+  // Tries without a pause let no timer run, so the session ends itself after 500 lines.
+  const agent: MeshAgent = new MeshAgent(cfg, {}, { writeDiagnostic: (line) => { if (lines.push(line) === 500) void agent.stop(); } });
   agent.on("error", () => {});
   return agent;
 };
@@ -120,6 +123,25 @@ try {
   check("R3 a manual reconnect joins during the pause", joined.ok && agent.connected, joined);
   check("R3 the start then completes: it settles and the session serves its agent endpoint",
     await until(() => agent.prompts !== undefined, 10_000) && await started, lines);
+
+  const said: string[] = [];
+  let failed = 0;
+  const late = session({ ...config(servers), name: "late_step" }, said);
+  Object.assign(late, { armTurnRelay: () => { failed++; throw new Error("this step failed"); } });
+  void late.start(FULL_PACE_MS).catch(() => {});
+  await until(() => failed > 0, 10_000);
+  await new Promise((r) => setTimeout(r, 1_000));
+  check("R5 a step that fails after the join is not tried again at once", failed === 1 && late.connected, { failed, said: said.slice(0, 6) });
+  check("R5 it is tried again after the pause", await until(() => failed === 2, FULL_PACE_MS + 2_000), failed);
+  await late.stop();
+
+  const hinted: string[] = [];
+  const misnamed = session({ ...config(servers), name: "misnamed", lifecycleUid: mintLifecycleUid(), managerInstanceId: "NOT-A-LIFECYCLE-TOKEN" }, hinted);
+  const settled = misnamed.start(FULL_PACE_MS).then(() => true, () => false);
+  check("R5 a manager id that names no reply rail is said once, and the start completes",
+    await until(() => misnamed.prompts !== undefined, 10_000) && await settled
+      && hinted.filter((line) => line.includes("no turn will reach this seat")).length === 1, hinted.slice(0, 8));
+  await misnamed.stop();
 } finally {
   await agent.stop();
   release();

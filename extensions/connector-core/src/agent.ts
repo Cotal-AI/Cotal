@@ -561,9 +561,11 @@ export class MeshAgent extends EventEmitter {
   private async connectLoop(retryMs: number): Promise<void> {
     const pause = startRetryPause(this, retryMs, this.config.userAuth !== undefined, (line) => this.log(line));
     while (!this._stopping) {
+      let joined = false;
       try {
         if (!this._connected) await this.ep.start(); // A manual reconnect can join during the pause.
         if (this._stopping) return;
+        joined = true;
         // _connected is set by the endpoint's "connection" event (fired inside start()), not here.
         this.log(
           `connected to ${this.config.servers} as ${peerLabel(this.config)} in space "${this.config.space}" on #${this.config.subscribe.join(", #")}`,
@@ -612,7 +614,7 @@ export class MeshAgent extends EventEmitter {
           : this._transportConnected
             ? `transport is connected but the mesh bind did not complete (${error.message})`
             : `mesh unreachable (${error.message})`;
-        await pause(diagnosis, error);
+        await pause(diagnosis, error, joined);
       }
     }
   }
