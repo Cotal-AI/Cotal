@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { daemonArgv } from "@cotal-ai/cli/self-exec";
 import { executionIdentity } from "@cotal-ai/workspace";
+import { homebrewNode } from "./homebrew-node.js";
 import { retainedManagerRuntime } from "./manager-runtime-node.js";
 import type { HostedManager } from "./protocol.js";
 
@@ -28,7 +29,7 @@ export function programCopies(home: string, helper = new URL("./manager-runtime-
     if (overdue) return Promise.reject(late());
     let timer: ReturnType<typeof setTimeout>;
     return task = new Promise<string>((resolve, reject) => {
-      const worker = new Worker(helper, { workerData: { home, source, logicalEntry, retainedPnpmRoot: executionIdentity()?.retainedPnpmRoot }, execArgv: [] });
+      const worker = new Worker(helper, { workerData: { home, source, logicalEntry, retainedPnpmRoot: executionIdentity()?.retainedPnpmRoot, fixedNode: homebrewNode(process.execPath) }, execArgv: [] });
       timer = setTimeout(() => { overdue = true; reject(late()); }, limit);
       worker.once("message", resolve);
       worker.once("error", reject);

@@ -113,11 +113,12 @@ async function drive(mode: Mode, root: string, running: { child?: ChildProcess; 
     }
     return true;
   };
-  // Nothing the daemon printed is printed here. Each line read is reported as one of these labels.
-  const ownership = () => output.split("\n").filter((line) => line.startsWith("daemon: native ownership ")).map((line) => OWNERSHIP.find((known) => line === `daemon: native ownership ${known}`) ?? "unexpected");
+  // Nothing the daemon printed is printed here. Each line read is reported as one of these labels. A service started by systemd puts the time first.
+  const lines = () => output.split("\n").map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z /, ""));
+  const ownership = () => lines().filter((line) => line.startsWith("daemon: native ownership ")).map((line) => OWNERSHIP.find((known) => line === `daemon: native ownership ${known}`) ?? "unexpected");
   const watcherReason = (): Reason => {
     const prefix = `daemon: installed CLI generation changed to ${newer}; `;
-    const line = output.split("\n").find((text) => text.startsWith(prefix));
+    const line = lines().find((text) => text.startsWith(prefix));
     return line === undefined ? "missing" : line === `${prefix}${VERIFYING}` ? "verifying" : line === `${prefix}${NO_MARKER}` ? "no-marker" : "unexpected";
   };
 

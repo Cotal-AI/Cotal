@@ -122,13 +122,14 @@ function decision(layout: "checkout" | "installed"): { asked?: boolean; error?: 
   try { return JSON.parse(run.stdout); } catch { return { error: `${run.stdout}${run.stderr}`.slice(-1500) }; }
 }
 
-type Launch = "checkout" | "retained" | "checkout-missing" | "package-not-checkout" | "checkout-parent-link" | "checkout-leaf-loop";
+type Launch = "checkout" | "retained" | "retained-homebrew" | "checkout-missing" | "package-not-checkout" | "checkout-parent-link" | "checkout-leaf-loop";
 /** `managerLaunchdArgv` in a child process, for a Manager vector of shape `shape`. The checkout shapes set
  *  the process's execution identity to the checkout entry, as a checkout CLI does. */
 function bootstrapOf(shape: Launch): { bootstrap?: string; sibling?: string; error?: string } {
   const base = realpathSync.native(mkdtempSync(join(root, `launchd-${shape}-`)));
-  const retained = shape === "retained";
-  const node = retained ? join(base, "cotal-node") : process.execPath;
+  const retained = shape.startsWith("retained");
+  // Homebrew's Node.js isn't copied, so it doesn't stand beside the launcher.
+  const node = shape === "retained" ? join(base, "cotal-node") : process.execPath;
   const pkg = retained ? join(base, "runtime") : join(base, shape === "package-not-checkout" ? "cotal-ai" : "bin");
   const entry = retained ? join(base, "manager-launcher.mjs") : join(pkg, "dist", "cotal.js");
   const sibling = join(pkg, "dist", "daemon", "manager-launchd-entry.js");
@@ -204,6 +205,8 @@ try {
     const other = bootstrapOf("package-not-checkout"), parentLink = bootstrapOf("checkout-parent-link");
     check("5a the verified checkout's Manager runs that checkout's own LaunchAgent bootstrap", checkout.bootstrap === checkout.sibling, checkout);
     check("5b a Manager launched from a retained copy runs the copy's bootstrap", retained.bootstrap === retained.sibling, retained);
+    const brewed = bootstrapOf("retained-homebrew");
+    check("5b a Manager on Homebrew's Node.js, which isn't copied, runs the bootstrap beside its launcher", brewed.bootstrap === brewed.sibling, brewed);
     check("5c a missing bootstrap still refuses", /LaunchAgent entry is missing/.test(missing.error ?? ""), missing);
     check("5d a dist/cotal.js vector that is not the verified checkout entry does not take the package's sibling bootstrap",
       other.bootstrap !== other.sibling && /LaunchAgent entry is missing/.test(other.error ?? ""), other);

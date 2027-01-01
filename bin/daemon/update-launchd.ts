@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
@@ -183,7 +183,8 @@ export function startLaunchUpdate(failures: number): void {
   const label = `ai.cotal.update.${randomBytes(16).toString("hex")}`;
   // The runner starts the updater at the installed entry, which a daemon loaded from a retained
   // generation names here: that generation's own bootstrap is not an installation.
-  const argv = [process.execPath, fileURLToPath(new URL("./update-launchd-runner.js", import.meta.url)), label, logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url))];
+  // Node.js gives the runner its real path, also where this service runs on Homebrew's fixed one, and the runner compares the two.
+  const argv = [realpathSync.native(process.execPath), fileURLToPath(new URL("./update-launchd-runner.js", import.meta.url)), label, logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url))];
   const source = join(homeCotalDir(), `${label}.plist`);
   const text = renderUpdateLaunchAgent(label, argv, process.env);
   const sha256 = createHash("sha256").update(text).digest("hex");
