@@ -1,8 +1,10 @@
 use crate::{browser_url, daemon_env_key, request_slots::{admit, RequestSlots}, running_requests::{self, RunningRequests, Stop}, waiting_bridge::{Installed, Unused, WaitingBridge}, DesktopRequest, NODE_SIDECAR};
 use crate::native_presence;
 use crate::first_paint::{FirstPaint, ShowAction};
+use crate::cloud_window;
 use crate::full_access::review;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::{
     ipc::Channel,
@@ -377,6 +379,11 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
     } else {
         Some(child)
     };
+    let asked = AtomicBool::new(false);
+    // A window for Cotal Cloud waits until this is dropped. That is at the end of this function, because the window of the account before has
+    // to be closed first. Adding a space counts only once it has asked somebody to approve a sign-in.
+    let changing = |asked: bool| crate::cloud_pages::changes_account(&request, true, asked).then(|| cloud_window::changing(app));
+    let mut change = changing(false);
     let read_events = async {
         let mut agent_terminal = None;
         let mut result = None;
@@ -391,7 +398,18 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
                     let mut frame: Value = serde_json::from_slice(&line).map_err(|_| "The daemon client returned an invalid JSON frame.")?;
                     if frame.get("v").and_then(Value::as_u64) != Some(1) { return Err("The daemon client protocol is unsupported.".into()); }
                     match frame.get("event").and_then(Value::as_str) {
-                        Some("login-prompt" | "setup-progress" | "agent-app-progress" | "repair-progress" | "logout-cleanup") => on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?,
+                        Some(event @ ("login-prompt" | "setup-progress" | "agent-app-progress" | "repair-progress" | "logout-cleanup")) => {
+                            if event == "login-prompt" {
+                                asked.store(true, Ordering::Relaxed);
+                                if change.is_none() { change = changing(true); }
+                            }
+                            // Adding a space goes on with the space after the sign-in, for minutes. The account changes no more, so this is the end for the window.
+                            if event == "setup-progress" && frame["progress"]["step"] == "sign-in" && frame["progress"]["outcome"] == "signed-in" && asked.swap(false, Ordering::Relaxed) {
+                                if crate::cloud_pages::changes_account(&request, true, true) { cloud_window::close(app); }
+                                change = None;
+                            }
+                            on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?
+                        }
                         Some("status") if is_watch => {
                             if agent_terminal.is_none() { agent_terminal = Some(terminal_available().await); }
                             frame["result"]["agentTerminal"] = Value::Bool(agent_terminal.unwrap_or(false));
@@ -503,6 +521,9 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
     }
     #[cfg(windows)]
     if read.as_ref().is_some_and(|read| read.while_live(|| ()).is_none()) { return Ok(cancelled_read()); }
+    // The window for Cotal Cloud was signed in with the account that was here before, and the main page may have been loaded again since.
+    let succeeded = frame.as_ref().is_ok_and(|frame| frame["ok"] == true);
+    if crate::cloud_pages::changes_account(&request, succeeded, asked.load(Ordering::Relaxed)) { cloud_window::close(app); }
     let mut frame = frame.map_err(|error| running_requests::unseen(changes_nothing, error))?;
     if frame.get("ok").and_then(Value::as_bool) == Some(true) {
         #[cfg(target_os = "linux")]
@@ -694,15 +715,16 @@ pub fn run() {
         .manage(RequestSlots::new(4))
         .manage(RunningRequests::default())
         .manage(review::Review::default())
+        .manage(cloud_window::CloudWindow::default())
         .manage(PaintState(std::sync::Mutex::new(FirstPaint::default())))
         .manage(ActiveWatch(std::sync::Mutex::new(None)))
         .manage(WaitingBridge::<Bridge>::default())
         .manage(crate::app_activity::Activity::default())
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(cloud_window::WithoutPageScript(tauri_plugin_shell::init()))
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .plugin(autostart.build())
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(cloud_window::main_window_only(tauri::generate_handler![
             daemon_request,
             cancel_request,
             review::open_full_access_review,
@@ -733,8 +755,10 @@ pub fn run() {
             crate::updater::app_update_receipt,
             crate::updater::app_update_service_record,
             crate::linux_package::linux_package_format,
-            crate::announcement::say_to_screen_reader
-        ])
+            crate::announcement::say_to_screen_reader,
+            cloud_window::open_cloud,
+            cloud_window::close_cloud
+        ]))
         .setup(|app| {
             // First, because the updater reads setup's result next. An update asked for in a terminal leaves it out: the updater refuses to
             // work while a setup runs. Where it finds nothing newer, the next ordinary start finishes setup.
@@ -815,8 +839,9 @@ pub fn run() {
             Ok(())
         })
         // A page that loads again knows nothing of the question that was open.
-        .on_page_load(|webview, load| if load.event() == tauri::webview::PageLoadEvent::Started { review::close(webview.app_handle()); })
+        .on_page_load(|webview, load| if webview.label() == "main" && load.event() == tauri::webview::PageLoadEvent::Started { review::close(webview.app_handle()); })
         .on_window_event(|window, event| {
+            if window.label() != "main" { return cloud_window::event(window, event); }
             if let WindowEvent::Focused(focused) = event { window_focus(window.app_handle(), *focused); }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -839,7 +864,7 @@ pub fn run() {
                     review::close(window.app_handle());
                     let _ = window.emit("desktop-hidden", ());
                     #[cfg(target_os = "macos")]
-                    window.app_handle().set_activation_policy(tauri::ActivationPolicy::Accessory)?;
+                    if !cloud_window::is_open(window.app_handle()) { window.app_handle().set_activation_policy(tauri::ActivationPolicy::Accessory)?; }
                     Ok(())
                 })();
                 if let Err(error) = result {

@@ -12,6 +12,10 @@ mod native_presence;
 pub mod updater;
 #[cfg(any(test, feature = "desktop"))]
 mod full_access;
+#[cfg(feature = "desktop")]
+mod cloud_window;
+#[cfg(any(test, feature = "desktop"))]
+mod cloud_pages;
 
 #[cfg(any(test, feature = "desktop"))]
 fn in_agent_session(value: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {

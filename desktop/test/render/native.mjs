@@ -52,6 +52,7 @@ export function playNative(scene) {
       if (open?.ticket === ticket) question = undefined;
       return open?.ticket === ticket ? { v: 1, event: "result", ok: true, result: open.about === access.record ? choose(open.choice) : { ...access, saved: false } } : { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "This question is no longer open. Nothing was changed." } };
     },
+    open_cloud: () => ({ v: 1, event: "result", ok: true, result: { opened: true } }),
     close_full_access_review: ({ ticket }) => { if (question?.ticket === ticket) question = undefined; return null; },
   };
   const status = () => ({ version: scene.version ?? "0.230.0", ...scene.status });

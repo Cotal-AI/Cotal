@@ -226,7 +226,7 @@ test("dismissing touches only a failure", () => {
 
 test("each kind of operation is counted on the page that shows it", () => {
   for (const [key, pages] of [
-    ["app:claude", ["apps"]], ["apps", ["apps"]], ["space:acme", ["home"]], ["spaces", ["home"]], ["agent:uid", ["home"]], ["service", ["home", "settings"]],
+    ["app:claude", ["apps"]], ["apps", ["apps"]], ["space:acme", ["home"]], ["spaces", ["home"]], ["agent:uid", ["home"]], ["cloud", ["home"]], ["service", ["home", "settings"]],
     ["account:https://cotal.cloud/api/auth", ["home", "settings"]], ["fix", ["home", "settings"]], ["move", ["home", "settings"]], ["update", ["settings"]], ["log", ["settings"]], ["name", ["settings"]],
   ] as const) assert.deepEqual([...pagesOf(key)], [...pages], key);
 });

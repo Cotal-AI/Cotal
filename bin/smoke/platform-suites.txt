@@ -12,6 +12,7 @@ smoke:codex-parent-binary
 smoke:jcode-private-state
 smoke:codex-sign-in-link
 smoke:daemon-full-access
+smoke:daemon-cloud-view
 smoke:program-compile-cache
 smoke:desktop-waiting-bridge
 smoke:daemon-agent-app-status-win

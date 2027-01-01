@@ -17,7 +17,7 @@ required-features = ["desktop"]
 [features]
 default = ["desktop"]
 updater-e2e = []
-desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-shell", "dep:tauri-plugin-opener", "dep:tauri-plugin-autostart", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-deep-link", "dep:tokio", "dep:windows", "dep:tauri-plugin-updater", "dep:rustls", "dep:gtk"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-shell", "dep:tauri-plugin-opener", "dep:tauri-plugin-autostart", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-deep-link", "dep:tokio", "dep:windows", "dep:tauri-plugin-updater", "dep:rustls", "dep:gtk", "dep:webkit2gtk", "dep:webview2-com", "dep:objc2-foundation", "dep:objc2-web-kit"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [], optional = true }
@@ -40,14 +40,20 @@ tokio = { version = "1", features = ["time", "sync"], optional = true }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["UI_Shell", "Win32_Foundation", "Win32_Security", "Win32_UI_Shell", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"], optional = true }
 
+# The web view's own libraries, in the versions that Tauri brings, for what Tauri has no words for (src/cloud_window.rs).
+webview2-com = { version = "0.39", optional = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }
+webkit2gtk = { version = "=2.0.2", features = ["v2_38"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 core-foundation = "0.10"
 security-framework = "3"
 security-framework-sys = "2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSURL", "NSURLRequest"], optional = true }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "WKNavigation", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "time", "sync", "test-util"] }

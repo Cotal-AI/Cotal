@@ -634,12 +634,21 @@ fn every_app_command_is_granted_to_the_apps_own_local_window_alone() {
             sources.push((path.clone(), fs::read_to_string(&path).unwrap()));
         }
     }
-    for (path, text) in &sources {
+    // The one other window shows Cotal Cloud's pages. Its label is never the granted one.
+    for (path, text) in sources.iter().filter(|(path, _)| path.file_name() != Some(std::ffi::OsStr::new("cloud_window.rs"))) {
         for builder in ["WebviewWindowBuilder", "WebviewBuilder", "add_child", "WebviewUrl::External", "WebviewWindow::builder"] {
             assert!(!text.contains(builder), "{} creates another webview ({builder}): {ACL_RULE}", path.display());
         }
     }
+    let cloud = include_str!("cloud_window.rs");
+    assert_eq!((cloud.matches("WebviewWindowBuilder::new(").count(), cloud.matches("WebviewWindowBuilder::new(app, label(number), ").count()), (1, 1), "one window, with a label of its own: {ACL_RULE}");
+    assert!(cloud.contains("fn label(number: u64) -> String { format!(\"cloud-{number}\") }"), "its label isn't main: {ACL_RULE}");
+    for other in ["WebviewBuilder", "add_child", "WebviewWindow::builder", "from_config", "initialization_script(", "NewWindowResponse::Allow", "NewWindowResponse::Create"] {
+        assert!(!cloud.contains(other), "the window for Cotal Cloud uses {other}: {ACL_RULE}");
+    }
     let app = include_str!("app.rs");
+    assert_eq!((app.matches("invoke_handler(").count(), app.matches("invoke_handler(cloud_window::main_window_only(tauri::generate_handler![").count()), (1, 1), "every command is refused outside main before it is looked up: {ACL_RULE}");
+    assert_eq!(app.matches("if crate::cloud_pages::changes_account(&request, succeeded, asked.load(Ordering::Relaxed)) { cloud_window::close(app); }").count(), 1, "a sign-in or sign-out at Cotal Cloud closes its window, whatever the main page remembers");
     let handler = &app[app.find("tauri::generate_handler![").expect("generate_handler")..];
     let handler = &handler[..handler.find("])").expect("the handler list ends")];
     let mut registered: Vec<&str> = handler["tauri::generate_handler![".len()..].split(',').filter_map(|path| path.trim().rsplit("::").next()).filter(|name| !name.is_empty()).collect();

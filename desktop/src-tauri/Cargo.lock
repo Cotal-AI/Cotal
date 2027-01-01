@@ -613,6 +613,8 @@ dependencies = [
  "core-foundation 0.10.1",
  "gtk",
  "libc",
+ "objc2-foundation",
+ "objc2-web-kit",
  "rustls",
  "security-framework",
  "security-framework-sys",
@@ -629,6 +631,8 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "url",
+ "webkit2gtk",
+ "webview2-com",
  "windows",
 ]
 

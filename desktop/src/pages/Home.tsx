@@ -22,6 +22,7 @@ import { accountsOf, accountsUnread, canSignIn, type SpaceRow } from "../space-r
 import { signInFile } from "../sign-in-file";
 import { accountKey } from "../state/accounts";
 import { agentKey } from "../state/agents";
+import { CLOUD_KEY } from "../state/cloud";
 import type { App } from "../state/app";
 import { spaceKey } from "../state/spaces";
 import { ROW_COPY, SURFACE_COPY, type SurfaceCause } from "../surface-copy";
@@ -47,7 +48,7 @@ export function Home() {
 /** What the big button does, and the work it gives way to while that runs. */
 function stepOf(app: App, { step, provider }: HomeAction): { key: string; act: (() => void) | undefined } {
   switch (step) {
-    case "dashboard": return { key: "", act: () => app.openDashboard() };
+    case "dashboard": return { key: CLOUD_KEY, act: () => app.openDashboard() };
     case "set-up": return { key: "service", act: () => void app.service.start() };
     case "reinstall": return { key: "update", act: () => void app.updates.reinstall() };
     case "connectors": return { key: "fix", act: () => app.updateStep(step) };
@@ -86,7 +87,7 @@ function Headline({ surface, linked, first }: { surface: HomeSurface; linked: bo
       <SignInFile home />
       {showAction && (
         <div className="mt-4 flex flex-wrap items-center gap-2">
-          <Button id="recover" onClick={act}>{action.label}{action.step === "dashboard" && <Icon icon={ArrowUpRight01Icon} />}</Button>
+          <Button id="recover" onClick={act}>{action.label}{action.step === "dashboard" && !app.dashboardIsHere() && <Icon icon={ArrowUpRight01Icon} />}</Button>
           {signIn && first && <Button variant="ghost" onClick={() => setHost(true)}>Use another server</Button>}
           {signIn && first && <p className="w-full max-w-[60ch] text-muted-foreground">You need another server only if your company or project runs its own.</p>}
         </div>
@@ -97,7 +98,7 @@ function Headline({ surface, linked, first }: { surface: HomeSurface; linked: bo
   );
 }
 
-const ACTIVITY: Record<string, string> = { service: "Background service", fix: "Background service", move: "Cotal", update: "Cotal" };
+const ACTIVITY: Record<string, string> = { service: "Background service", fix: "Background service", move: "Cotal", update: "Cotal", [CLOUD_KEY]: "Cotal Cloud" };
 
 /** Whether Home offers to move the app by itself. The update's own row does that where the update needs it. */
 const offersMove = (app: App): boolean => app.presence.get().relocationOffer && !["move", "open"].includes(app.update().offer?.action?.step ?? "");
@@ -116,8 +117,8 @@ function Activity() {
       {shown.map(operation => {
         // An unfinished update is the page's headline, with the button that does it again.
         const provider = operation.key.startsWith("account:") ? operation.key.slice("account:".length) : undefined;
-        const name = provider ? hostOf(provider) : ACTIVITY[operation.key]!;
-        return <Row key={operation.key} name={name} title={name} operation={operation} provider={provider} instead={operation.key === "update" ? <></> : undefined} below={provider && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined} />;
+        const name = provider ? hostOf(provider) : ACTIVITY[operation.key]!, cloud = operation.key === CLOUD_KEY;
+        return <Row key={operation.key} name={name} title={name} operation={operation} provider={cloud ? COTAL_CLOUD_IDP : provider} rescue={cloud && <Button size="sm" variant="outline" onClick={() => app.cloud.elsewhere()}>Open in your browser</Button>} instead={operation.key === "update" ? <></> : undefined} below={provider && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined} />;
       })}
     </Group>
   );
@@ -206,7 +207,7 @@ function SpaceList({ rows, led, show, signedIn, several }: { rows: readonly Spac
         ...away.length ? [<Row key="the hidden ones" name="Hidden spaces" title={away.length === 1 ? "1 hidden space" : `${away.length} hidden spaces`} actions={<Button size="sm" variant="ghost" aria-expanded={open} aria-label={`${open ? "Close" : "Show"} hidden spaces`} onClick={() => app.hidden.toggle()}>{open ? "Close" : "Show"}</Button>} />] : [],
         ...open ? list(away) : [],
       ]
-        : <Row name="Spaces" title={none ? "You have no spaces yet" : missing ? "Your spaces couldn't be read" : "Reading your spaces…"} actions={page && <Button size="sm" onClick={() => app.openDashboard()}>Open dashboard<Icon icon={ArrowUpRight01Icon} /></Button>}>{none ? known ? "Make one in the dashboard, then choose Refresh." : app.whoGives() : missing && "Choose Refresh to try again."}</Row>}
+        : <Row name="Spaces" title={none ? "You have no spaces yet" : missing ? "Your spaces couldn't be read" : "Reading your spaces…"} actions={page && <Button size="sm" onClick={() => app.openDashboard()}>Open dashboard{!app.dashboardIsHere() && <Icon icon={ArrowUpRight01Icon} />}</Button>}>{none ? known ? "Make one in the dashboard, then choose Refresh." : app.whoGives() : missing && "Choose Refresh to try again."}</Row>}
     </Group>
   );
 }
