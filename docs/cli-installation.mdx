@@ -798,7 +798,9 @@ reports `legacy`. A seat whose custodian socket path would be longer than a Unix
 starts in the Manager's process and is listed as not held. A Manager started that way that stops on its own hands
 each custodied seat to its custodian, which keeps the agent running until the next Manager of the
 same instance takes it back, however long that takes. A Manager that crashes or is killed hands
-nothing over: its seats are not held, and they stop ten minutes later. When an owner revokes an agent, it is cut off
+nothing over, so its seats are not held. The next Manager of the same instance takes back each one
+that still runs, and until then `cotal ps` does not list it. A seat that no Manager takes back stops
+ten minutes after the crash. When an owner revokes an agent, it is cut off
 from the mesh at once, but its process keeps running on this machine until that Manager starts
 again, a person runs `cotal manager seats --stop-held <seat-id>`, or the machine restarts. Until
 then it can still act on local files with no supervisor. An incompatible native
