@@ -649,7 +649,7 @@ const composed: Command = { ...command, async run(args) {
   };
   const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean | string> => {
     if (admission?.disposition !== "consent-stop") return false;
-    if (usesHostedGenerationWatcher() && !linuxUpdateStopConsent(flags["stop-agents"])) {
+    if (usesHostedGenerationWatcher(staged) && !linuxUpdateStopConsent(flags["stop-agents"])) {
       const reason = waitForLegacySeats;
       deferActivation(reason, admission.occupied);
       return reason;
@@ -734,7 +734,7 @@ const composed: Command = { ...command, async run(args) {
     },
     finishDeferredActivation(version: string) {
       const entry = logicalExecutionEntry();
-      if (usesHostedGenerationWatcher() && entry) releaseWatcherActivation(entry, version);
+      if (usesHostedGenerationWatcher(staged) && entry) releaseWatcherActivation(entry, version);
     },
     async collectCompletedConnectorSets(version: string) { connectorSetsCollected = true; await collectConnectorSets(args.values, version); },
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => repairAmbiguousUpdate(repairService, () => { repairServiceStopped = true; }) } : {}) }),
@@ -892,7 +892,7 @@ const composed: Command = { ...command, async run(args) {
     if (admission?.disposition === "deferred") {
       if (admission.serviceDown) return targetReceipt ? serviceDownLeft(version) : undefined;
       const entry = logicalExecutionEntry();
-      if (usesHostedGenerationWatcher() && entry && (!recoveryAdmission || recoveryAdmission.phase !== "restoring")) releaseWatcherActivation(entry, version);
+      if (usesHostedGenerationWatcher(staged) && entry && (!recoveryAdmission || recoveryAdmission.phase !== "restoring")) releaseWatcherActivation(entry, version);
       // The reconcile child must finish successfully. The publishing parent owns the final outcome.
       if (!systemdActivationDeferred() || !targetReceipt?.daemon) return;
       const pid = targetReceipt.daemon.pid;
@@ -1064,7 +1064,7 @@ const composed: Command = { ...command, async run(args) {
     }
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     if (blockedAgents.length) {
-      if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
+      if (usesHostedGenerationWatcher(staged)) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
       const consent = await consentToStop(flags, () => summary);
       if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { native: { code: "SEATS_ACTIVE" }, remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });
