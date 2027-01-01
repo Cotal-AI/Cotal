@@ -21,12 +21,13 @@ import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import {
   EpEnvelopeError, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG,
-  describeEndpoint, isReachable, parseEpSubject, epReplySubject, spacePrefix, unansweredRequest,
+  compileContract, describeEndpoint, epCall, isReachable, parseEpSubject, epReplySubject, spacePrefix, unansweredRequest,
 } from "@cotal-ai/core";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { cliVersion } from "../src/lib/version.js";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { askManager, epRailFailure } from "../../../packages/workspace/dist/control/index.js";
+import { askManager, epRailFailure, managerFailure } from "../../../packages/workspace/dist/control/index.js";
+import { exitCode } from "../../../packages/workspace/dist/output.js";
 import { cliControl } from "../src/lib/control.js";
 
 let pass = 0, fail = 0;
@@ -161,6 +162,35 @@ console.log("epRailFailure polarity (hand-built errors, one per producer shape):
     unknown.error === `${head} The manager did not report its version. Run the manager at Cotal ${cli}, or use a CLI at the manager's version`, unknown);
 }
 
+// The ordinary command classifier: a broker no-responders answer proves nothing ran, but it is not
+// the manager's own refusal. The pre-effect outcome and exit code stay unchanged.
+console.log("managerFailure no-answer wording:");
+{
+  const reason = `manager instance ${IID} did not answer (unavailable: no responder for manager.stop (SPEC 13.5))`;
+  const silent = {
+    ok: false as const, code: "unavailable", nativeOutcome: "not-executed" as const, unanswered: true,
+    error: reason, details: [{ ...unansweredMark, command: "stop" }],
+  };
+  const target = { space: "eprail", managerInstanceId: IID, agent: "worker" };
+  const remedy = "check whether the selected manager answers, then run the command again";
+  const named = managerFailure(silent, "agent stop", target);
+  c("an unanswered not-executed command with an agent named keeps refusal and exit 2, without blaming the manager",
+    named.outcome === "refused" && named.code === "TARGET_UNAVAILABLE" && exitCode(named.outcome, named.code) === 2
+      && named.message === `no manager answered, so agent stop for agent "worker" did not run: ${reason}` && named.remedy === remedy,
+    named.detail());
+  const unnamed = managerFailure(silent, "chat-session-open", null);
+  c("an unanswered not-executed command without an agent names only the operation",
+    unnamed.outcome === "refused" && unnamed.code === "TARGET_UNAVAILABLE" && exitCode(unnamed.outcome, unnamed.code) === 2
+      && unnamed.message === `no manager answered, so chat-session-open did not run: ${reason}` && unnamed.remedy === remedy,
+    unnamed.detail());
+  const answered = managerFailure({ ok: false, code: "failed-precondition", nativeOutcome: "not-executed", answered: true, error: "the named agent is asleep" }, "agent stop", target);
+  c("an answered not-executed refusal keeps the manager-refusal wording and remedy",
+    answered.outcome === "refused" && answered.code === "LIFECYCLE_BLOCKED" && exitCode(answered.outcome, answered.code) === 2
+      && answered.message === 'the manager refused agent stop for agent "worker" before execution: the named agent is asleep'
+      && answered.remedy === "nothing ran; fix what the manager reported, then run the command again",
+    answered.detail());
+}
+
 // ── Part 2: the public askManager path against a real broker (open mesh) ──
 console.log("askManager against a real broker:");
 const PORT = await pickFreePort();
@@ -242,6 +272,22 @@ try {
       r.ok === false && r.unanswered === true && r.error?.startsWith("no manager reachable on the ep rails (deadline-exceeded: no describe reply from manager") === true, r);
     c("live: no responder at all, pinned: unanswered=true and 'instance … did not answer'",
       p.ok === false && p.unanswered === true && p.error?.startsWith(`manager instance ${IID} did not answer (deadline-exceeded: no describe reply from manager`) === true, p);
+    const contract = compileContract({ root: { type: "object", additionalProperties: true } });
+    let missed: unknown;
+    try {
+      await epCall(nc, SPACE, { mode: "inst", instanceId: IID, epoch: 1 }, {
+        endpoint: "manager", command: "stop", contract: { input: contract, output: contract },
+        caller: { owner: "local", actor: "cliabc", uid: "u".repeat(26) }, args: {},
+      }, { deadlineMs: 400 });
+    } catch (e) { missed = e; }
+    const missedReply = { ...epRailFailure(cliControl, missed, { instanceId: IID }), ...(missed instanceof EpEnvelopeError && missed.outcome ? { nativeOutcome: missed.outcome } : {}) };
+    const silent = managerFailure(missedReply, "agent stop", { space: SPACE, managerInstanceId: IID, agent: "worker" });
+    c("live: the broker no-responders answer to an ordinary command keeps refusal and exit 2 without blaming the manager",
+      missed instanceof EpEnvelopeError && unansweredRequest(missed) && missed.outcome === "not-executed"
+        && silent.outcome === "refused" && silent.code === "TARGET_UNAVAILABLE" && exitCode(silent.outcome, silent.code) === 2
+        && silent.message.startsWith('no manager answered, so agent stop for agent "worker" did not run:')
+        && silent.remedy === "check whether the selected manager answers, then run the command again",
+      { error: missed instanceof Error ? { code: (missed as EpEnvelopeError).code, outcome: (missed as EpEnvelopeError).outcome, message: missed.message } : missed, reply: missedReply, failure: silent.detail() });
   }
   {
     // #1630, live: a 0.49.0-shape client against a serve loop that subscribes the UNVERSIONED rail
