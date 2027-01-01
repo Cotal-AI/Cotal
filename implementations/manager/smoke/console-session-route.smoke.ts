@@ -11,8 +11,11 @@
  * bind host is an operator choice, so loopback is not the trust boundary); POST returns 200 +
  * {grant, wsUrl, creds} from the establisher (called with the name); GET is 405 (POST-only — it has
  * side effects: a one-use offer + a credential mint); with no establisher wired the route 503s (open
- * mesh / pre-6b-2), never a silent or wrong response.
+ * mesh / pre-6b-2), never a silent or wrong response. The shipped page script, run against that
+ * route, dials the broker at the host the page was opened at.
  */
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
 import { AttachEndpoint } from "../src/attach-endpoint.js";
 
 let ok = 0, fail = 0;
@@ -53,6 +56,37 @@ c("NO ws:// terminal-attach URL leaked (the wsUrl is the BROKER's mesh ws, not a
 console.log("B. GET /session is 405 (POST-only: it has side effects)");
 const g = await fetch(`${base}/session/worker-1?t=${TOKEN}`, { method: "GET" });
 c("GET /session/<name> → 405 method not allowed", g.status === 405, g.status);
+
+console.log("B2. the page dials the broker at the host it was opened at");
+/** Opens one pane with the shipped page script at `address` and reports what it dialed and wrote. */
+async function openPane(address: string): Promise<{ dialed: string[]; wrote: string }> {
+  const url = new URL(address), dialed: string[] = [];
+  let wrote = "", finish = (): void => {};
+  const settled = new Promise<void>((resolve) => { finish = resolve; });
+  const element = () => ({ style: {}, textContent: "", appendChild() {}, querySelector: () => ({ textContent: "", className: "" }) });
+  class Terminal { cols = 80; rows = 24; loadAddon() {} open() {} write(text: string) { wrote += text; finish(); } }
+  const context: Record<string, unknown> = {
+    document: { getElementById: element, createElement: element },
+    location: url,
+    history: { state: null, replaceState() {} },
+    fetch: (path: string, init?: RequestInit) => path.startsWith("/session/") ? fetch(`${base}${path}`, init) : Promise.resolve({ json: async () => [{ name: "worker-1", status: "running" }] }),
+    setInterval: () => 0, addEventListener: () => {}, URL, URLSearchParams, TextEncoder, Terminal,
+    FitAddon: { FitAddon: class { fit() {} } },
+    CotalSession: { credsAuthenticator: () => undefined, wsconnect: async ({ servers }: { servers: string }) => { dialed.push(servers); throw new Error("no broker here"); } },
+  };
+  context.window = context;
+  vm.createContext(context);
+  vm.runInContext(readFileSync(new URL("../src/console/app.js", import.meta.url), "utf8"), context);
+  await settled;
+  return { dialed, wrote };
+}
+for (const [label, host] of [["another computer's view of a LAN address", "192.0.2.7"], ["this computer", "127.0.0.1"], ["an IPv6 address", "[2001:db8::7]"], ["a host name", "manager.example"]] as const) {
+  const { dialed } = await openPane(`http://${host}:8080/#t=${TOKEN}`);
+  c(`${label}: http://${host}:8080 dials ws://${host}:14999`, dialed.length === 1 && new URL(dialed[0]!).href === `ws://${host}:14999/`, dialed);
+}
+const before = called.length;
+const keyless = await openPane("http://192.0.2.7:8080/");
+c("a page without the console key gets 401 and dials nothing", keyless.dialed.length === 0 && keyless.wrote.includes("(401)") && called.length === before, keyless);
 
 await ep.stop();
 

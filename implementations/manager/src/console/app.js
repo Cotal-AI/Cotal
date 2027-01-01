@@ -77,6 +77,14 @@ function addPane(agent) {
   void openSession(agent.name, pane);
 }
 
+// The manager names loopback for the broker's websocket. With `cotal up` that listener binds the same address
+// as this page's own, so the page dials it at the host the page was opened at, with the scheme and port it was given.
+function brokerAtPageHost(wsUrl) {
+  const url = new URL(wsUrl);
+  url.hostname = location.hostname;
+  return url.href;
+}
+
 // Open the mesh §13.6 session for one pane: POST /session, connect over the broker ws with the
 // per-session cred, open the caller rail with the grant, and bridge it to xterm.
 async function openSession(name, pane) {
@@ -92,7 +100,7 @@ async function openSession(name, pane) {
   let nc;
   try {
     nc = await S.wsconnect({
-      servers: wsUrl,
+      servers: brokerAtPageHost(wsUrl),
       ...(creds ? { authenticator: S.credsAuthenticator(new TextEncoder().encode(creds)) } : {}),
     });
   } catch { term.write("\r\n[cotal: broker connection failed]\r\n"); return; }
