@@ -292,6 +292,9 @@ Version output reports the cached update state without waiting for the registry.
 updater is still running, version output says to wait rather than asking you to restore the update.
 When a running Manager receives a spawn during an installation change, it waits before launching
 the seat and keeps answering other requests. If the lock wait expires, retry once the update finishes.
+On macOS, the terminal and the background service can use different languages or time zones.
+Cotal checks the lock holder's start time in UTC. If an older lock has only a local time, Cotal
+waits while its process ID is in use, even if macOS has assigned that ID to another process.
 
 Before replacing the global package, the updater verifies both the target and previous release
 archives and fetches the installed first-party extensions with their dependency closures in a
