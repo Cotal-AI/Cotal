@@ -50,6 +50,15 @@ function fallbackFor(state: Attempt, latest: string | undefined): UpdateFallback
   const fallback = readUpdateFallback(state.fallback);
   return fallback && latest !== undefined && fallback.version === latest ? fallback : undefined;
 }
+/** The attempt for the newest release. An update that a person ran sets the failure count back. A release that did not start here stays
+ *  at the limit all the same, until a newer one comes. */
+function attemptFor(state: Attempt, latest: string, current: string): Attempt {
+  const attempt = state.version === latest ? state : { version: latest, failures: 0, result: "new release observed", next: 0, ...(state.fallback ? { fallback: state.fallback } : {}), lastAttemptTiming: state.lastAttemptTiming };
+  const failed = newerUpdate(latest, current) ? fallbackFor(attempt, latest) : undefined;
+  if (!failed || attempt.failures >= 2) return attempt;
+  const back = failed.to === undefined ? "" : `, so Cotal went back to ${failed.to}`;
+  return { ...attempt, failures: 2, deferred: undefined, checkRefusal: undefined, result: `Cotal ${latest} did not start${back}. It will not install ${latest} again by itself; a newer version will be taken when there is one.` };
+}
 const failureLimit = (version: string) => `version ${version} failed twice; waiting for a newer version or manual update`;
 /** A timeout result kept once the attempts are capped: one that promises a retry is not, since none follows. */
 const keptWhenCapped = (result: string) => result.startsWith(linuxUpdateTimeout) && !result.endsWith(UPDATE_RETRY_SUFFIX);
@@ -326,7 +335,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     if (!latest || !restoring && cached?.error) { state = { ...state, checkRefusal: undefined, result: cached?.error ?? "registry check unavailable", next: Date.now() + UPDATE_HOUR_MS }; persist(); return; }
     if (!restoring) {
       const inventory = !retiring && !newerUpdate(latest, host.version) && reconciliationPending(host.version), reconciling = inventory === true;
-      if (state.version !== latest) state = { version: latest, failures: 0, result: "new release observed", next: 0, ...(state.fallback ? { fallback: state.fallback } : {}), lastAttemptTiming: state.lastAttemptTiming };
+      state = attemptFor(state, latest, host.version);
       if (state.failures >= 2) { state = { ...state, result: keptWhenCapped(state.result) || fallbackFor(state, latest) ? state.result : failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
       if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = { ...state, checkRefusal: undefined, result: inventory === "unreadable" ? unreadableInventory : "up to date", next: Date.now() + (inventory === "unreadable" ? UPDATE_HOUR_MS : UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS) }; persist(); return; }
       if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, checkRefusal: undefined, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }

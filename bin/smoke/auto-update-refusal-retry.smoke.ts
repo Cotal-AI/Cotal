@@ -14,7 +14,7 @@ import { mock } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "node:child_process";
 import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { isWorkflowUpdateWait, UPDATE_DAY_MS, UPDATE_HOUR_MS, workflowUpdateWait } from "@cotal-ai/workspace";
+import { isWorkflowUpdateWait, recordUpdateCompletion, UPDATE_DAY_MS, UPDATE_HOUR_MS, workflowUpdateWait } from "@cotal-ai/workspace";
 import { automaticUpdates } from "../daemon/auto-update.js";
 
 const savedPath = process.env.PATH;
@@ -34,6 +34,7 @@ interface AttemptRecord {
   next: number;
   deferred?: string;
   checkRefusal?: string;
+  fallback?: { version: string; to?: string; reason: string; at: string };
 }
 
 interface ObservedFields {
@@ -183,6 +184,9 @@ const LABELS = {
   killBeforeStart: "an updater ended at its first registry call, twice for one release, leaves the third automatic attempt free to start",
   manualBackoff: "a manual update under a recorded two-failure backoff exits and prints as it does with no record, and leaves the record as it was",
   unsafeCount: "an automatic update that stops while the recorded count is not a safe integer leaves that count as it was and exits as it would otherwise",
+  leftOutReconcile: "a version that did not start is not installed again by itself a day after a person ran a plain update",
+  leftOutSelf: "a version that did not start is not installed again by itself after a person tried it once more and it was taken back",
+  leftOutNewer: "control: a newer version is taken after the same plain update",
 } as const;
 
 try {
@@ -451,6 +455,32 @@ try {
       check(LABELS.unsafeCount, kept && automatic.status === 1);
       if (!kept) console.log(`    unsafe-count facts: count-kept=no exit=${automatic.status}`);
     }
+  }
+
+  // Cells 14 to 16: an update that a person runs sets the failure count back. The version that did not start stays out all the same, and a newer one doesn't.
+  const reconciled = () => recordUpdateCompletion("0.0.1", "manual update reconciled", true);
+  for (const [label, name, latest, byHand] of [
+    [LABELS.leftOutReconcile, "left-out-reconcile", "99.0.0", reconciled],
+    [LABELS.leftOutSelf, "left-out-self", "99.0.0", () => recordUpdateCompletion("99.0.0", "update failed; restored and reconciled 0.0.1", false)],
+    [LABELS.leftOutNewer, "left-out-newer", "99.0.1", reconciled],
+  ] as const) {
+    const dir = join(scratch, name), home = join(dir, "home"), cotal = join(home, ".cotal"), xdg = join(dir, "xdg");
+    mkPrivate(dir, home, cotal, xdg);
+    Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: xdg, COTAL_HOME: cotal });
+    seedCheck(cotal, latest);
+    writeAttempt(cotal, { version: "99.0.0", failures: 2, result: "Cotal 99.0.0 did not start, so Cotal went back to 0.0.1.", next: Date.now() + UPDATE_DAY_MS,
+      fallback: { version: "99.0.0", to: "0.0.1", reason: "3 starts in a row ended with an error before the daemon answered", at: new Date().toISOString() } });
+    byHand();
+    // The day, or the hour, that the update by hand set has passed.
+    writeAttempt(cotal, { ...readAttempt(cotal), next: 0 });
+    try {
+      const run = await runDetachedTick(cotal, BIN, { prepare: async () => { throw new Error("stopped before the updater starts"); }, waitForReport: false });
+      const obs = observed(run.attempts, run.attempt, run.before);
+      if (run.attempt.next <= 0 || run.schedulerError) notReached(label, obs);
+      else if (latest === "99.0.1") check(label, run.attempts === 1 && run.attempt.version === latest, obs);
+      else check(label, run.attempts === 0 && run.attempt.failures === 2 && run.attempt.next >= run.before + UPDATE_DAY_MS - 5_000
+        && run.attempt.result.startsWith("Cotal 99.0.0 did not start, so Cotal went back to 0.0.1. It will not install 99.0.0 again by itself"), obs);
+    } catch { notReached(label); }
   }
 
   // Cell 3: control — real workflow wait from prepare() still schedules a 60-second retry with failures=0.

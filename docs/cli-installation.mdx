@@ -1064,7 +1064,7 @@ reason, in `cotal daemon status` under Updates. A start that the service manager
 stopped is not counted, and a release that has answered once is never left. Another daemon home on the
 same installation counts its own starts, and a release that any home has confirmed is not left.
 
-After that, the automatic update does not install the version that did not start again by itself, and
+After that, also when you ran `cotal update` in between, the automatic update does not install the version that did not start again by itself, and
 takes a newer version when there is one. The record says so: `Cotal 0.152.0 did not start, so Cotal went back to 0.151.2`.
 With automatic updates off, it ends with `Run cotal update --self to try 0.152.0 again, or wait for a newer version`,
 and that command installs the version again and counts its starts the same way. A later successful update
