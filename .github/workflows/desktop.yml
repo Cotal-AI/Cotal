@@ -436,7 +436,13 @@ jobs:
             Get-ChildItem Env:TAURI_SIGNING_* | Remove-Item
             'updater=false' >> $env:GITHUB_OUTPUT
           }
-          & pnpm @args
+          if ($env:RUNNER_OS -eq 'macOS') {
+            # What comes after `tauri build`. The script starts the packaging again when another program had the new disk image open.
+            $packaging = $args[5..($args.Count - 1)]
+            & bash desktop/scripts/package-macos.sh @packaging
+          } else {
+            & pnpm @args
+          }
           if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
           & pnpm --dir desktop check:size
           if ($LASTEXITCODE -ne 0) { throw 'Desktop bundle size budget exceeded.' }

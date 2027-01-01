@@ -33,7 +33,7 @@ end run
 APPLESCRIPT
 /usr/sbin/screencapture -x "$out/dmg-layout.png"
 /usr/bin/ditto "$mount/Cotal.app" "$app"
-hdiutil detach "$mount" -quiet
+bash desktop/scripts/detach-image.sh "$mount"
 /usr/bin/open "$app"
 for i in $(seq 1 40); do
   if pgrep -f '^/Applications/Cotal.app/Contents/MacOS/cotal-desktop' > /dev/null; then break; fi
