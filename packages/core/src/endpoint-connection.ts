@@ -11,6 +11,7 @@ import type { ChannelRegistryState } from "./endpoint-channel-registry-state.js"
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import { OBSERVER_CONN_NAME_PREFIX, type EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
+import { lostPresenceBucketAdvice } from "./endpoint-presence.js";
 import { requireBrokerFloor } from "./broker-floor.js";
 import { ownsDescribeSentinelReadRefusal } from "./endpoint-caller.js";
 import { openChannelRegistry } from "./channels.js";
@@ -483,7 +484,7 @@ export class EndpointConnection {
       } catch (e) {
         const detail = (e as Error)?.message ?? String(e);
         throw new Error(
-          `presence registration failed for ${this.identity.card.id}: the space's presence KV bucket "${presenceBucket(this.identity.space)}" did not accept this endpoint's first write (${detail}). The bucket can be OPENED and WATCHED while refusing every write, so a healthy-looking connection does not rule this out; a broker whose store has latched refuses until it is restarted, and no client can clear it (#1356).`,
+          `presence registration failed for ${this.identity.card.id}: the space's presence KV bucket "${presenceBucket(this.identity.space)}" did not accept this endpoint's first write (${detail}). ${lostPresenceBucketAdvice(e) ?? "The bucket can be OPENED and WATCHED while refusing every write, so a healthy-looking connection does not rule this out; a broker whose store has latched refuses until it is restarted, and no client can clear it (#1356)"}`,
         );
       }
       // Beat at this endpoint's own phase. A repeating timer re-arms from the instant its callback

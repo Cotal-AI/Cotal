@@ -90,16 +90,24 @@ export async function streamStateAt(conn: Connection, name: string): Promise<"pr
   }
 }
 
-/** Whether the chat stream of `conn`'s space is confirmed missing. */
-async function chatStreamGoneAt(conn: Connection): Promise<boolean> {
-  return (await streamStateAt(conn, chatStream(conn.space))) === "missing";
+/** The refusal for what `conn`'s broker is confirmed to have lost: every stream, as a space delete
+ *  leaves it, or only the presence bucket, as a broker restart leaves it. Undefined when it lost
+ *  neither or could not be asked. */
+async function lostStreams(conn: Connection): Promise<CommandFailure | undefined> {
+  const chat = await streamStateAt(conn, chatStream(conn.space));
+  if (chat === "missing") return streamsAbsent(conn);
+  if (chat === "unread" || await streamStateAt(conn, `KV_${presenceBucket(conn.space)}`) !== "missing") return undefined;
+  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker of ${conn.space} has no presence bucket, which is kept in memory and lost when the broker restarts; the space's messages are still stored`, {
+    target: { space: conn.space },
+    remedy: `run \`${storeWriteRestart(conn.root, conn.space, conn.server)}\` ${conn.root ? `in ${conn.root}` : "where this space's stack runs"}, which creates it again`,
+  });
 }
 
-/** The refusal for a read of `conn`'s space that found a stream missing, once its chat stream is
- *  confirmed missing too, as a space delete leaves it. Undefined for any other failure. */
+/** The refusal for a read of `conn`'s space that found a stream missing ({@link lostStreams}).
+ *  Undefined for any other failure. */
 export async function missingStreams(conn: Connection, error: unknown): Promise<CommandFailure | undefined> {
   if (!isStreamNotFound(error) || !spaceStreamsExpected(conn.space, conn.mode)) return undefined;
-  return await chatStreamGoneAt(conn) ? streamsAbsent(conn) : undefined;
+  return lostStreams(conn);
 }
 
 /** The refusal for a space whose broker answered no read of it while its chat stream was not found
@@ -112,7 +120,7 @@ function jetStreamUnanswered(conn: Connection): CommandFailure {
       target: { space: conn.space },
       remedy: `${storeWriteRepair(failed, conn.root, conn.space)}, then restart the broker with \`cotal down --yes\` and \`${storeWriteRestart(conn.root, conn.space, conn.server)}\` in ${conn.root}, which keeps the history`,
     });
-  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker of ${conn.space} answered no JetStream read, and the space's streams were not found missing`, { target: { space: conn.space }, remedy: "run `cotal status`, which names a store write failure its broker logged on this machine" });
+  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the broker of ${conn.space} answered no JetStream read, and the space's streams were not found missing`, { target: { space: conn.space }, remedy: "run `cotal status`, which names a store write failure its broker logged on this machine; after a broker restart, run `cotal up`, which creates the presence bucket that the restart lost" });
 }
 
 /** Open a transient endpoint: it holds the roster and channel registry on return but never registers
@@ -198,8 +206,8 @@ export async function openTransient(
       });
     // A one-time read is a Direct Get, which nothing answers when the bucket's stream is gone, and
     // nothing answers either while the broker's JetStream is stopped, as nats-server stops it after a
-    // store write it could not make. Only the chat stream's own not-found says the streams are gone.
-    if (once && noResponders(e)) throw await chatStreamGoneAt(conn) ? streamsAbsent(conn) : jetStreamUnanswered(conn);
+    // store write it could not make. Only a stream's own not-found says that it is gone.
+    if (once && noResponders(e)) throw await lostStreams(conn) ?? jetStreamUnanswered(conn);
     // A watch opens its bucket first, so it is told the stream is missing.
     const missing = await missingStreams(conn, e);
     if (missing) throw missing;
