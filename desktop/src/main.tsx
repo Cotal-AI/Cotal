@@ -10,6 +10,7 @@ import { answerClicks } from "./lib/click-feedback";
 import { tauri } from "./lib/tauri";
 import { AppProvider } from "./lib/use-app";
 import { sayLiveRegions } from "./linux-announcements";
+import { sayAfterFocus } from "./mac-announcements";
 import { App } from "./state/app";
 
 function open(root: HTMLElement): void {
@@ -27,8 +28,12 @@ function open(root: HTMLElement): void {
 
   void app.start().catch(error => app.tell(error instanceof Error ? error.message : String(error), true));
   void reportFirstPaint(document.querySelector<HTMLImageElement>("#brand-mark")!, root, () => tauri.invoke<boolean>("first_paint")).then(visible => app.painted(visible)).catch(() => undefined);
-  // WebKitGTK tells a screen reader nothing about a live region, so on Linux the window says it.
-  void tauri.invoke<string>("app_platform").then(platform => { if (platform === "linux") sayLiveRegions(document.body, text => void tauri.invoke("say_to_screen_reader", { text }).catch(() => undefined)); });
+  void tauri.invoke<string>("app_platform").then(platform => {
+    // WebKitGTK tells a screen reader nothing about a live region, so on Linux the window says it.
+    if (platform === "linux") sayLiveRegions(document.body, text => void tauri.invoke("say_to_screen_reader", { text }).catch(() => undefined));
+    // On a Mac it does, but what comes together with a move of the focus isn't heard.
+    if (platform === "darwin") sayAfterFocus(document.body, text => app.operations.say(text));
+  });
 }
 
 /** The page in an ordinary browser, where there is no app behind it. */

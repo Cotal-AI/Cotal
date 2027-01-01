@@ -126,3 +126,20 @@ test("nothing is said after it was stopped", async () => {
     await settled();
   }), []);
 });
+
+test("a page that is put into the window isn't read out, what stands above its title and an alert on it are", async () => {
+  assert.deepEqual(await heard(async (doc, settled) => {
+    const notice = message(doc, "The update is ready."), title = doc.createElement("h1"), list = doc.createElement("div");
+    title.textContent = "Settings";
+    list.innerHTML = '<p id="version" role="status">You are up to date.</p><p role="alert">The service did not stop.</p>';
+    doc.getElementById("plain")!.replaceWith(notice, title, list);
+    await settled();
+    doc.getElementById("version")!.textContent = "Checking for updates.";
+  }), ["The update is ready.", "The service did not stop.", "Checking for updates."]);
+});
+
+test("two paragraphs of one region don't run into each other, and a word in bold isn't torn off", async () => {
+  assert.deepEqual(await heard(async doc => {
+    doc.getElementById("announcer")!.innerHTML = "<div><p>Jcode wasn't installed</p><p>Cotal couldn't reach jcode.<b>sh</b>.</p></div>";
+  }), ["Jcode wasn't installed Cotal couldn't reach jcode.sh."]);
+});
