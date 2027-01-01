@@ -108,6 +108,9 @@ A server address that carries credentials is left out. A list too long for one r
 `UNSUPPORTED`, exit 2, and names the same page. When no manager answered before
 the request went out, or none was subscribed to receive it, the verb refuses `TARGET_UNAVAILABLE`,
 exit 2. The suggested read checks the same space and broker in the requested format. With `--on`, it checks only that Manager.
+Every verb first reads the manager's contract and allows 10 seconds for it. When a busy manager or a
+slow connection uses that time up, the request is not sent. The verb fails with `OPERATION_FAILED`,
+exit 5, and is safe to run again, a `start` included.
 `resume` asks the manager to take an existing run back and continue it from its step journal; the
 source is the recorded program, so no `--file` is taken. Supplying it refuses `USAGE_INVALID`
 (exit 1) before mesh preparation, with a JSON refusal under `--json`; omit `--file` to resume the

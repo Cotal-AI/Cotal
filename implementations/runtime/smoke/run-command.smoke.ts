@@ -1323,6 +1323,7 @@ const takeoverRun = startedId()!;
       epoch: 1, state: "ready", observedSpecRevision: spec,
     })));
     const seen: string[] = [];
+    let late = false;
     const sub = fixture.subscribe(`cotal.${openSpace}.ep.>`);
     const answering = (async () => {
       for await (const msg of sub) {
@@ -1331,10 +1332,17 @@ const takeoverRun = startedId()!;
         seen.push(parsed.command);
         if (parsed.command !== "describe") continue;
         const req = JSON.parse(new TextDecoder().decode(msg.data)) as { id?: unknown };
+        if (late && seen.filter((command) => command === "describe").length > 1) continue;
+        if (late) await wait(7_000);
         fixture.publish(deriveReplySubject(openSpace, parsed, { instanceId: instance, epoch: 1 }), new TextEncoder().encode(JSON.stringify({
           v: 1, id: req.id, ok: true,
           data: { public: true, descriptor: { endpoint: "manager", owner: "open", clusters: [{ digest: cluster.closureDigest, commands: ["run-ps"] }] } },
         })));
+        if (!late) continue;
+        // The reads after this answer then get none until the command's own time is over.
+        await fixture.flush();
+        openBroker.kill("SIGSTOP");
+        setTimeout(() => openBroker.kill("SIGCONT"), 4_000);
       }
     })();
     await fixture.flush();
@@ -1365,6 +1373,16 @@ const takeoverRun = startedId()!;
       isCommandFailure(already) && already.code === "OPERATION_FAILED" && already.remedy === "a read changes nothing, so it is safe to run again"
       && seen.filter((command) => command === "run-ps").length === 4,
       { seen, remedy: isCommandFailure(already) ? already.remedy : already });
+    late = true;
+    seen.length = 0;
+    const unread = await listed({ json: true });
+    late = false;
+    c("a manager that answers so late that its contract cannot be read any more fails the verb by name, and nothing was sent",
+      isCommandFailure(unread) && unread.outcome === "failed" && unread.code === "OPERATION_FAILED"
+      && unread.message === "the manager's contract could not be read within 10 seconds, so the request was not sent"
+      && unread.remedy === "nothing changed, so it is safe to run the same command again"
+      && !seen.includes("run-ps"), { seen, unread: isCommandFailure(unread) ? { message: unread.message, native: unread.native } : String(unread) });
+    await wait(1_500);
     const malformed = await envelopeOf(["ps"], { server: openServers, space: openSpace, endpoint: "not_dns" });
     c("a name that is not DNS-shaped lists nothing and says the view holds no run record",
       (malformed?.result as { items?: unknown[] } | undefined)?.items?.length === 0
@@ -1431,7 +1449,7 @@ Kvm.prototype.open = async function (...args) {
 
 // The sentinel: a skipped block above would exit green while running fewer cells than the suite
 // declares, and a count is the only reader that can see that.
-const DECLARED = 176;
+const DECLARED = 177;
 if (ok + fail !== DECLARED) {
   fail += 1;
   console.error(`  ✗ FAIL: the suite declares ${DECLARED} cells but ran ${ok + fail - 1}`);
