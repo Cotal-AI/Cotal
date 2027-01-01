@@ -700,8 +700,8 @@ async function runGlobalChild(
         stopping = stopDetachedGroup(child, pgid, "staging", "SIGTERM", rejectClose);
       };
       // Idle time covers three 15-second fetch attempts plus their one- and two-second backoffs. An install that
-      // keeps writing has no other limit, because a slow line or disk can need longer than any fixed time. Without
-      // a watch there is no progress to see, so the whole install gets five minutes, with room for TERM and KILL.
+      // keeps writing has no other limit, because a slow line or disk can need longer than any fixed time. Once a
+      // watch fails there is no progress to see, so the install gets five minutes from then, with room for TERM and KILL.
       limitStaging = () => {
         if (watched) idle = runningTimer(50_000, stop);
         else elapsed ??= runningTimer(300_000 - STOP_GRACE_MS - STOP_REAP_MS, stop);

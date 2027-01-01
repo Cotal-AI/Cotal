@@ -1031,13 +1031,14 @@ preflight, it reports that no installed packages were replaced.
 Losing registry connectivity during release checks, extension-dependency checks or target staging
 also exits 0 before replacement. If npm reports a registry fetch timeout during staging,
 the command keeps the previous version installed and asks you to retry when the registry responds.
-On Linux and macOS, the updater stops a staging install that writes nothing for 50 seconds. An install
-that keeps writing is not stopped, however long a slow line or disk needs. Five minutes for the whole
-install apply only when the updater can't watch the install's folders. After a stop it removes the
-disposable staging copy and leaves the running installation and local spaces unchanged. Unless npm
-reports a network error, the command reports the staging time limit rather than a registry connection
-failure. It exits 0, and you can run `cotal update --self` again. Automatic updates defer the attempt
-without counting it as a failure.
+On Linux and macOS, the updater watches the two folders of a staging install and stops it after
+50 seconds without a change. An install that keeps writing goes on, however long a slow line or disk
+needs. If a watch fails during the install, the install has five minutes from then. An automatic
+update still has 30 minutes as a whole. After a stop the updater removes the disposable staging copy
+and leaves the running installation and local spaces unchanged. Unless npm reports a network error,
+the command reports the staging time limit rather than a registry connection failure. It exits 0, and
+you can run `cotal update --self` again. Automatic updates defer the attempt without counting it as a
+failure.
 A failed first-party scoped metadata read still names the `@cotal-ai:registry` setting and exits 1.
 Authentication, permission, integrity and target pre-install refusals still exit nonzero. A staging
 refusal leaves installed packages in place. Preflight may already have changed connector state.
