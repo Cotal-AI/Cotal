@@ -62,6 +62,8 @@ export type DesktopRequest =
   | { readonly op: "remove-service"; readonly confirm?: boolean; readonly agents?: readonly string[]; readonly run?: ServiceRun | "none" }
   | { readonly op: "space-recover"; readonly space: string; readonly candidate: string; readonly holder: string }
   | { readonly op: "space-intent"; readonly space: string; readonly enabled: boolean }
+  /** Let a listed space have the name of an entry added by hand. The digests and the id name what the person was shown. */
+  | { readonly op: "space-replace"; readonly space: string; readonly owner: string; readonly id: string; readonly entry: string }
   | { readonly op: "name"; readonly name?: string }
   | { readonly op: "spaces"; readonly refresh?: boolean }
   | { readonly op: "login"; readonly idp: string }
@@ -115,6 +117,11 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     return { op: o.op, idp: normalizeIdpUrl(o.idp), targets: o.targets };
   }
   if (o.op === "full-access") return parseFullAccessRequest(o);
+  if (o.op === "space-replace") {
+    const { space, owner, id, entry } = o, digest = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+    if (Object.keys(o).length !== 5 || !isDaemonSpaceName(space) || !digest(owner) || !digest(entry) || typeof id !== "string" || !id || id.length > 256) throw new Error("invalid space replacement");
+    return { op: o.op, space, owner, id, entry };
+  }
   if (o.op === "about") {
     if (Object.keys(o).some(key => !["op", "ownership"].includes(key)) || (o.ownership !== undefined && typeof o.ownership !== "boolean")) throw new Error("invalid about request");
     return { op: "about", ...(o.ownership === true ? { ownership: true } : {}) };
@@ -1109,9 +1116,9 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
   let pathNote: string | undefined;
   try {
     stopIfCancelled(signal);
-    if (req.op === "agent-app-sign-out") {
+    if (req.op === "agent-app-sign-out" || req.op === "space-replace") {
       const message = inAgentSession() ? "Cotal cannot do this from an agent's session. Nothing was changed."
-        : process.env.COTAL_DESKTOP_MAIN_WINDOW !== "1" ? "Use Agent apps in Cotal's main window. Nothing was changed." : undefined;
+        : process.env.COTAL_DESKTOP_MAIN_WINDOW !== "1" ? `Use ${req.op === "space-replace" ? "Home" : "Agent apps"} in Cotal's main window. Nothing was changed.` : undefined;
       if (message) {
         emit({ v: 1, event: "result", ok: false, error: { code: "USAGE_INVALID", message } });
         return;
@@ -1140,6 +1147,11 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     target = opts.resolveTarget();
     const { paths, home } = target;
     const accountHome = home ?? homeCotalDir();
+    if (req.op === "space-replace") {
+      const { takeName } = await import("./taken-name.js"), { space, owner, id, entry } = req;
+      emit({ v: 1, event: "result", ok: true, result: await takeName(accountHome, { space, owner, id, entry }) });
+      return;
+    }
     if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: fittingLog(req.space === undefined ? readServiceLogTail(paths.state) : readSpaceLogTail(req.space, home)) }); return; }
     if (req.op === "agent-app-sign-in-cancel") {
       emit({ v: 1, event: "result", ok: true, result: await cancelServiceChange({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
@@ -1298,7 +1310,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     const waitSeconds = typeof rawWait === "number" && Number.isInteger(rawWait) && rawWait > 0 ? rawWait : undefined;
     const native = refusal?.reason ? { code: "NOT_ANSWERING", detail: { waitSeconds, startupReason: refusal.reason } } : e instanceof CommandFailure ? e.native : undefined;
     const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal.message}` : ""}`
-      : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
+      : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op === "space-replace" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
       : e instanceof CommandFailure && req.op === "update-settings" && (e.native?.code === "OPERATION_FAILED" || isUpdateSettingsRefusalSentence(e.message)) ? e.message
       : code === "NOT_RUNNING" ? (stoppedByYou
         ? "You stopped the background service. Start it to run agents on this computer again."
@@ -1313,7 +1325,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     const pathNotes = [omittedRelativePathEntries.length ? `Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.` : undefined, pathNote].filter(Boolean);
     const message = pathNotes.length ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} ${pathNotes.join(" ")}` : baseMessage;
     emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(packageRemoved ? { programRemoved: true } : {}), ...(savedAccount ? { account: savedAccount } : {}) } } : noService || savedAccount ? { detail: { ...(noService ? { installed: false } : {}), ...(savedAccount ? { account: savedAccount } : {}) } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
-      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "restart the background service." : e.remedy, native } : {}),
+      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op === "space-replace" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "restart the background service." : e.remedy, native } : {}),
     } });
   }
 }
@@ -1345,7 +1357,7 @@ function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-p
 type SwitchUndo = { readonly op: "space-intent"; readonly space: string; readonly enabled: false; readonly undoes: string };
 /** What the bridge adds to the window's sign-out, which ends on this computer also where the account's server doesn't confirm it. */
 type FinishedSignOut = Extract<DesktopRequest, { readonly op: "logout" }> & { readonly finishHere: true };
-type DesktopExchangeRequest = SwitchUndo | FinishedSignOut | Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" }>;
+type DesktopExchangeRequest = SwitchUndo | FinishedSignOut | Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" | "space-replace" }>;
 type DesktopExchangeResponse = DaemonResponse extends infer Frame ? Frame extends { result: infer Result } ? Omit<Frame, "result"> & { result: Exclude<Result, LogoutReview | FileAccessResult | ServiceDisconnectReview> } : Frame : never;
 
 /** `id` names a request that another one speaks of later. */

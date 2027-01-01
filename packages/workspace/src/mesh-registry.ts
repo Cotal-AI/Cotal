@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { writeSecretFile, writeSecretFileAtomic } from "@cotal-ai/core";
+import { writeSecretFile, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { findCotalRoot, movedRootRemedy, spaceSegment, stackJournalRoot, userAuthStateDir } from "./auth-paths.js";
 import { homeCotalDir } from "./cotal-home.js";
 import { decodeLocalJson, prepareCotalHomeForWrite, protectedLocalDirectory } from "./protected-records.js";
@@ -734,6 +734,34 @@ export function readMesh(space: string): MeshEntry | undefined {
   if (!existsSync(file)) return undefined;
   const entry = readMeshFile(file);
   return entry?.space === space ? entry : undefined;
+}
+
+/** Each file that records `space`, as it stands: the canonical one and every pre-hex one. */
+function recordedSources(space: string): string[] {
+  return [meshFile(space), ...(legacyMeshFiles().get(space) ?? []).map((f) => join(meshesDir(), f))].flatMap((file) => {
+    try { return [readFileSync(file, "utf8")]; }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
+  });
+}
+
+const sourceDigest = (source: string): string => createHash("sha256").update(source).digest("hex");
+
+/** The sha256 of `space`'s record. Undefined where there is none, and where two files record it and differ. */
+export function meshRecordDigest(space: string): string | undefined {
+  const digests = new Set(recordedSources(space).map(sourceDigest));
+  return digests.size === 1 ? [...digests][0] : undefined;
+}
+
+/** Copy the record that `digest` names beside itself, before another one takes its name. The copy doesn't end in `.json`, so no list
+ *  shows it. Returns its path, or undefined where `space`'s record is any other. */
+export function keepMeshAside(space: string, digest: string): string | undefined {
+  const sources = recordedSources(space);
+  if (sources.length === 0 || sources.some((source) => sourceDigest(source) !== digest)) return undefined;
+  prepareCotalHomeForWrite();
+  keepPrivateDir(meshesDir());
+  const copy = `${meshFile(space)}.aside.${randomUUID()}`;
+  writeSecretFileCreateOnly(copy, sources[0]!);
+  return copy;
 }
 
 /** The default mesh's space name, set by `cotal use` (and by the first `cotal up`). Undefined when

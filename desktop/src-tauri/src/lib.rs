@@ -177,6 +177,9 @@ pub enum DesktopRequest {
     Setup { space: String, idp: String },
     #[serde(rename = "space-recover")]
     SpaceRecover { space: String, candidate: String, holder: String },
+    /// Let the account's space have the name of an entry added by hand, as the person saw both.
+    #[serde(rename = "space-replace")]
+    SpaceReplace { space: String, owner: String, id: String, entry: String },
     #[serde(rename = "space-intent")]
     SpaceIntent { space: String, enabled: bool },
     #[serde(rename = "agent-stop", rename_all = "camelCase")]
@@ -450,6 +453,7 @@ impl DesktopRequest {
             Self::Logout { .. } => "logout",
             Self::Setup { .. } => "setup",
             Self::SpaceRecover { .. } => "space-recover",
+            Self::SpaceReplace { .. } => "space-replace",
             Self::SpaceIntent { .. } => "space-intent",
             Self::AgentStop { .. } => "agent-stop",
             Self::AgentTerminal { .. } => "agent-terminal",
@@ -503,6 +507,13 @@ impl DesktopRequest {
                     return Err("Invalid custody recovery.".into());
                 }
                 browser_url(holder)?;
+            }
+            Self::SpaceReplace { space, owner, id, entry } => {
+                Self::ConnectCheck { space: space.clone() }.validate()?;
+                let digest = |value: &String| value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+                if !digest(owner) || !digest(entry) || id.is_empty() || id.len() > 256 {
+                    return Err("Invalid space replacement.".into());
+                }
             }
             Self::Install { accepts_pending: Some(false) } => return Err("Invalid install request.".into()),
             Self::UpdatePolicy { auto: Some(_), notify: Some(_) } => {
@@ -647,11 +658,20 @@ impl DesktopRequest {
 
     #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn check_window(&self, label: &str, value: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<(), String> {
-        if matches!(self, Self::AgentAppSignOut { .. }) {
-            if in_agent_session(value) { return Err("Cotal was opened from an agent's session. Quit Cotal and open it yourself to sign out.".into()); }
-            if label != "main" { return Err("Use Agent apps in Cotal's main window.".into()); }
-        }
+        let (doing, page) = match self {
+            Self::AgentAppSignOut { .. } => ("sign out", "Agent apps"),
+            Self::SpaceReplace { .. } => ("use that space", "Home"),
+            _ => return Ok(()),
+        };
+        if in_agent_session(value) { return Err(format!("Cotal was opened from an agent's session. Quit Cotal and open it yourself to {doing}.")); }
+        if label != "main" { return Err(format!("Use {page} in Cotal's main window.")); }
         Ok(())
+    }
+
+    /// The bridge refuses these unless the app says that they came from its main window.
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn main_window_only(&self) -> bool {
+        matches!(self, Self::AgentAppSignOut { .. } | Self::SpaceReplace { .. })
     }
 
     #[cfg(any(test, feature = "desktop"))]
@@ -767,6 +787,28 @@ mod tests {
         }
         assert!(req.check_window("main", |_| None).is_ok());
         assert!(req.check_window("other", |_| None).is_err());
+    }
+
+    #[test]
+    fn space_replacement_takes_what_was_shown_from_the_main_window_only() {
+        let ask = |owner: &str, id: &str, entry: &str| DesktopRequest::SpaceReplace { space: "team".into(), owner: owner.into(), id: id.into(), entry: entry.into() };
+        let (owner, entry) = ("a".repeat(64), "b".repeat(64));
+        for (req, valid) in [
+            (ask(&owner, "space-1", &entry), true),
+            (ask("local", "space-1", &entry), false),
+            (ask(&owner, "", &entry), false),
+            (ask(&owner, &"x".repeat(257), &entry), false),
+            (ask(&owner, "space-1", &"B".repeat(64)), false),
+        ] {
+            assert_eq!(req.validate().is_ok(), valid, "{req:?}");
+        }
+        let req = ask(&owner, "space-1", &entry);
+        for marker in ["COTAL_LIFECYCLE_UID", "COTAL_MANAGER_INSTANCE"] {
+            assert!(req.check_window("main", |key| (key == marker).then(|| "fixture".into())).unwrap_err().contains("agent's session"), "{marker}");
+        }
+        assert!(req.check_window("main", |_| None).is_ok());
+        assert!(req.check_window("other", |_| None).is_err());
+        assert!(req.main_window_only() && !req.is_read() && !req.stops_itself());
     }
 
     #[test]

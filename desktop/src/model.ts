@@ -14,7 +14,7 @@ export type AccessTarget = { path: string; kind: "file" | "folder"; from: string
 export type ReviewedDisconnect = { agents: readonly string[] | null; custody?: string };
 /** The run of the service that a yes is for, or "none" where none had answered. The service itself compares it before anything stops. */
 export type AskedRun = { readonly version: string; readonly pid: number; readonly startedAt: string } | "none";
-export type Request = { op: string; acceptsPending?: true; replace?: true; candidate?: string; holder?: string; space?: string; idp?: string; provider?: string; stopAgents?: boolean; reviewed?: ReviewedLogout | ReviewedDisconnect; targets?: readonly AccessTarget[]; localOnly?: boolean; deleteDamagedSession?: string; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; run?: AskedRun; choice?: "never" | "undecided"; record?: string; handover?: { target: string; until: number }; check?: true; stop?: readonly { space: string; lifecycleUid: string }[] };
+export type Request = { op: string; acceptsPending?: true; replace?: true; candidate?: string; holder?: string; space?: string; owner?: string; id?: string; entry?: string; idp?: string; provider?: string; stopAgents?: boolean; reviewed?: ReviewedLogout | ReviewedDisconnect; targets?: readonly AccessTarget[]; localOnly?: boolean; deleteDamagedSession?: string; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; run?: AskedRun; choice?: "never" | "undecided"; record?: string; handover?: { target: string; until: number }; check?: true; stop?: readonly { space: string; lifecycleUid: string }[] };
 /** An installed app is changed by name; the window never supplies a path or command. */
 export type AppMaintenanceRequest = Request & { op: "agent-app-update" | "agent-app-remove"; name: string };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
@@ -399,14 +399,39 @@ export function logoutFailureOutcome(
   };
 }
 
-/** The notice for listed spaces this computer already holds under another registration. The refresh
- *  worked and nothing was replaced, so this never blocks the window. It names each space and says it
- *  was kept as it is. The window has no step that frees the name yet (known gap: the other
- *  registration can only be removed outside this app), so it offers no button that can't do that. */
+/** A space of an account whose name another space on this computer already has. `held` says who added that one. `permit` is there where the
+ *  account's space can have the name, and holds for exactly what this row says. */
+export interface TakenSpace {
+  readonly space: string;
+  readonly label: string;
+  readonly provider: string;
+  readonly held: "by-hand" | "here" | "account";
+  /** Where the one added by hand points. */
+  readonly server?: string;
+  /** It is the space that commands in a terminal use. */
+  readonly selected?: true;
+  readonly permit?: { readonly owner: string; readonly id: string; readonly entry: string };
+}
+
+export function takenSpaces(result: Record<string, unknown>): TakenSpace[] {
+  return (Array.isArray(result.taken) ? result.taken as unknown[] : []).flatMap(item => {
+    const row = (item && typeof item === "object" ? item : {}) as Record<string, unknown>, { space, label, provider, held, server, selected } = row, permit = (row.permit ?? {}) as Record<string, unknown>, { owner, id, entry } = permit;
+    if (typeof space !== "string" || !space || typeof provider !== "string" || held !== "by-hand" && held !== "here" && held !== "account") return [];
+    return [{
+      space, provider, held, label: typeof label === "string" && label.trim() ? label : space,
+      ...(typeof server === "string" ? { server } : {}), ...(selected === true ? { selected } : {}),
+      ...(held === "by-hand" && typeof owner === "string" && typeof id === "string" && typeof entry === "string" ? { permit: { owner, id, entry } } : {}),
+    }];
+  });
+}
+
+/** The notice for listed spaces this computer already holds under another registration, where the service doesn't say which one holds the
+ *  name. A space that it does say that of has a row of its own. The refresh worked and nothing was replaced, so this never blocks the window. */
 export function collisionNotice(result: Record<string, unknown>): string {
-  const count = Number(result.collisions);
+  const count = Number(result.collisions), rows = takenSpaces(result);
   if (!(count > 0)) return "";
-  const names = Array.isArray(result.collisionSpaces) && result.collisionSpaces.every(item => typeof item === "string") ? result.collisionSpaces as string[] : [];
+  const names = (Array.isArray(result.collisionSpaces) && result.collisionSpaces.every(item => typeof item === "string") ? result.collisionSpaces as string[] : []).filter(name => !rows.some(({ space }) => space === name));
+  if (!names.length && rows.length) return "";
   if (!names.length) return "Some of your spaces use a name that another space on this computer already has, so they were not added. Your other spaces are up to date.";
   const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
   return `${list} ${names.length === 1 ? "uses a name" : "use names"} that another space on this computer already has, so ${names.length === 1 ? "it was" : "they were"} not added. Your other spaces are up to date.`;

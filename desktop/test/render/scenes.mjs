@@ -124,6 +124,13 @@ const windowsFolderRepair = { ...working, platform: "win32", replies: { "repair-
     change: "The Cotal folder C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users write. Afterwards only this account, Windows itself and administrators will have access to this folder and what inherits its permissions. Other accounts lose read and write access there, except where a file or folder has its own entry. Cotal does not check what is already in the folder. Fix the folder's permissions?" },
 ] } } };
 
+/** Three spaces of two accounts whose names other spaces here already have: one added by hand, one that runs here, and one of another account. */
+const nameTaken = { spaces: catalog, refresh: "partial", collisions: 3, collisionSpaces: ["team", "ops", "lab"], failedProviders: [], taken: [
+  { space: "team", label: "Team", provider: CLOUD, held: "by-hand", server: "nats://192.0.2.4:4222", selected: true, permit: { owner: "a".repeat(64), id: "catalog-team", entry: "b".repeat(64) } },
+  { space: "ops", label: "Operations", provider: CLOUD, held: "here" },
+  { space: "lab", label: "The lab", provider: CLOUD, held: "account" },
+] };
+
 export const scenes = [
   // Starting and setting up
   { name: "checking", native: { ...working, status: undefined, hold: ["status", "status-watch", "about"] } },
@@ -181,6 +188,10 @@ export const scenes = [
   { name: "add-unconfirmed-asks", native: { ...working, refusals: { setup: { code: "OPERATION_UNKNOWN", message: "No answer." } } }, act: steps(turn("Ada's space"), press("button", "Dismiss"), press("button", "Check again: Ada's space")), expect: waitForText("whether this space is on"), waits: true },
   { name: "moving-from-other-account-asks", native: { ...working, status: { ...working.status, account: { ...account([takeover]), accounts: [account([], { idpUrl: SELF, label: undefined, mode: "signed-out", hostSupport: "unknown" }), account([takeover])] } } }, act: press("button", "Move to this account: Acme Research"), expect: waitForText("It's set up with a sign-in at cloud.example.com"), waits: true },
   { name: "spaces-of-nobody", native: { ...working, spaces: [listed("acme", "Acme Research"), listed("lab", "The lab", "team", SELF)], status: { ...working.status, account: { ...account([connected]), accounts: [account([connected]), account([], { idpUrl: SELF, label: "ada@example.com", mode: "per-space", hostSupport: "unsupported" })] }, managers: [host("acme"), host("lab"), host("stray")], agents: [{ space: "acme", state: "read", agents: [agent("reviewer"), agent("old-helper", { state: "exited" })] }, { space: "lab", state: "unreadable", message: "No answer." }] } }, expect: waitForText("which account it belongs to") },
+  { name: "name-taken", native: { ...working, replies: { spaces: nameTaken } }, expect: waitForText("added by hand. It points to nats://192.0.2.4:4222.") },
+  { name: "name-taken-asks", native: { ...working, replies: { spaces: nameTaken } }, act: press("button", /^Use the space from your account/), expect: waitForText("Use Team from your account at Cotal Cloud?"), waits: true },
+  { name: "name-taken-kept", native: { ...working, replies: { spaces: nameTaken }, refusals: { "space-replace": { code: "LIFECYCLE_BLOCKED", message: 'This computer still keeps agents of the other "team": writer. Stop them first, where you started them. Nothing was changed.', native: { detail: { output: "writer: /home/ada/project/.cotal/seat-records/team" } } } } }, act: steps(press("button", /^Use the space from your account/), page => page.locator('main [role="group"]').getByRole("button").first().click()), expect: waitForText("still keeps agents of the other") },
+  { name: "name-taken-done", native: { ...working, replies: { spaces: nameTaken, "space-replace": { space: "team", kept: "/home/ada/.cotal/meshes/space.7465616d.json.aside.0f0f0f0f-1111-4222-8333-444444444444" } } }, act: steps(press("button", /^Use the space from your account/), page => page.locator('main [role="group"]').getByRole("button").first().click()), expect: waitForText("Cotal kept the entry that was added by hand in this file") },
   { name: "spaces-partly-read", native: { ...working, replies: { spaces: { spaces: [], unreadable: 2 } }, status: { account: account(), managers: [], agents: [] } }, expect: waitForText("there may be more") },
   { name: "spaces-refresh-failed-and-partly-read", native: { ...working, replies: { spaces: { spaces: catalog, refresh: "failed", failedProviders: [CLOUD], unreadable: 1 } } }, expect: waitForText(/Cotal Cloud couldn't be refreshed.*there may be more/) },
   { name: "space-shown", native: { ...working, status: { ...working.status, account: account([connected, { space: "launch", desired: true, observed: "not-requested", lastRefusal: "not-signed-in" }]) } }, act: press("button", "Show this space") },

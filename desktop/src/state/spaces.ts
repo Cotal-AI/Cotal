@@ -2,10 +2,10 @@ import { codeOf, uncertain, unknownToService, type Answer } from "../lib/bridge"
 import type { Handle } from "../lib/operations";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
-import { accountSpace, APPS_FAILED, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, plain, sameProvider, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount } from "../model";
+import { accountSpace, APPS_FAILED, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, plain, sameProvider, takenSpaces, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount, type TakenSpace } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, reviewedDisconnect, type DisconnectReview } from "../removal";
 import { accountsOf, accountsUnread, managerOf, matches, proves, spaceRows, targetOf, unhosted, type Attempt, type SpaceRow, type Status, type Target } from "../space-rows";
-import { ADD_QUESTION, APP_RETRY_COPY, MOVE_QUESTION, REMOVAL_QUESTION, ROW_COPY } from "../surface-copy";
+import { ADD_QUESTION, APP_RETRY_COPY, MOVE_QUESTION, REMOVAL_QUESTION, ROW_COPY, TAKEN_COPY } from "../surface-copy";
 import type { Approvals } from "./approvals";
 import type { Context } from "./context";
 import type { Fixes } from "./fixes";
@@ -31,6 +31,8 @@ export interface SpacesState {
   readonly asking: number;
   /** What the last refresh could not do. */
   readonly notice: string;
+  /** The spaces of the accounts that it left out because another space here has their name. */
+  readonly taken: readonly TakenSpace[];
   readonly questions: Readonly<Record<string, SpaceQuestion>>;
   /** What adding a space left open, where the service's status doesn't say it. */
   readonly notes: Readonly<Record<string, string>>;
@@ -57,10 +59,12 @@ const waitedForHost = (error: unknown): boolean => error instanceof DaemonRefusa
 /** The service said that a cancelled add left nothing on: it wasn't sent yet, or it was taken back. */
 const leftNothingOn = (error: unknown): boolean => error instanceof DaemonRefusal && error.detail?.turnedOn === false;
 export const spaceKey = (space: string): string => `space:${space}`;
+/** Two accounts can list a space of the same name. */
+export const takenKey = ({ space, provider }: TakenSpace): string => `taken:${space} ${provider}`;
 const nameOf = ({ idpUrl, sub }: ComputerAccount): string => JSON.stringify([idpUrl, sub]);
 /** What a refresh of the accounts left open: whose lists it couldn't read, what is said where it failed as a whole, and which names are taken here. */
-interface LeftOpen { readonly whose: readonly string[]; readonly whole?: string; readonly taken: string }
-const NOTHING_OPEN: LeftOpen = { whose: [], taken: "" };
+interface LeftOpen { readonly whose: readonly string[]; readonly whole?: string; readonly taken: string; readonly rows: readonly TakenSpace[] }
+const NOTHING_OPEN: LeftOpen = { whose: [], taken: "", rows: [] };
 
 /** The agent apps were set up once more, and still no agent can run. */
 export class AppRetryFailed extends DaemonRefusal { constructor() { super("OPERATION_FAILED", APP_RETRY_COPY.stillFailed); } }
@@ -85,7 +89,7 @@ export class Spaces extends Store<SpacesState> {
   settled: (space: string) => void = () => {};
 
   constructor(private readonly app: Context, private readonly service: Service, private readonly approvals: Approvals, private readonly fixes: Fixes) {
-    super({ catalog: [], names: {}, loaded: false, asking: 0, notice: "", questions: {}, notes: {}, attempts: {} });
+    super({ catalog: [], names: {}, loaded: false, asking: 0, notice: "", taken: [], questions: {}, notes: {}, attempts: {} });
     service.subscribe(() => this.follow());
   }
 
@@ -128,8 +132,12 @@ export class Spaces extends Store<SpacesState> {
   private tell(): void {
     const here = this.signIns();
     // What it couldn't do for somebody who signed out is over for good.
-    if (here) this.leftOpen = here.length ? { ...this.leftOpen, whose: this.leftOpen.whose.filter(one => !one || here.some(idp => plain(idp) === plain(one))) } : NOTHING_OPEN;
-    const { whose, whole, taken } = this.leftOpen;
+    if (here) this.leftOpen = here.length ? { ...this.leftOpen, whose: this.leftOpen.whose.filter(one => !one || here.some(idp => plain(idp) === plain(one))), rows: this.leftOpen.rows.filter(row => here.some(idp => sameProvider(idp, row.provider))) } : NOTHING_OPEN;
+    const { whose, whole, taken, rows } = this.leftOpen, before = this.get().taken;
+    if (JSON.stringify(rows) !== JSON.stringify(before)) {
+      this.set({ taken: rows });
+      for (const row of before) if (!rows.some(one => takenKey(one) === takenKey(row))) this.app.operations.dismiss(takenKey(row));
+    }
     const notice = [whose.length ? whole ?? unreadNotice(whose) : "", taken, this.get().partial ? ROW_COPY.spacesUnreadable : ""].filter(Boolean).join(" ");
     if (notice !== this.get().notice) this.set({ notice });
   }
@@ -170,7 +178,9 @@ export class Spaces extends Store<SpacesState> {
       if (refresh) {
         answered(everyAccountAnswered(result));
         this.failedUnder = undefined;
-        this.leftOpen = { whose: unreadLists(result), taken: collisionNotice(result) };
+        const unheard = unreadLists(result);
+        // An account whose list couldn't be read says nothing about the names that were taken before.
+        this.leftOpen = { whose: unheard, taken: collisionNotice(result), rows: [...takenSpaces(result), ...this.leftOpen.rows.filter(({ provider }) => unheard.some(one => sameProvider(one, provider)))] };
       }
       this.set({
         loaded: true,
@@ -191,7 +201,7 @@ export class Spaces extends Store<SpacesState> {
       this.set({ unread: !this.get().loaded });
       if (!refresh) return;
       answered(false);
-      this.leftOpen = { whose: whose?.length ? whose : [""], taken: "",
+      this.leftOpen = { ...this.leftOpen, whose: whose?.length ? whose : [""], taken: "",
         whole: `${unseen ? "Cotal stopped waiting before the refresh ended." : "Your spaces couldn't be refreshed."} The list may be out of date.` };
       this.tell();
       if (!signal?.aborted) this.failedUnder = run;
@@ -520,6 +530,33 @@ export class Spaces extends Store<SpacesState> {
   }
 
   keep(space: string): void { this.question(space); }
+
+  // A name that is taken ------------------------------------------------------------------------------------------------------------
+
+  /** Let the account's space have the name that an entry added by hand has here. The person said yes to what the row and its question say, and
+   *  the service changes nothing where that isn't true any more. */
+  take(row: TakenSpace): Promise<void> {
+    const { space, permit } = row, key = takenKey(row);
+    if (!permit) return Promise.resolve();
+    return this.app.operations.run(key, {
+      label: TAKEN_COPY.adding, failure: TAKEN_COPY.failed(row.label),
+      // What the row says may not hold any more, so look first. Another yes is for the row as it stands then.
+      again: error => void (uncertain(error) || codeOf(error) === "CONFLICT" ? this.lookAgain(key) : this.take(row)),
+    }, async ({ signal }) => {
+      const { kept } = await this.app.bridge.request({ op: "space-replace", space, ...permit }, { signal });
+      if (typeof kept === "string") this.app.tell(TAKEN_COPY.kept(space, kept));
+      this.leftOpen = { ...this.leftOpen, rows: this.leftOpen.rows.filter(one => takenKey(one) !== key) };
+      await this.load(false);
+      await this.service.read();
+    });
+  }
+
+  private lookAgain(key: string): Promise<void> {
+    return this.app.operations.run(key, { label: TAKEN_COPY.checking, failure: "Your spaces couldn't be refreshed" }, async ({ signal }) => {
+      await this.load(true, signal);
+      await this.service.read({ signal });
+    });
+  }
 
   // The other buttons --------------------------------------------------------------------------------------------------------------
 

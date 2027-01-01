@@ -153,7 +153,7 @@ export function pagesOf(key: string): readonly Page[] {
   const [kind] = key.split(":");
   switch (kind) {
     case "service": case "account": case "fix": return ["home", "settings"];
-    case "space": case "spaces": case "agent": return ["home"];
+    case "space": case "spaces": case "taken": case "agent": return ["home"];
     case "app": case "apps": return ["apps"];
     case "move": return ["home", "settings"];
     default: return ["settings"];

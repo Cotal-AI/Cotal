@@ -32,6 +32,24 @@ export const MOVE_QUESTION = {
   changed: "This changed in the meantime, and nothing was moved.",
 } as const;
 
+/** A space of an account whose name another space on this computer already has. */
+export const TAKEN_COPY = {
+  byHand: (space: string, server?: string): string => `Not added: this computer already has another space called "${space}", added by hand.${server ? ` It points to ${server}.` : ""}`,
+  /** The account says that its space isn't available, or what is saved of the other one can't be told apart. */
+  notNow: "Your account's space can't take the name right now. Choose Refresh to look again.",
+  here: (space: string): string => `Not added: this computer runs a space of its own called "${space}", and that one stays.`,
+  account: (space: string): string => `Not added: "${space}" on this computer already belongs to another account.`,
+  use: "Use the space from your account",
+  adding: "Adding the space from your account…",
+  checking: "Looking at your spaces…",
+  failed: (label: string): string => `${label} wasn't added`,
+  title: (label: string, host: string): string => `Use ${label} from your account at ${host}?`,
+  /** What happens to the one added by hand, and what the account's space does here after that. */
+  text: (space: string, server?: string): string => `"${space}" then means your account's space on this computer. Cotal keeps the entry that was added by hand${server ? ` (${server})` : ""} beside your list of spaces, and what it points to goes on running. If your account's space is on for this computer, Cotal connects it by itself.`,
+  selected: "It's also the space that your terminal uses now. Commands there then ask you to choose one again.",
+  kept: (space: string, file: string): string => `"${space}" now means your account's space on this computer. Cotal kept the entry that was added by hand in this file:\n${file}`,
+} as const;
+
 /** What the question says before a space is turned on once more, while nobody knows whether the first time worked. */
 export const ADD_QUESTION = {
   title: (space: string): string => `Turn on ${space} once more?`,

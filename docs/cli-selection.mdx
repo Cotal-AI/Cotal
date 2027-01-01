@@ -1193,6 +1193,11 @@ teardown, cleanup, and liveness pruning do not remove it. A manual or locally st
 same name wins and remains untouched; that discovered name is reported as a collision. Logging out
 removes only the discovered entries owned by that account.
 
+In [Cotal Desktop](computers.mdx#sign-in-to-spaces), a person can let the account's space have the
+name of an entry added by hand. Desktop asks first. It then replaces the entry and keeps a copy of it
+in the registry folder, in a file whose name contains `.aside.`. If that space was the default,
+`cotal use` has to choose one again. No command does this, and an agent can't ask for it.
+
 
 ### Required event planes
 

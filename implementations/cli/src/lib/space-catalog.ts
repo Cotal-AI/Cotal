@@ -2,7 +2,7 @@ import { join, resolve } from "node:path";
 import { isCredentialTransportUrl, resolveAuthProvider, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
 import {
   clearCurrent, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, getCurrent, homeCotalDir,
-  keepPrivateDir, keepSecretFile, meshFile, readMesh, readMeshRegistry, recordMeshes, removeMeshes, userAuthStateDir, withProjectTrustMigration, type MeshEntry,
+  keepMeshAside, keepPrivateDir, keepSecretFile, meshFile, meshRecordDigest, readMesh, readMeshRegistry, recordMeshes, removeMeshes, userAuthStateDir, withProjectTrustMigration, type MeshEntry,
 } from "@cotal-ai/workspace";
 import { checkBundleDocument, type UserBundle } from "../commands/meshes-add.js";
 
@@ -40,6 +40,24 @@ export interface CatalogDiff {
   /** Listed spaces the latest snapshot marks unavailable. A held registration is also `unchanged`. */
   unavailable: string[];
   selectionInvalidated?: string;
+}
+
+/** What a person agreed to: this space of this account gets its name from exactly the entry added by hand that they were shown. */
+export interface NamePermit {
+  readonly space: string;
+  /** The account's owner key, and the space's stable id there. */
+  readonly owner: string;
+  readonly id: string;
+  /** The sha256 of the entry. */
+  readonly entry: string;
+}
+
+/** The one use of a {@link NamePermit}. */
+export interface NameTake extends NamePermit {
+  /** What on this computer still belongs to the entry and where that is saved, asked right before the entry would be replaced. */
+  readonly inTheWay: (entry: MeshEntry) => { readonly said: string; readonly where?: string } | undefined;
+  /** Absent while the list never came to this entry, or the space can't be served now. */
+  outcome?: { readonly kind: "aside"; readonly copy: string } | { readonly kind: "changed" } | { readonly kind: "in-the-way"; readonly said: string; readonly where?: string };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -249,8 +267,8 @@ function mergeDiff(prior: CatalogDiff | undefined, next: CatalogDiff): CatalogDi
  * lock, so no other preparation reads or writes discovered entries while it runs, and it is
  * idempotent: the provider applies a cached snapshot again when an earlier application never
  * finished. An unforced fresh or not-modified result is already applied and writes nothing. */
-export function consumeCatalogResult(result: AuthSpaceCatalogResult, force: boolean): CatalogDiff {
-  return result.state === "updated" || result.state === "failed" || force ? applyResult(result) : emptyDiff();
+export function consumeCatalogResult(result: AuthSpaceCatalogResult, force: boolean, take?: NameTake): CatalogDiff {
+  return result.state === "updated" || result.state === "failed" || force ? applyResult(result, take) : emptyDiff();
 }
 
 /** The same person's registration from an earlier Cotal Cloud address: its owner key is one of this
@@ -259,7 +277,25 @@ function sameCloudOwner(existing: MeshEntry, account: AuthSpaceCatalogAccount, r
   return cloudAliasRegistration(existing, account, row, aliases);
 }
 
-function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
+/** Whether this row gets its name from an entry added by hand. The entry is copied aside before the write that replaces it, so nothing that
+ *  fails on the way loses it. */
+function makesRoom(take: NameTake | undefined, existing: MeshEntry, row: SpaceCatalogSnapshot["spaces"][number], account: AuthSpaceCatalogAccount, diff: CatalogDiff): boolean {
+  if (!take || take.outcome || take.space !== row.slug || take.id !== row.id || take.owner !== account.ownerKey || "unavailable" in row) return false;
+  if (existing.origin !== "manual" || meshRecordDigest(row.slug) !== take.entry) { take.outcome = { kind: "changed" }; return false; }
+  const blocked = take.inTheWay(existing);
+  if (blocked) { take.outcome = { kind: "in-the-way", ...blocked }; return false; }
+  const copy = keepMeshAside(row.slug, take.entry);
+  if (copy === undefined) { take.outcome = { kind: "changed" }; return false; }
+  take.outcome = { kind: "aside", copy };
+  // A command that names no space would start its agents in the account's space from here on, where other people may be.
+  if (getCurrent() === row.slug) {
+    clearCurrent();
+    diff.selectionInvalidated = row.slug;
+  }
+  return true;
+}
+
+function applyResult(result: AuthSpaceCatalogResult, take?: NameTake): CatalogDiff {
   // A usable legacy entry can coexist with a damaged canonical record. Keep that pair out of
   // failure-metadata writes and removals. Catalog rows still refuse it at their keyed read below.
   const { entries: loaded, unusable } = readMeshRegistry();
@@ -304,7 +340,8 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
         diff.unchanged.push(row.slug);
         continue;
       }
-      if (existing && !folded && (existing.origin !== "catalog" || existing.catalogOwner !== result.account.ownerKey)) {
+      if (existing && !folded && (existing.origin !== "catalog" || existing.catalogOwner !== result.account.ownerKey)
+        && !makesRoom(take, existing, row, result.account, diff)) {
         diff.collisions.push(row.slug);
         continue;
       }
@@ -331,7 +368,7 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   return diff;
 }
 
-export async function prepareCatalogTargets(opts: { idpUrl?: string; force?: boolean; sessionDir?: string } = {}): Promise<{ results: AuthSpaceCatalogResult[]; diffs: CatalogDiff[] }> {
+export async function prepareCatalogTargets(opts: { idpUrl?: string; force?: boolean; sessionDir?: string; take?: NameTake } = {}): Promise<{ results: AuthSpaceCatalogResult[]; diffs: CatalogDiff[] }> {
   const provider = resolveAuthProvider();
   if (!provider.prepareSpaceCatalogs)
     throw new Error(`auth provider "${provider.name}" does not support space catalogs`);
@@ -346,7 +383,7 @@ export async function prepareCatalogTargets(opts: { idpUrl?: string; force?: boo
     validate: validateCatalogSnapshot,
     apply: (result) => {
       if (applyToRegistry)
-        applied.set(result.account.ownerKey, mergeDiff(applied.get(result.account.ownerKey), consumeCatalogResult(result, Boolean(opts.force))));
+        applied.set(result.account.ownerKey, mergeDiff(applied.get(result.account.ownerKey), consumeCatalogResult(result, Boolean(opts.force), opts.take)));
     },
   });
   return { results, diffs: results.map((result) => applied.get(result.account.ownerKey) ?? emptyDiff()) };

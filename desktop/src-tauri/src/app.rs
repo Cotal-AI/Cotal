@@ -275,7 +275,7 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
         })
     } else { None };
     // Only the main-window command admits this request. The bridge isn't a public CLI action.
-    let main_window = matches!(&request, DesktopRequest::AgentAppSignOut { .. });
+    let main_window = request.main_window_only();
     // What a bridge has to be given at its start, one that waits doesn't have.
     let own_start = main_window;
     #[cfg(all(windows, feature = "updater-e2e"))]

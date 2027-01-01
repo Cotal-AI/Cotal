@@ -47,6 +47,7 @@
   {"op": "service-disconnect", "space": "acme", "provider": "https://cotal.cloud/api/auth", "reviewed": {"agents": null, "custody": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
   {"op": "manager-start", "space": "acme"},
   {"op": "space-recover", "space": "acme", "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "holder": "https://cotal.cloud/api/auth"},
+  {"op": "space-replace", "space": "acme", "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "id": "catalog-acme", "entry": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
   {"op": "agent-stop", "space": "acme", "lifecycleUid": "uid-writer"},
   {"op": "agent-terminal", "space": "acme", "lifecycleUid": "uid-writer"},
   {"op": "agent-app-install", "name": "claude"},
