@@ -1910,6 +1910,7 @@ export class Manager {
 
   stopHostedAgent(...args: Parameters<SeatStop["stopHostedAgent"]>): Promise<boolean> { return this.seatStopComponent.stopHostedAgent(...args); }
   hostedAgents(...args: Parameters<StatusAndModels["hostedAgents"]>): ReturnType<StatusAndModels["hostedAgents"]> { return this.statusAndModelsComponent.hostedAgents(...args); }
+  hostedEndings(): ReturnType<StatusAndModels["hostedEndings"]> { return this.statusAndModelsComponent.hostedEndings(); }
 
   /** {@link StatusAndModels.hostedConnectors}. */
   hostedConnectors(...args: Parameters<StatusAndModels["hostedConnectors"]>): ReturnType<StatusAndModels["hostedConnectors"]> { return this.statusAndModelsComponent.hostedConnectors(...args); }

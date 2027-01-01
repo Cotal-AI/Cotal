@@ -10,7 +10,7 @@ import { linuxSupervisorPins } from "./manager-host-linux.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
 import { firstStart, managerProgram, named, programCopies } from "./manager-program.js";
 import { abortMoveHold, attachHostedManagerUnit, attachHostedManagerUnits, SEAT_HOLD_UNCONFIRMED, settleAdoptedExit, verifyHostedHandoff } from "./manager-adoption.js";
-import { HostedManagerRefusal, hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedApplications, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
+import { HostedManagerRefusal, hostedAgentInventory, hostedProcesses, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedApplications, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
 import { clearWithdrawal, daemonManagerIntentFile, managerLogin, within, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
 import { SPACE_ACCESS_ACTION_REFUSAL } from "./account-state.js";
@@ -34,6 +34,7 @@ import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
 import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
 import { needsNetworkStop, readHostedAgents, readServeBound, stopHostedAgent } from "./agents.js";
+import { lastLook, ManagerSilent, type StopOrder } from "./agent-stops.js";
 import { lostConnection } from "./lost-connection.js";
 import { brokerUnavailable } from "./broker-reachability.js";
 import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, STALE_MANAGER_CLEANUP } from "./manager-cleanup.js";
@@ -234,16 +235,15 @@ function refreshFailed(l: Live, child: ManagerChild, error: unknown, space: stri
 }
 
 /** Local actions select from the running Manager’s own inventory. The Manager verifies the action. */
-async function selectRunningAgent(local: Live | undefined, lifecycleUid: string) {
+async function selectRunningAgent(local: Live | undefined, lifecycleUid: string, order?: StopOrder) {
   const child = local?.child;
   const instanceId = local?.view.instanceId;
-  const silent = () => new CommandFailure("refused", "TARGET_UNAVAILABLE", "The Manager for this local agent is not answering.");
+  const silent = () => new ManagerSilent("refused", "TARGET_UNAVAILABLE", "The Manager for this local agent is not answering.");
   if (!local || !child || !instanceId || local.stopping) throw silent();
-  const selected = (await readHostedAgents(child, true).catch(() => { throw silent(); })).find(agent => agent.lifecycleUid === lifecycleUid);
-  if (!selected?.id || selected.state !== "running")
-    throw new CommandFailure("refused", "TARGET_NOT_FOUND", "The selected local agent is no longer running.");
-  if (local.child !== child || local.stopping || local.view.instanceId !== instanceId)
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The local Manager changed before the action could start.");
+  const selected = (await readHostedAgents(child, true).catch(() => { throw silent(); })).find(agent => agent.lifecycleUid === lifecycleUid && (!order || Date.parse(agent.startedAt) === Date.parse(order.startedAt)));
+  if (!selected?.id || selected.state !== "running") throw new CommandFailure("refused", "TARGET_NOT_FOUND", "The selected local agent is no longer running.");
+  if (local.child !== child || local.stopping || local.view.instanceId !== instanceId) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The local Manager changed before the action could start.");
+  order?.current();
   return { local, child, instanceId, networkStop: needsNetworkStop(selected, local.view.retained), name: selected.name, terminal: selected.terminal, target: { instanceId, id: selected.id, lifecycleUid, startedAt: selected.startedAt } };
 }
 
@@ -255,18 +255,18 @@ export function hostedAgentActions(home: string, live: ReadonlyMap<string, Live>
       const argv = daemonArgv();
       return { argv: [argv[0]!, argv.at(-1)!, "attach", name, "--on", instanceId, "--space", space] };
     },
-    async stopAgent(space: string, lifecycleUid: string): Promise<void> {
-      const { local, child, target: selected, name, instanceId, networkStop } = await selectRunningAgent(live.get(space), lifecycleUid);
+    async stopAgent(space: string, lifecycleUid: string, order?: StopOrder): Promise<void> {
+      const select = () => selectRunningAgent(live.get(space), lifecycleUid, order), look = order && lastLook(select);
+      const { local, child, target: selected, name, instanceId, networkStop } = await select();
       if (accessUnconfirmed(local)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", SPACE_ACCESS_ACTION_REFUSAL, { native: { code: "SPACE_ACCESS_UNCONFIRMED" } });
-      if (live.get(space) !== local || local.child !== child || local.stopping || local.view.instanceId !== selected.instanceId || held(child) || !childIsLive(child))
-        throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The local Manager changed before Stop was sent.");
+      if (live.get(space) !== local || local.child !== child || local.stopping || local.view.instanceId !== selected.instanceId || held(child) || !childIsLive(child)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The local Manager changed before Stop was sent.");
       // Retained Managers and agents outside local custody use the original route. Never replay an unanswered request.
       if (networkStop) return withIdpSessionDir(home, async () => {
         const target = await resolveControlTarget({ space }, "control-caller-admin", instanceId, { onRefusal: "throw" });
         if (live.get(space) !== local || local.child !== child || local.stopping || held(child) || accessUnconfirmed(local) || local.view.instanceId !== instanceId)
           throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "The local Manager changed before Stop was sent.");
-        const reply = await askManager({ versionSkew: text => text, roster: async () => [] }, space, target.server, "stop", { name, graceful: true }, target.auth, target.auth.bearer ? "owner" : "any", undefined, { instanceId, expectedTarget: { id: selected.id, lifecycleUid } });
-        if (!reply.ok) throw managerFailure(reply, "agent stop", { space, managerInstanceId: instanceId, agent: name });
+        const reply = await askManager({ versionSkew: text => text, roster: async () => [] }, space, target.server, "stop", { name, graceful: true }, target.auth, target.auth.bearer ? "owner" : "any", undefined, { instanceId, expectedTarget: { id: selected.id, lifecycleUid }, ...(look && { journal: look.journal }) });
+        if (!reply.ok) throw look?.found() ?? managerFailure(reply, "agent stop", { space, managerInstanceId: instanceId, agent: name });
         if ((reply.data as { stopped?: boolean } | undefined)?.stopped !== true)
           throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "The Manager did not confirm that it stopped the agent. Check the agent list before trying again.");
       });
@@ -1291,7 +1291,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live, child => closed || generationPending || generationAttempts.has(child)),
     refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),
     agentsLeft: (space: string) => agentsLeftIn(home, space),
-    agents: (cachedOnly = false) => hostedAgentInventory(home, cachedOnly, attachingUnits, live, blockedUnits),
+    agents: (cachedOnly = false) => hostedAgentInventory(home, cachedOnly, attachingUnits, live, blockedUnits), processes: () => hostedProcesses(home, attachingUnits, live, blockedUnits),
     preparedGenerationEvidence: () => preparedEvidence(() => generationPrepared, live, generationCall, generationAttempts),
     generationSeats: () => generationSeats(live, generationCall), appSignOutManagers: () => appSignOutManagers(live.values(), generationCall),
     holdServiceAdmission(owner: string): Promise<void> {

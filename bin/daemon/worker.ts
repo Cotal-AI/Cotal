@@ -23,6 +23,7 @@ import { createAccountReconciler } from "./account-reconcile.js";
 import { SwitchUnknown } from "./space-switch.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
+import { serviceAccountAgents } from "./account-agents.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { logoutConsentRefusal, readDaemonLogoutReview, repairLogoutAccess, runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
@@ -558,7 +559,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   const signIns = createSignInAttempts();
   const managers = createManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers, log);
-  const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
+  const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log, serviceAccountAgents(machineHome, managers, reconciler, log));
   const startedAt = new Date();
   let generation: DaemonStatus["generation"];
   const status = (): DaemonStatus => ({ ...daemonStatusFrame({

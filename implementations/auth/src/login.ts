@@ -857,29 +857,37 @@ export function signedInMachineAccounts(dir: string): AuthSpaceCatalogAccount[] 
   });
 }
 
-type AccountMachineMetadata = { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object; host?: { machine: string; boot: string } };
+type AccountMachineMetadata = { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object; processes?: { completeness: string; items: readonly object[] }; computerAssertion?: { spaces: readonly [] }; stopAcks?: readonly object[]; host?: { machine: string; boot: string } };
 /** The most bytes the account host reads in one registration. */
 const REGISTRATION_MAX_BYTES = 16384;
 
-/** The registration, small enough for the host. What the account can do without goes first: what
- *  shows installations of one machine together, then the message of each Manager start failure,
- *  then those failures, then the Repair answer. */
+/** The registration, small enough for the host. What the account can do without goes first: the end of the
+ *  list of agents, then that list, then what shows installations of one machine together, then the message of
+ *  each Manager start failure, then those failures, then the Repair answer, then the answers to Stop orders. */
 function registrationBody(metadata: AccountMachineMetadata): { body: string; repairOmitted: boolean } {
-  const { host, ...own } = metadata, { managerStartFailures, repair, ...rest } = own;
+  const { processes, ...told } = metadata, { host, ...own } = told, { managerStartFailures, repair, ...rest } = own;
   const brief = managerStartFailures?.map(({ spaceId, code, action }) => ({ spaceId, code, action }));
-  const bodies = [metadata, own, { ...own, managerStartFailures: brief }, { ...rest, repair }, { ...rest, managerStartFailures: brief }, rest].map((value) => JSON.stringify(value));
-  const chosen = bodies.findIndex((body) => Buffer.byteLength(body, "utf8") <= REGISTRATION_MAX_BYTES);
-  if (chosen < 0) throw new Error(`invalid computer registration exceeds ${REGISTRATION_MAX_BYTES} bytes`);
-  return { body: bodies[chosen]!, repairOmitted: repair !== undefined && chosen > 3 };
+  const lists = processes ? [processes, ...[48, 32, 16, 8].filter((count) => count < processes.items.length)
+    .map((count) => ({ completeness: processes.completeness === "partial" ? "partial" : "truncated", items: processes.items.slice(0, count) }))] : [];
+  const choices: Partial<AccountMachineMetadata>[] = [...lists.map((list) => ({ ...told, processes: list })), told, own, { ...own, managerStartFailures: brief }, { ...rest, repair }, { ...rest, managerStartFailures: brief }, rest, { ...rest, stopAcks: undefined }];
+  const chosen = choices.find((choice) => Buffer.byteLength(JSON.stringify(choice), "utf8") <= REGISTRATION_MAX_BYTES);
+  if (!chosen) throw new Error(`invalid computer registration exceeds ${REGISTRATION_MAX_BYTES} bytes`);
+  return { body: JSON.stringify(chosen), repairOmitted: repair !== undefined && chosen.repair === undefined };
 }
 
-/** Call only the account-computer routes on the signed-in provider's origin. */
+/** Asks the host to take this computer's own key. A host that takes one echoes it. */
+const COMPUTER_KEY_HEADER = "cotal-computer-assertion", COMPUTER_KEY_VERSION = "v1", KEY_STATE_HEADER = "cotal-computer-key";
+
+/** Call only the account-computer routes on the signed-in provider's origin. `proof` is a function that signs the request with this
+ *  computer's own key, or `"ask"` in a registration, which asks whether the host takes such a key. `takesKey` is the host's echo,
+ *  and `keyState` is its word about the key that signed. */
 export async function requestAccountMachine(opts: {
   dir: string; idpUrl: string; machineId: string; method: "PUT" | "GET";
   metadata?: AccountMachineMetadata;
   etag?: string; signal?: AbortSignal;
   intent?: { spaceId: string; enabled: boolean; expectedRevision: number };
-}): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number; repairOmitted?: true }> {
+  proof?: "ask" | ((method: "PUT" | "GET", url: string) => Promise<string>);
+}): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number; repairOmitted?: true; takesKey?: true; keyState?: string }> {
   const idp = normalizeIdpUrl(opts.idpUrl);
   if (!/^[0-9a-f-]{36}$/.test(opts.machineId)) throw new Error("invalid computer identity");
   const session = requireIdpSession(opts.dir, idp);
@@ -890,7 +898,11 @@ export async function requestAccountMachine(opts: {
   const headers: Record<string, string> = { authorization: `Bearer ${session.token}` };
   if (opts.etag) headers["if-none-match"] = opts.etag;
   if (opts.method === "PUT") headers["content-type"] = "application/json";
-  const registration = opts.method === "PUT" && !opts.intent ? registrationBody(opts.metadata!) : undefined;
+  const { proof } = opts, proves = typeof proof === "function";
+  // An empty list asks for nothing besides the key.
+  const registration = opts.method === "PUT" && !opts.intent ? registrationBody({ ...opts.metadata!, ...(proves ? { computerAssertion: { spaces: [] } } : {}) }) : undefined;
+  if (registration && proof) headers[COMPUTER_KEY_HEADER] = COMPUTER_KEY_VERSION;
+  if (proves) headers.dpop = await proof(opts.method, url);
   const body = opts.intent ? JSON.stringify({ enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision }) : registration?.body;
   const response = await idpFetch(url, { method: opts.method, headers, redirect: "manual", ...(opts.method === "PUT" ? { body } : {}) }, opts.signal);
   const etag = response.headers.get("etag");
@@ -898,7 +910,8 @@ export async function requestAccountMachine(opts: {
   const errorBody = !response.ok && (response.status === 401 || response.status === 403 || response.status === 404)
     ? await readAccountRefusal(response) : undefined;
   const retryAfterMs = response.status === 429 ? accountRetryAfterHeader(response.headers.get("retry-after")) : undefined;
-  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), ...(registration?.repairOmitted ? { repairOmitted: true } : {}) };
+  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), ...(registration?.repairOmitted ? { repairOmitted: true } : {}),
+    ...(registration && proof && response.headers.get(COMPUTER_KEY_HEADER) === COMPUTER_KEY_VERSION ? { takesKey: true, ...(proves ? { keyState: response.headers.get(KEY_STATE_HEADER) ?? undefined } : {}) } : {}) };
 }
 
 /** The account's server refused a question or a sample for somebody who is looking at this computer. */

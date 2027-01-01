@@ -8,6 +8,7 @@ import { daemonCommandCopy } from "./guidance.js";
 import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountReadFailure, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, accountSpaceUnchanged, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason, type AccountRead, type AccountReadFailure } from "./account-retry.js";
 import { IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, SavedAccountsUnreadableError, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
 import type { SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
+import type { AccountAgents, KeyUse } from "./account-agents.js";
 import { accountComputerId, accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import { computerRecordProblem, setComputerRecordAside } from "./computer-record.js";
@@ -18,7 +19,7 @@ import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 import { askAccount, changedSince, SwitchKept, type SwitchOn } from "./space-switch.js";
 
 const ACCOUNT_POLL_MS = 5_000;
-type AccountContext = { state: AccountComputerStatus; recordError?: string; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead; watch?: boolean };
+type AccountContext = { state: AccountComputerStatus; recordError?: string; keyUse: KeyUse; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead; watch?: boolean };
 
 function readSignedOutIdp(home: string): string | undefined {
   const file = join(home, "daemon", "signed-out-account.json");
@@ -175,10 +176,10 @@ function accountContext(context: AccountContext | undefined, read: () => string,
 }
 
 function freshAccountContext(state: AccountComputerStatus, recordError?: string): AccountContext {
-  return { state, recordError, lastHeartbeat: 0, abort: new AbortController(), failures: 0, retryAt: 0 };
+  return { state, recordError, keyUse: {}, lastHeartbeat: 0, abort: new AbortController(), failures: 0, retryAt: 0 };
 }
 
-function accountPollCopy(reconciler: ReturnType<typeof createAccountReconciler>, contexts: ReadonlyMap<string, AccountContext>, log: (line: string) => void) {
+function accountPollCopy(reconciler: ReturnType<typeof createAccountReconciler>, contexts: ReadonlyMap<string, AccountContext>, log: (line: string) => void, agents?: AccountAgents) {
   const noteCloud = (context: AccountContext, next: string) => {
     if (context.logged === next) return;
     context.logged = next;
@@ -206,6 +207,7 @@ function accountPollCopy(reconciler: ReturnType<typeof createAccountReconciler>,
   };
   const requireSignIn = (context: AccountContext, reason?: "computer-removed") => {
     const { logged, ...shown } = accountSignInRequired(reason);
+    if (reason === "computer-removed") agents?.forget(context.keyUse);
     delete context.state.reason;
     delete context.state.cloud;
     Object.assign(context.state, shown);
@@ -315,8 +317,9 @@ function pollEnded(context: AccountContext, reconciler: ReturnType<typeof create
 }
 
 /** Poll account intent without interpreting transport failure as an empty desired set. `repair`
- *  answers Cloud's repair requests from each account's spaces document, in that account's heartbeat. */
-export function createAccountComputer(home: string, version: string, reconciler: ReturnType<typeof createAccountReconciler>, onChange?: () => void, repair?: CloudRepair, observe?: ObserveWrite, log: (line: string) => void = () => {}) {
+ *  answers Cloud's repair requests from each account's spaces document, in that account's heartbeat. `agents` is what the
+ *  account sees of this computer's agents. */
+export function createAccountComputer(home: string, version: string, reconciler: ReturnType<typeof createAccountReconciler>, onChange?: () => void, repair?: CloudRepair, observe?: ObserveWrite, log: (line: string) => void = () => {}, agents?: AccountAgents) {
   const notify = () => { try { onChange?.(); } catch {} };
   let vitals: ComputerVitals | undefined;
   let vitalsError: string | undefined;
@@ -344,7 +347,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   let timer: ReturnType<typeof setTimeout> | undefined;
   let work: Promise<void> | undefined;
   const abort = new AbortController();
-  const { noteCloud, retried, beginRetry, finishRetry, requireSignIn } = accountPollCopy(reconciler, contexts, log);
+  const { noteCloud, retried, beginRetry, finishRetry, requireSignIn } = accountPollCopy(reconciler, contexts, log, agents);
   const tick = async (scheduled = false) => {
     if (paused || stopped || signInFileChanges) return;
     void sample();
@@ -369,7 +372,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       const now = Date.now();
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
       const hooks = { beginRetry, finishRetry, requireSignIn, log };
-      context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { pollEnded(context, reconciler, account.ownerKey, polled.transient); if (!polled.transient && !paused && !stopped) watches.follow(context); }).catch((error: unknown) => {
+      context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair, agents).then((polled) => { pollEnded(context, reconciler, account.ownerKey, polled.transient); if (!polled.transient && !paused && !stopped) watches.follow(context); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted || saved.threw(error)) return;
         // An unreadable list of spaces is not the host's refusal: its answer stands. So does a sign-in the host asked for meanwhile.
         if (isMeshRegistryError(error)) { if (context.reading?.status !== undefined && context.state.mode !== "sign-in-required") { finishRetry(context); delete context.state.message; reconciler.accountHealth(account.ownerKey, true); } context.retryAt = 0; noteCloud(context, `can't apply its spaces: ${oneLine(error.message)}`); return; }
@@ -421,9 +424,9 @@ export function createAccountComputer(home: string, version: string, reconciler:
   return {
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
     async start() { run(); await work; await Promise.all([...tasks]); await reconciler.settled(); if (!vitals && !vitalsError) void sample(); }, intent,
-    async pause() { paused = true; clearTimeout(timer); await watches.stop(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
+    async pause() { paused = true; agents?.pause(); clearTimeout(timer); await watches.stop(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
     retainStopBusy: () => work !== undefined || tasks.size !== 0 || reconciler.queue.busy(),
-    resume() { paused = false; run(); },
+    resume() { paused = false; agents?.resume(); run(); },
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
     vitals: () => vitals,
     repairScope: (key: string) => accountScope(contexts, reconciler, key),
@@ -470,6 +473,6 @@ export function createAccountComputer(home: string, version: string, reconciler:
       if (timer) clearTimeout(timer); state = signedOutState(); notify(); run();
     },
     status: () => computerStatus(state, contexts, reconciler, saved.unread()),
-    async close() { stopped = true; if (timer) clearTimeout(timer); await watches.stop(); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
+    async close() { stopped = true; agents?.pause(); if (timer) clearTimeout(timer); await watches.stop(); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
   };
 }

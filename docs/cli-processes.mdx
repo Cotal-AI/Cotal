@@ -1207,6 +1207,20 @@ probe alone does not report a startup failure for a running Manager. After a dae
 only saved refusals with a recognized code can supply a report before another attempt. An empty
 list clears previous failures. A missing field means the failure state is unknown. Neither an
 empty nor an absent list means that every Manager is running.
+A host can take a key of this computer. When it says so, the daemon makes one for the account in the
+account's protected record folder. The private half never leaves the computer. A heartbeat signed
+with that key can carry `processes`, the agents of the account's Managers here: the catalog space ID,
+the agent's lifecycle ID, its name, when it started, whether it runs, and when and why it ended where
+that is known. It has no folder, model, command or chat. At most 32 agents of one space and 64 in all
+are listed. `completeness` is `truncated` when there are more, and `partial` when a Manager did not
+answer or still takes running agents back. Signing out keeps the key, and removing the computer from
+the account deletes it. With any other host the heartbeat stays as it is without a key. Cotal Cloud
+does not show these agents yet.
+Such a host can also ask for the end of one of these agents. The order names one start of one agent in
+one of the account's spaces. It has a fixed time and runs at most once, over the same route as Stop
+in the desktop app. The heartbeat's `stopAcks` answers with `stopped`, `not-found`,
+`manager-not-running`, `refused`, or `not-confirmed` when the daemon cannot know whether the agent
+was stopped. A host cannot start or wake an agent this way. Cotal Cloud does not offer this yet.
 The heartbeat includes `vitals`: its sampling time, logical CPU count, CPU utilisation over a
 short observation interval, memory bytes, home-volume capacity and the free bytes this account
 can write, and system uptime.

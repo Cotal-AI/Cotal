@@ -12,7 +12,7 @@ import { safeDiagnostic } from "./manager-unit-log.js";
 import { daemonManagerRoot } from "./manager-root.js";
 import { existsSync, rmSync } from "node:fs";
 import type { DaemonPaths } from "./endpoint.js";
-import { HOSTED_AGENT_INVENTORY_BYTES, readHostedAgents, readHostedConnectors } from "./agents.js";
+import { HOSTED_AGENT_INVENTORY_BYTES, readHostedAgents, readHostedConnectors, readHostedProcesses } from "./agents.js";
 import { verifyHostedHandoff } from "./manager-adoption.js";
 import { HostedWorkflowsActive, type hostedManagerChildren } from "./manager-children.js";
 import type { GenerationRetries } from "./generation-retry.js";
@@ -21,6 +21,7 @@ import type { Live } from "./manager.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
 import { ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import type { LocalProcesses } from "./process-report.js";
 import type { HostedAgents, HostedManager } from "./protocol.js";
 
 export class HostedManagerRefusal extends Error {
@@ -209,6 +210,21 @@ export async function hostedAgentInventory(home: string, cachedOnly: boolean, at
   }));
   for (const space of blockedUnits.keys()) if (!observations.some(row => row.space === space)) observations.push({ space, observedAt: new Date().toISOString(), state: "unreadable", message: "Could not verify the retained Manager for this space." });
   return limitAgentInventory(observations);
+}
+
+/** What every hosted Manager runs and what ended there, for the accounts of this computer. Undefined while the service still
+ *  takes its Managers back. */
+export async function hostedProcesses(home: string, attachingUnits: Promise<void> | undefined, live: ReadonlyMap<string, Live>, blockedUnits: ReadonlyMap<string, string>): Promise<LocalProcesses[] | undefined> {
+  if (attachingUnits) return undefined;
+  const rows = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async (l): Promise<LocalProcesses> => {
+    const { child, view: { space } } = l;
+    if (!blockedUnits.has(space) && refusedWithoutHost(home, l)) return { space, agents: [] };
+    if (!child || (l.starting !== undefined && l.view.state !== "answering")) return { space };
+    const read = await readHostedProcesses(child).catch(() => undefined);
+    return read && l.child === child && !l.stopping ? { space, ...read } : { space };
+  }));
+  for (const space of blockedUnits.keys()) if (!rows.some(row => row.space === space)) rows.push({ space });
+  return rows;
 }
 
 export async function preparedEvidence(generationPrepared: () => boolean, live: ReadonlyMap<string, Live>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"], generationAttempts: ReadonlyMap<ManagerChild, string>): Promise<{ prepared: boolean; managers: { space: string; seats: number; fenced: boolean }[] }> {
