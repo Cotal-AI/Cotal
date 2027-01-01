@@ -1,5 +1,5 @@
 /** D10 broker-floor gate proofs: version parsing, floor comparison, and loud refusals. */
-import { meetsBrokerFloor, parseServerVersion, requireBrokerFloor } from "../src/broker-floor.js";
+import { brokerAckSubjects, meetsBrokerFloor, parseServerVersion, requireBrokerFloor } from "../src/broker-floor.js";
 
 let pass = 0;
 const ok = (name: string, cond: boolean, extra?: unknown) => {
@@ -27,6 +27,11 @@ ok("3.0.0 meets floor", meetsBrokerFloor("3.0.0"));
 ok("2.11.9 below floor", !meetsBrokerFloor("2.11.9"));
 ok("1.99.0 below floor", !meetsBrokerFloor("1.99.0"));
 ok("unparseable below floor", !meetsBrokerFloor("nightly"));
+
+for (const [version, want] of [
+  ["2.12.0", "default"], ["2.15.9", "default"], ["2.16.0-RC.1", "setting"], ["2.16.0-dev", "setting"], ["2.16.4", "setting"],
+  ["2.17.0", "unavailable"], ["3.0.0", "unavailable"], ["nightly", null],
+] as const) ok(`acknowledgement subjects of ${version}: ${want}`, brokerAckSubjects(version) === want);
 
 requireBrokerFloor({ info: { version: "2.12.0" } });
 ok("gate passes at the floor", true);

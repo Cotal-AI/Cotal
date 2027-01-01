@@ -380,7 +380,7 @@ emitted again as an `error`.
 ## Native transport liveness
 
 `CotalEndpoint` accepts `transportPingIntervalMs` and `transportMaxPingOut` together
-as positive safe integers. Omission uses a 10-second interval and two outstanding pings. Connector seats and CLI endpoints use these defaults, including loopback proxy connections. A silent link normally disconnects within about 30 seconds, subject to scheduling. The delivery daemon retains its 2.5-second override. Native PING/PONG uses the
+as positive safe integers. Omission uses a 10-second interval and two outstanding pings. Connector seats and CLI endpoints use these defaults, including loopback proxy connections. A silent link normally disconnects within about 30 seconds, subject to scheduling. The broker drops its side of one after about a minute, with the [configuration Cotal writes](config-reference.mdx#generated-broker-config). The delivery daemon retains its 2.5-second override. Native PING/PONG uses the
 resident socket without another authenticated probe connection. A stale connection
 emits a transport disconnect before reconnect attempts. The
 [delivery daemon's connection handling](delivery-daemon.mdx#where-it-runs) explains how
