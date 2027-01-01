@@ -7256,7 +7256,7 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "if (on === undefined && describeUnanswered(reply)) throw unansweredClassL",
+      "anchor": "if (on === undefined && describeUnanswered(reply)) throw await unanswered",
       "class": "non-render/control",
       "rationale": "Spawn control flow: tests whether an unpinned launch drew no answer; the spawn reply is tainted only through the local `mesh` registry target used to release a held name; no peer presence is rendered."
     },
