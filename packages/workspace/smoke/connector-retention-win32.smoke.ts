@@ -33,7 +33,7 @@ try {
   process.env.XDG_CONFIG_HOME = join(root, "config");
   Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), { value: Object.freeze({ logicalEntry: entry, loadedEntry: entry }) });
 
-  let unreadable: "boot" | "start" | undefined;
+  let unreadable: "boot" | "start" | "list" | undefined, listed = [process.pid];
   let writable: string | undefined;
   if (!native) {
     // Keep the installed workspace entry points, locks, copies, and child process real on Linux.
@@ -51,7 +51,11 @@ try {
         },
         userSid: () => "self",
         securityInfo: (path: string) => ({ owner: "self", directory: true, reparse: false, dacl: path === writable ? [{ sid: "S-1-5-32-545", type: 0, flags: 0, mask: 2 }] : [] }),
-        processes() { return []; }, processTree() {}, accountPath() {}, systemId() {}, scheduledTask() {}, accounting() {}, drain() {}, launch() {}, rootExit() {}, jobProcesses() {}, inJob() {}, terminate() {},
+        processes: () => {
+          if (unreadable === "list") throw new Error("unreadable list");
+          return listed.map((pid) => ({ pid, parent: 0, name: "node.exe" }));
+        },
+        processTree() {}, accountPath() {}, systemId() {}, scheduledTask() {}, accounting() {}, drain() {}, launch() {}, rootExit() {}, jobProcesses() {}, inJob() {}, terminate() {},
       };
     };
     Object.defineProperty(process, "platform", { value: "win32" });
@@ -67,6 +71,7 @@ try {
   try {
     await once(child, "spawn");
     const pid = child.pid!;
+    listed = [process.pid, pid];
     await cell("a fresh Windows process pins the previous connector selection before reconciliation", () => {
       const previousConfig = process.env.XDG_CONFIG_HOME!;
       process.env.XDG_CONFIG_HOME = join(root, "previous-pin");
@@ -158,27 +163,25 @@ try {
       await mutate();
       assert.equal(existsSync(selected), false);
     });
-    await cell("W2 known PID reuse and a known different boot permit prune", async () => {
-      for (const field of ["start", "boot"] as const) {
+    await cell("W2 known PID reuse and a process that Windows doesn't list permit prune", async () => {
+      for (const field of ["start", "pid"] as const) {
         const selected = seed();
         const { record, path } = await reserve(field, selected);
-        record.custody[field] = String(BigInt(record.custody[field]) - 1n);
+        if (field === "pid") record.custody.pid = 2147483647;
+        else record.custody.start = String(BigInt(record.custody.start) - 1n);
         writeFileSync(path, JSON.stringify(record));
         await mutate();
         assert.equal(existsSync(selected), false, field);
       }
     });
-    await cell("W3 missing custody and unreadable process or boot keep the root", async () => {
-      for (const missing of native ? ["record", "pid"] : ["record", "start", "boot"]) {
+    await cell("W3 missing custody, another boot number and an unreadable list, process or boot keep the root", async () => {
+      for (const missing of native ? ["record", "other boot"] : ["record", "other boot", "start", "list", "boot"]) {
         const selected = seed();
         const { record, path, hold } = await reserve(String(missing), selected);
         if (missing === "record") delete record.custody.boot;
-        else if (missing === "pid") record.custody.pid = 2147483647;
-        else {
-          unreadable = missing as "start" | "boot";
-          const other = missing === "start" ? "boot" : "start";
-          record.custody[other] = String(BigInt(record.custody[other]) - 1n);
-        }
+        else record.custody.boot = String(BigInt(record.custody.boot) - 1n);
+        // "start": Windows lists the process, and it can't be opened.
+        if (missing === "start" || missing === "list" || missing === "boot") unreadable = missing;
         writeFileSync(path, JSON.stringify(record));
         try { await mutate(); assert.equal(contents(selected), "original", String(missing)); }
         finally { unreadable = undefined; hold.ended(); }
