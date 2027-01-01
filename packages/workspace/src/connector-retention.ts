@@ -10,6 +10,7 @@ import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync, installationWr
 import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
 import { comparePeerVersions } from "./import-diagnosis.js";
 import { connectorProcessHolds } from "./connector-process-holds.js";
+import { seedFolderReason } from "./connector-seed-folder.js";
 import { connectorSetKey, legacyRetentionEntryKey, retentionEntryKey, retentionKey, windowsRetentionKey } from "./connector-set-key.js";
 import { formatBytes, olderSetsSummary, recordSetSizes, setBytes } from "./connector-set-sizes.js";
 import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected-records.js";
@@ -132,7 +133,8 @@ function durableSetReason(id: NonNullable<ReturnType<typeof identity>>, path: st
 
 function connectorWriterReason(config: string): string | undefined {
   ownedDirectory(config);
-  if (lstatSync(join(config, "seed"), { throwIfNoEntry: false })) ownedDirectory(join(config, "seed"));
+  const open = seedFolderReason(join(config, "seed"), ownedDirectory); // Right only after the line above: `config` is private.
+  if (open) return open;
   for (const file of [".extensions-promotion.json", ".extensions.lock.npm-child", "seed/reconcile.cursor.json", "seed/reconcile.child.json", "seed/reconcile.recovery.json"]) {
     if (lstatSync(join(config, file), { throwIfNoEntry: false })) return "connector writes or recovery are unfinished";
   }
