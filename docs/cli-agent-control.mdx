@@ -560,7 +560,10 @@ session. The connection it opens expires with the session grant.
 
 Terminal bytes stream over the mesh; the manager's own HTTP/WS face serves the console. That endpoint binds
 **loopback by default**, so nothing is exposed by accident; `cotal up --host <addr>` passes its bind
-address down, which is what lets you reach the browser console (`cotal console`) for an agent whose manager runs on another machine.
+address down, which is what lets you reach the browser console for an agent whose manager runs on another machine.
+Its terminal panes connect to the broker's websocket at the host you opened the page at. From another
+computer the terminal text crosses the network unencrypted in both directions, so use it only on a
+network you trust.
 `attach` does not use that face: it redeems a signed mesh session grant over the broker instead (see above), so it reaches a
 remote manager regardless of the bind address. A
 bare `cotal supervise` and an embedded manager stay machine-local. Set it directly with
