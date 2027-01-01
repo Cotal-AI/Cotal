@@ -32,6 +32,18 @@ export function meetsBrokerFloor(version: string): boolean {
   return p.minor >= BROKER_FLOOR.minor;
 }
 
+/** How a broker of this version keeps the acknowledgement and flow-control subjects that Cotal's
+ *  credentials allow, `$JS.ACK.<stream>.<consumer>…`. `default`: it uses them. `setting`: nats-server
+ *  2.16 puts the domain and the account in front by default, and its configuration has to turn that
+ *  off. `unavailable`: NATS removes that setting in 2.17, and the broker refuses every acknowledgement.
+ *  Null when the version cannot be read. */
+export function brokerAckSubjects(version: string): "default" | "setting" | "unavailable" | null {
+  const p = parseServerVersion(version);
+  if (!p) return null;
+  if (p.major !== 2) return p.major > 2 ? "unavailable" : "default";
+  return p.minor < 16 ? "default" : p.minor === 16 ? "setting" : "unavailable";
+}
+
 /** Startup gate: throw (loud, fail-closed) unless the connected broker meets the floor.
  *  Call before creating or serving any control-surface resource. A missing/unparseable
  *  version is a refusal, not a pass — no fallbacks. */

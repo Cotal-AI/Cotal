@@ -138,6 +138,17 @@ export async function resolve(specifier, context, next) {
   assert.ok(isCommandFailure(old) && old.code === "DEPENDENCY_UNAVAILABLE" && old.message === `the nats-server on PATH at ${onPath} reports version 2.10.0, and this stack needs nats-server 2.12 or newer; nothing was started`, "a protected PATH one below the version floor is still refused for its version");
   assert.deepEqual(ran(), ["path"], "after only it ran");
 
+  // From 2.17 on a broker no longer has the setting that keeps the acknowledgement subjects Cotal uses.
+  for (const version of ["2.17.0", "3.0.0"]) {
+    stand(onPath, "path", version);
+    const newer = await refusal(resolveNatsServer());
+    assert.ok(isCommandFailure(newer) && newer.outcome === "refused" && newer.code === "DEPENDENCY_UNAVAILABLE" && newer.message === `the nats-server on PATH at ${onPath} reports version ${version}, which is newer than this release of Cotal supports: agents could not confirm the messages they receive; nothing was started`, `${version} on PATH is refused, saying what would not work`);
+    assert.equal(isCommandFailure(newer) ? newer.remedy : undefined, `update Cotal, or take ${onPath} off PATH so cotal uses its bundled nats-server`, "with both ways out");
+  }
+  stand(onPath, "path", "2.16.0");
+  assert.equal((await resolveNatsServer()).path, onPath, "2.16.0 on PATH is used");
+  ran();
+
   // A start renders the broker configuration for the version it reads, so one it cannot read refuses
   // before anything is rendered or started. Running out of open files for the `--version` run is
   // reached for real by the fewfiles cell of `pnpm smoke:stack-settle:live`.

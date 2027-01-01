@@ -1970,4 +1970,7 @@ export class CotalEndpoint extends EventEmitter {
   } | undefined {
     return this.presence.presenceWriteFailure();
   }
+
+  /** See {@link EndpointConnection.acknowledgementRefusal}. */
+  acknowledgementRefusal(): string | undefined { return this.connection.acknowledgementRefusal(); }
 }

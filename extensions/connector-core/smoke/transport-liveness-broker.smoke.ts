@@ -1170,6 +1170,57 @@ try {
     backedOff && sent === "sent" && took < 5_000,
     { backedOff, sent, took, retryAttempt: boEp.reconnection.retryAttempt },
   );
+
+  // nats-server 2.16 puts the domain and the account in front of an acknowledgement subject, and Cotal's
+  // credentials allow the shorter form. This broker refuses the longer one in the same way.
+  const longPort = await pickFreePort();
+  const longServers = `nats://127.0.0.1:${longPort}`;
+  assertEphemeralBroker(longServers);
+  const longConfig = join(dir, "acks.conf");
+  writeFileSync(longConfig, `port: ${longPort}\njetstream { store_dir: "${join(dir, "acks-js")}" }\nno_auth_user: lab\n` +
+    `authorization { users: [{ user: lab, password: lab, permissions: { subscribe: ">", publish: { allow: ">", deny: ["$JS.ACK.*.*.*.*.*.*.*.*.>", "$JS.ACK.OTHER.>"] } } }] }\n`);
+  let longBroker = startBroker(longConfig);
+  releases.push(teardownOnSignal(longBroker, dir));
+  for (let i = 0; i < 80; i++) { if (await isReachable(longServers)) break; await sleep(50); }
+  const longCfg: AgentConfig = { ...cfg, space: `transport-acks-${longPort}`, name: "ack-agent", servers: longServers };
+  const longAgent = new MeshAgent(longCfg);
+  try {
+    await setupSpaceStreams({ servers: longServers, space: longCfg.space });
+    await longAgent.start(100);
+    await longAgent.waitUntilConnected();
+    const refusals: string[] = [];
+    longAgent.ep.on("error", (error: Error) => { refusals.push(error.message); });
+    const { nc } = (longAgent.ep as unknown as { conn: { nc: { publish(subject: string): void } } }).conn;
+    nc.publish("$JS.ACK.OTHER.reader.1.7.7.1.0");
+    check(
+      "another refused acknowledgement is an ordinary permission error and leaves the session ready",
+      await until(() => refusals.some((line) => line.includes("$JS.ACK.OTHER"))) && longAgent.connectionState === "ready" && longAgent.connectionIssue === undefined,
+      { refusals, state: longAgent.connectionState, issue: longAgent.connectionIssue },
+    );
+    for (const seq of [7, 8, 9]) nc.publish(`$JS.ACK._.ACCOUNT.CHAT_lab.reader.1.${seq}.${seq}.1.0`);
+    nc.publish("$JS.ACK.OTHER.reader.1.8.8.1.0");
+    const line = "add `feature_flags { js_ack_fc_v2: false }` to its configuration";
+    check(
+      "a broker that refuses the longer acknowledgements degrades the session and names the line to add, once",
+      await until(() => refusals.filter((entry) => entry.includes("$JS.ACK.OTHER")).length === 2) && longAgent.connectionState === "degraded" &&
+        longAgent.connectionIssue?.includes(line) === true && refusals.filter((entry) => entry.includes(line)).length === 1,
+      { refusals, state: longAgent.connectionState, issue: longAgent.connectionIssue },
+    );
+    longBroker.kill("SIGKILL");
+    await awaitExit(longBroker);
+    await until(() => !longAgent.transportConnected);
+    longBroker = startBroker(longConfig);
+    releases.push(teardownOnSignal(longBroker, dir));
+    check(
+      "the session is ready again once its connection came back",
+      await until(() => longAgent.transportConnected && longAgent.connectionState === "ready", 30_000) && longAgent.connectionIssue === undefined,
+      { state: longAgent.connectionState, issue: longAgent.connectionIssue },
+    );
+  } finally {
+    await longAgent.stop().catch(() => {});
+    longBroker.kill("SIGKILL");
+    await awaitExit(longBroker);
+  }
 } finally {
   await jsClient?.close().catch(() => {});
   await jsServer?.close().catch(() => {});
@@ -1192,7 +1243,7 @@ try {
   for (const release of releases) release();
 }
 
-const EXPECTED_CELLS = 57;
+const EXPECTED_CELLS = 60;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);

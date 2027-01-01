@@ -505,7 +505,8 @@ export function cotalToolSpecs(
         "that keeps committing fresh arrivals while its oldest deliveries never come off reports " +
         "`stalled` rather than `ready`. `degraded` is bound while the transport is down or two or more " +
         "consecutive presence writes have failed. A live core NATS connection does not prove JetStream " +
-        "accepts writes; `connectionIssue` names the observed write failure. Exhausted channel drop tracking also reports " +
+        "accepts writes; `connectionIssue` names the observed write failure. A broker that refuses message acknowledgements because of its " +
+        "version also reports `degraded`: it delivers the same messages again, and `connectionIssue` names what to change. Exhausted channel drop tracking also reports " +
         "`degraded`, with `channelDeliveryIssue` naming the session-local suppression and mention pull fallback. " +
         "`connecting` is a live transport whose Cotal bind has not " +
         "finished. `disconnected` is neither. `stopped` means this session was shut down " +
