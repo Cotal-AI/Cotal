@@ -291,6 +291,12 @@ go on 30 seconds after the broker is back. Deadlines go on in the meantime. A pa
 wait or a turn whose deadline passed ends by its deadline, and a turn whose agent has used up its
 `wallClock` permit is not submitted any more.
 
+A manager that has just restarted takes its running agents back one after the other. A turn or a question
+for an agent that it has not taken back yet waits and is submitted again. A turn waits there for at most
+the length of its deadline and then fails with the catchable L4003. A run that ends in that time asks for
+about two minutes to have its agents ended. An agent that the sign-in service no longer accepts is not
+waited for.
+
 For every effect kind, the host reads the run's journal before it hands the effect to its handler,
 and reads it again after the handler records a binding, to check that the binding landed. A
 NATS client timeout on either read is retried the same way: with bounded backoff, six unanswered

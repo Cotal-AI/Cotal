@@ -196,7 +196,8 @@ function assertBoundIncarnation(env: EndpointRequest, identity: EpServeIdentity)
 
 /** §13.3 target currency at the pre-effect seam, for EVERY body-targeted request (call or
  *  cast; a cast has effects too). Fail-closed: no resolver seam means targeted modes are
- *  REFUSED (`unavailable`), never dispatched unchecked; a resolver failure is `unavailable`;
+ *  REFUSED (`unavailable`), never dispatched unchecked; a resolver failure is `unavailable`,
+ *  in the resolver's own words when it raises that refusal itself;
  *  a missing/superseded mapping, a UID mismatch, or a pinned `mappingRevision` mismatch is
  *  `expired` (§13.3). A missing mapping is also {@link EP_TARGET_UNMAPPED}, because the
  *  resolver may know only this instance's targets and a sibling may host this one. */
@@ -209,6 +210,7 @@ async function assertTargetCurrent(env: EndpointRequest, resolve: EpTargetResolv
   try {
     mapping = await resolve({ owner: t.owner, actor: t.actor });
   } catch (err) {
+    if (err instanceof EpEnvelopeError && err.code === "unavailable") throw err;
     throw new EpEnvelopeError("unavailable", `the trusted target resolver failed; refusing the targeted request (SPEC 13.9): ${(err as Error)?.message ?? String(err)}`);
   }
   if (mapping === undefined)

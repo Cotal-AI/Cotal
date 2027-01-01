@@ -240,7 +240,8 @@ export class TurnAsk {
       const served = (landed: boolean): ServedStep => ({
         nc: this.deps.nc(), own: this.binding.instanceId, host, signal: ctx.signal, now: () => this.now(),
         accepted: async () => landed ? undefined : readGoalStatus(await this.actionCtx(), ref),
-        ...(participant && !landed ? { until: submissionDeadline!, retryUnavailable: true } : {}),
+        // An ordinary turn gets its deadline from the acceptance, so here its length only ends the asking.
+        ...(landed ? {} : participant ? { until: submissionDeadline!, retryUnavailable: true } : { refusedUntil: this.now() + deadlineMs }),
       });
       const submit = (service: ResolvedService, landed = false): Promise<EpAttributedReply> =>
         whenServed(async (limitMs) => {

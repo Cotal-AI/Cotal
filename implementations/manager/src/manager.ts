@@ -616,7 +616,10 @@ export class Manager {
       if (participant) return { lifecycleUid: participant.uid, mappingRevision: 0 };
     }
     const failed = this.seatStopComponent.failedExplicitStop(t.owner, t.actor);
-    return failed && { lifecycleUid: failed.lifecycleUid, mappingRevision: 0 };
+    if (failed) return { lifecycleUid: failed.lifecycleUid, mappingRevision: 0 };
+    if (this.preservationComponent.takingBack(t))
+      throw new EpEnvelopeError("unavailable", `the manager is still taking over ${t.actor}`, undefined, "not-executed");
+    return undefined;
   }
   protected readonly retirement = new Retirement(this.config, retirementDeps(this), this.startState);
   private readonly lease = new LeaseKeeper(this.config, leaseKeeperDeps(this), this.startState);

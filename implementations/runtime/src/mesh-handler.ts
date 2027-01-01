@@ -695,13 +695,16 @@ export class MeshHandler {
       // incarnation, and an incarnation the mapping no longer names is not running).
       if (reply.reply.ok) return;
       const code = reply.reply.error.code;
-      const unrun = replyRefusedBeforeEffect(reply.reply.error);
+      // A Manager that is still taking over the agent ran nothing either, and is asked again in a moment.
+      const waiting = code === "unavailable" && reply.reply.error.outcome === "not-executed";
+      const unrun = waiting || replyRefusedBeforeEffect(reply.reply.error);
       if (!unrun && code !== "not-found" && code !== "expired")
         throw new Error(`the spawn's agent could not be despawned: ${reply.reply.error.message}`);
       if (!unrun && (allocator === undefined || reply.responder.instanceId === allocator)) return;
       if (attempt === MANAGER_ROUTE_ATTEMPTS)
         throw new Error(`the spawn goal "${goalId}" was allocated by manager instance ${allocator ?? "(unrecorded)"}, but none of ${attempt + 1} despawns was answered by it, and neither another manager's miss nor a refusal that ran nothing means it is gone; the discharge stays open to retry`);
       this.managerServices.delete("despawn");
+      if (waiting) await delay(GOAL_POLL_MS);
     }
   }
 
