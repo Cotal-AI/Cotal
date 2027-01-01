@@ -2248,6 +2248,27 @@ for (const installed of ["0.13.2", "0.13.3"]) {
   }
 }
 
+// The finishing step runs in the new version, which prints its own lines. When it hangs, the update still says that it goes on.
+for (const failsOnce of [false, true]) {
+  let calls = 0;
+  const fixture = updateRuntime({
+    npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global" }),
+    spawn: () => ({ status: failsOnce && ++calls === 1 ? 1 : 0 }),
+  });
+  fixture.rt.stillWorkingEveryMs = 20;
+  const spawnGlobal = fixture.rt.spawnGlobal;
+  fixture.rt.spawnGlobal = async (...args) => {
+    if (args[1] === "reconcile") await new Promise(done => setTimeout(done, 120));
+    return spawnGlobal(...args);
+  };
+  await executeUpdate(true, fixture.rt);
+  const steps = fixture.events.map((event, at) => ({ event, at }));
+  const said = steps.filter(({ event }) => /^out:still finishing the update to cotal-ai@0\.13\.2, \d+ s so far$/.test(event)).map(({ at }) => at);
+  const children = steps.filter(({ event }) => event.startsWith("global:reconcile:")).map(({ at }) => at);
+  assert.equal(children.length, failsOnce ? 2 : 1);
+  children.forEach((at, index) => assert.ok(said.some(line => line < at && line > (children[index - 1] ?? -1)), `finishing step ${index + 1} says that it goes on: ${fixture.events.join("\n")}`));
+}
+
 // --- interrupts retain update custody until verification and reconciliation finish --------------
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   const beforeInt = process.listenerCount("SIGINT");

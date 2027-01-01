@@ -22,6 +22,7 @@ import { listManagerSeatsForSpare, printLegacyManagerSpareUncertainty, printSpar
 import { reportKeptStopSeatRecords } from "./held-seat-records.js";
 import { seedBeforeLaunch } from "../seed/launch.js";
 import { lastLoggedLine, type LogStart } from "./private-log.js";
+import { stillWorking } from "./still-working.js";
 import { withManagerName } from "./up-manager-name.js";
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
 import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
@@ -498,7 +499,7 @@ export function assertManagerRecordReplaceable(
  *  record publishes its own capability, which says nothing about the started process, so losing the
  *  record refuses. No deadline: the manager bounds its own boot waits (the delivery-admin one alone
  *  runs to a minute), so a deadline here could only misreport a slow boot. */
-async function awaitManagerUp(space: string, started: ProcessIdentityRecord | { pid: number }, logStart?: LogStart): Promise<void> {
+async function managerCameUp(space: string, started: ProcessIdentityRecord | { pid: number }, logStart?: LogStart): Promise<void> {
   const manager = `the manager started for space "${space}" (pid ${started.pid})`;
   if (!("token" in started))
     throw new Error(`cannot read the start identity of ${manager}, so its readiness cannot be told apart from another manager's. Its log is ${managerLogPath(space)}`);
@@ -520,6 +521,11 @@ async function awaitManagerUp(space: string, started: ProcessIdentityRecord | { 
       throw new Error(`${manager} lost ${PID_PATH(space)} to another process before it came up, so it is not the manager serving the space. Its log is ${managerLogPath(space)}`);
     await sleep(200);
   }
+}
+
+/** {@link managerCameUp}, which prints nothing itself, with a line at intervals that names the wait and the manager's log. */
+function awaitManagerUp(space: string, started: ProcessIdentityRecord | { pid: number }, logStart?: LogStart): Promise<void> {
+  return stillWorking((line) => console.error(c.dim(line)), `waiting for the manager to start (log: ${managerLogPath(space)})`, () => managerCameUp(space, started, logStart));
 }
 
 /** Make the control plane available: reuse a manager already running for this folder, else start
