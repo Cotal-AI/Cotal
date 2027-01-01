@@ -348,7 +348,8 @@ not-yet-durable any more. The operator surface over the driver is `cotal run`; t
 A fresh `turn` or `ask` to a sleeping agent fails with `L4030` and tells you how to wake the agent.
 A checkpoint escalation to a sleeper skips the relay and logs the refusal. The checkpoint
 remains answerable from anywhere. An accepted turn keeps its deadline while the agent sleeps,
-and `wait(down(...))` does not count sleep as departure.
+and `wait(down(...))` does not count sleep as departure. A turn whose agent's process ended
+unexpectedly, or was stopped with `cotal sleep --now`, fails with the catchable `L4002`.
 
 ## Engine limits [#engine-versions-and-payload-limits]
 

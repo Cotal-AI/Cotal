@@ -4,7 +4,7 @@
  *  every input, the handler's own members included, is read through the handler at its use. */
 import {
   AGENT_ASLEEP_CODE, EpEnvelopeError, listRunNotices, markRunNoticeConsumed, principalKey, readCheckpointAnswer, readGoalResult, readGoalStatus,
-  type ActionContext, type CheckpointRef, type CheckpointSettleFact, type EpAttributedReply, type EpVerbTarget, type GoalRef,
+  type ActionContext, type AgentStopped, type CheckpointRef, type CheckpointSettleFact, type EpAttributedReply, type EpVerbTarget, type GoalRef,
   type GoalResultFact, type ResolvedService,
 } from "@cotal-ai/core";
 import {
@@ -27,6 +27,9 @@ import { PauseOverdue } from "./run-pause-host.js";
 import { renderRunContext } from "./run-context.js";
 
 type AskSeat = SeatAddress & { schema: unknown };
+
+/** How often a turn asks its manager again whether the process under a sleeping agent ended for good. */
+const PROCESS_END_ASK_MS = 30_000;
 
 /** A step key's enclosing scope: the journal's own rendering (`entry.scope`), re-derived so the
  *  live path and the adoption rebuild key the handoff memos identically. */
@@ -114,6 +117,7 @@ export interface TurnAskDeps {
   /** Whether the broker is out of reach and `until` has not passed. */
   awayUntil(until: number): Promise<boolean>;
   presenceDeath(name: string, uid: string, watch: DeathWatch, decided: () => Promise<boolean>): Promise<"superseded" | "lapsed" | undefined>;
+  turnProcessEnd(seat: SeatAddress, ref: GoalRef, limitMs: number): Promise<AgentStopped | undefined>;
   relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask", step: string, signal: CancelSignal): Promise<void>;
   withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void>;
   recordTurnGoal(handle: string, goalId: string): void;
@@ -162,7 +166,8 @@ export class TurnAsk {
    * `agentDownAt`. This client's presence watch is the early L4002 authority even while the
    * manager runs. The watch reads death the way `wait(down)` does: a superseded incarnation at
    * once, a lapsed row only once it has stayed absent for {@link LAPSE_CONFIRM_MS} and its manager
-   * no longer runs the seat.
+   * no longer runs the seat. An agent that its manager kept after its process ended is present and
+   * asleep, so for a sleeper the manager is asked whether the turn lost its process.
    *
    * Handoff honoring (lang §5.3) happens HERE: the scope's pending memo is spent at every turn's
    * begin, and when this turn targets its `to`, the link rides the submission (`handoffFrom`, the
@@ -332,6 +337,8 @@ export class TurnAsk {
 
     const actx = await this.actionCtx();
     const watch: DeathWatch = {};
+    const seat: SeatAddress = { name, uid, owner: String(ext.owner), actor: String(ext.actor) };
+    let askProcessAt = 0;
     // Only re-enter the read, never the relay submission or its outcome processing. Each read
     // gets the pause plane's bounded timeout/starvation policy and names itself in diagnostics.
     const poll = <T>(what: string, read: () => Promise<T>): Promise<T> => servedDespiteStarvation(async () => {
@@ -356,6 +363,17 @@ export class TurnAsk {
         if (reason !== undefined) {
           await this.cancelTimer(primary);
           throw new EffectError("L4002", "turn", `turn(${name}#${uid}) found the agent down (${reason}) before a yield`);
+        }
+        if (!watch.asleep) askProcessAt = 0;
+        else if (this.now() >= askProcessAt && this.now() < deadlineAt) {
+          askProcessAt = this.now() + PROCESS_END_ASK_MS;
+          const stopped = await this.deps.turnProcessEnd(seat, ref, deadlineAt - this.now());
+          if (stopped !== undefined) {
+            // Those reads can be slow. What ended the turn meanwhile decides it, on the next pass.
+            if (this.now() >= deadlineAt || await decided()) continue;
+            await this.cancelTimer(primary);
+            throw new EffectError("L4002", "turn", `turn(${name}#${uid}) found the agent down (its process ended at ${new Date(stopped.at).toISOString()}: ${stopped.reason}) before a yield; the interrupted turn is not run again`);
+          }
         }
         await delay(WAIT_POLL_MS);
       }

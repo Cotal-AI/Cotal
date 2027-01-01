@@ -4,7 +4,21 @@
  */
 
 import { AGENT_COMMAND_INPUT_SCHEMA } from "./agent-endpoint.js";
+import { digestIdToken } from "./digest-id.js";
 import { PERSONA_TAGS_SCHEMA } from "./display-label-contract.js";
+import type { GoalRef } from "./endpoint-action.js";
+
+/** A goal's caller-scoped relay key. */
+export function goalKey(ref: GoalRef): string {
+  return `${ref.caller.owner}.${ref.caller.actor}.${ref.caller.uid}.${ref.goalId}`;
+}
+
+/** The token of a relayed turn's deadline hold, DERIVED from the relay key, so two callers' turns under
+ *  one goal id never share a hold. The manager mints the hold under it, and the run that submitted the
+ *  turn reads the hold by it. */
+export function turnHoldToken(key: string): string {
+  return digestIdToken(`${key}:turn-deadline`);
+}
 
 /** Optional spawn strings must be nonblank when present. Omission can inherit a value;
  *  a blank string must not silently select that value. A fresh object per field is needed because

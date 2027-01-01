@@ -68,8 +68,12 @@ import {
   createGoal,
   commitGoalResult,
   requestGoalCancel,
+  recordGoalIndex,
   mintCheckpoint,
+  resumeCheckpoint,
   expireCheckpoint,
+  goalKey,
+  turnHoldToken,
   goalRefOf,
   submissionFingerprint,
   writeRunNotice,
@@ -84,6 +88,7 @@ import {
   type EpServeContext,
   type EpCaller,
   type Presence,
+  type AgentStopped,
   type ActionContext,
 } from "@cotal-ai/core";
 import { EffectError, type JournalEntry } from "@cotal-ai/lang";
@@ -272,6 +277,32 @@ const turnAccepts = new Map<string, Record<string, unknown>>();
 const turnFaults: Array<{ where: "entry"; err: Error } | { where: "hang" }> = [];
 const turnInvokes: Array<{ goalId: string; payload: string; deadlineMs: number; handoffFrom?: string; target: { owner: string; actor: string; lifecycleUid: string } }> = [];
 
+/** What the Manager keeps of a turn relayed to an agent that then falls asleep, and the row it answers
+ *  `inspect` with. Each field left out has the value of a turn whose process really ended. */
+interface KeptTurn {
+  command?: string;
+  accepter?: string;
+  hold?: "none" | "other-turn" | "other-holder";
+  refused?: true;
+  stopped?: AgentStopped;
+  /** Runs while the Manager reads the row. */
+  during?: () => Promise<void>;
+  asked: number;
+}
+const keptTurns = new Map<string, KeptTurn>();
+const holdOf = (ref: ReturnType<typeof goalRefOf>) => ({ endpoint: EP, token: turnHoldToken(goalKey(ref)) });
+const keepTurn = async (ref: ReturnType<typeof goalRefOf>, kept: KeptTurn, seat: { name: string; owner: string; actor: string; uid: string }, deadlineMs: number): Promise<void> => {
+  await recordGoalIndex(goalCtx, ref, kept.accepter ?? MGR_IID, { ...seat, readinessDeadlineMs: deadlineMs });
+  if (kept.hold === "none") return;
+  const now = Date.now();
+  await mintCheckpoint(kv, js, SPACE, {
+    ref: holdOf(ref), instanceId: MGR_IID, epoch: EXEC_EPOCH,
+    goal: { caller: ref.caller, goalId: kept.hold === "other-turn" ? "another-turn" : ref.goalId },
+    holder: { id: EP, lifecycleUid: kept.hold === "other-holder" ? "x".repeat(26) : MGR_IID },
+    deadline: now + deadlineMs, now,
+  });
+};
+
 const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const args = (ctx.request.args ?? {}) as Record<string, unknown>;
   const goalId = ctx.request.id;
@@ -298,12 +329,14 @@ const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const b = await bindGoal(goalCtx, ref, fingerprint);
   if (!b.bound) throw new EpEnvelopeError("failed-precondition", `goal "${goalId}" is already bound (SPEC 13.6)`);
   const deadlineMs = args.deadlineAt === undefined ? Number(args.deadlineMs) : Number(args.deadlineAt) - heldAt;
+  const kept = keptTurns.get(name);
   await createGoal(goalCtx, ref, {
-    fingerprint, command: "turn",
+    fingerprint, command: kept?.command ?? "turn",
     caller: { id: `${ctx.subject.caller.owner}.${ctx.subject.caller.actor}`, lifecycleUid: ctx.subject.caller.uid },
     acceptedEpoch: EXEC_EPOCH, requestId: goalId, sourceSeq: 0, acceptedAt: Date.now(), readinessDeadlineMs: deadlineMs,
     target: { owner: t.owner, actor: t.actor, lifecycleUid: t.lifecycleUid, mappingRevision: 1 },
   });
+  if (kept !== undefined) await keepTurn(ref, kept, { name, owner: t.owner, actor: t.actor, uid: t.lifecycleUid }, deadlineMs);
   // The lost reply: the goal record is written and the caller is not answered until after its own
   // accept deadline (TURN_ACCEPT_DEADLINE_MS, 30s), which is the one shape that sends the client
   // back for its own acceptance. Bounded rather than forever, because this endpoint serves one
@@ -377,8 +410,17 @@ const defs: EpCommandDef[] = [
     const t = ctx.request.target as { owner: string; actor: string };
     return { name: `${t.owner}.${t.actor}`, stopped: true, graceful: ((ctx.request.args ?? {}) as { graceful?: unknown }).graceful !== false };
   } },
-  { command: "inspect", contract: COMPILED.inspect, handler: (ctx: EpServeContext) => {
-    throw new EpEnvelopeError("not-found", `no agent "${String((ctx.request.args as { name?: unknown }).name)}"`);
+  { command: "inspect", contract: COMPILED.inspect, handler: async (ctx: EpServeContext) => {
+    const name = String((ctx.request.args as { name?: unknown }).name);
+    const kept = keptTurns.get(name), alloc = allocations.find((a) => a.name === name);
+    if (kept === undefined || alloc === undefined) throw new EpEnvelopeError("not-found", `no agent "${name}"`);
+    kept.asked += 1;
+    if (kept.refused) throw new EpEnvelopeError("permission-denied", `"${name}" is not yours to read`);
+    await kept.during?.();
+    return {
+      name, id: `local.${alloc.actor}`, agent: "claude", space: SPACE, mode: "pty", status: "asleep", uptimeMs: 1, mesh: "asleep",
+      lifecycleUid: alloc.uid, ...(kept.stopped !== undefined ? { stopped: kept.stopped } : {}),
+    };
   } },
   // As the manager does, it moves a relay this stand-in accepted to `cancelling` and then commits
   // the cancel terminal, and refuses a goal it never accepted.
@@ -662,6 +704,67 @@ if (!placedHostOnly) {
     const goal = await readGoalStatus(goalCtx, { endpoint: EP, caller: CALLER, goalId: fresh });
     c("the refused fresh turn did not submit a goal", goal === undefined && !turnInvokes.some(({ goalId }) => goalId === fresh), goal);
   }
+}
+
+// ── 7b) the process ended for good under an agent that is kept asleep ───────────────────────────
+{
+  console.log("• 7b — a kept agent's turn ends when its Manager proves that the turn lost its process");
+  const handler = mk("tn-7b");
+  const turnOf = async (tag: string, kept: Omit<KeptTurn, "asked">, opts: { deadline?: string; asleep?: (ref: { endpoint: string; caller: EpCaller; goalId: string }, step: ReturnType<typeof stepCtx>, row: KeptTurn, uid: string) => Promise<void> | void } = {}) => {
+    const a = await spawnSeat(handler, tag);
+    const alloc = allocations.find((x) => `${x.name}#${x.uid}` === a?.agent);
+    if (a === undefined || alloc === undefined) throw new Error(`the kept turn ${tag} never got its seat`);
+    const row: KeptTurn = { ...kept, asked: 0 };
+    keptTurns.set(alloc.name, row);
+    const goalId = token(`${tag}Kept`), step = stepCtx(goalId);
+    const got = safe(handler.turn({ agent: a, deadline: opts.deadline ?? "14s" }, step.ctx));
+    for (let i = 0; i < 100 && step.bound.goalId !== goalId; i += 1) await wait(100);
+    if (step.bound.goalId !== goalId) throw new Error(`the kept turn ${tag} was never accepted`);
+    await opts.asleep?.({ endpoint: EP, caller: CALLER, goalId }, step, row, alloc.uid);
+    await putPresence(alloc.name, alloc.uid, `local.${alloc.actor}`, "asleep");
+    return { row, got: withDeadline(got, 40_000, `the kept turn ${tag}`) as Promise<{ code?: string; name?: string; message?: string; status?: string } | undefined> };
+  };
+  const ends = (reason: AgentStopped["reason"], more: Omit<KeptTurn, "asked" | "stopped"> = {}): Omit<KeptTurn, "asked"> => ({ ...more, stopped: { at: Date.now() + 60_000, reason } });
+  const claim = (ref: Parameters<typeof holdOf>[0]) => resumeCheckpoint(kv, js, jsm, SPACE, { ref: holdOf(ref), presenter: { id: EP, lifecycleUid: MGR_IID }, now: Date.now() });
+  const [killed, requested, ordinary, earlier, elsewhere, refused, otherCommand, claimed, otherTurn, otherHolder, unheld, answered, cancelled] = await Promise.all([
+    turnOf("7ba", ends("killed"), { deadline: "5m" }),
+    turnOf("7bb", ends("requested"), { deadline: "5m" }),
+    turnOf("7bc", {}),
+    turnOf("7bd", { stopped: { at: Date.now() - 60_000, reason: "killed" } }),
+    turnOf("7be", ends("killed", { accepter: "x".repeat(26) })),
+    turnOf("7bf", ends("killed", { refused: true })),
+    turnOf("7bg", ends("killed", { command: "spawn" })),
+    turnOf("7bh", ends("killed"), { asleep: async (ref) => { await claim(ref); } }),
+    turnOf("7bi", ends("killed", { hold: "other-turn" })),
+    turnOf("7bj", ends("killed", { hold: "other-holder" })),
+    turnOf("7bk", ends("killed", { hold: "none" })),
+    // Saved without a claim, which no Manager does, so the last read of the result decides here.
+    turnOf("7bl", ends("killed"), { asleep: (ref, _step, row, uid) => { row.during = async () => {
+      await commitGoalResult(goalCtx, {
+        ref, now: Date.now(), cause: "complete", state: "succeeded", data: { status: "done", at: Date.now() },
+        committer: { instanceId: MGR_IID, epoch: EXEC_EPOCH }, executor: { lifecycleUid: uid, epoch: 0 }, resolveCurrentEpoch: () => 0,
+      });
+    }; } }),
+    turnOf("7bm", ends("killed"), { asleep: (_ref, step, row) => { row.during = async () => { step.cancel("the scope ended"); }; } }),
+  ]);
+  await armPending(64);
+  const down = async (turn: typeof killed, reason: string): Promise<boolean> => {
+    const got = await turn.got;
+    return got?.code === "L4002" && String(got.message).includes("its process ended at ") && String(got.message).includes(`: ${reason})`);
+  };
+  c("7b a killed process ends the kept agent's turn as L4002, long before its deadline", await down(killed, "killed"), JSON.stringify(await killed.got));
+  c("7b so does a process that was put to sleep at once", await down(requested, "requested"), JSON.stringify(await requested.got));
+  for (const [what, turn] of Object.entries({
+    "an ordinary sleeper": ordinary, "an end before the turn was accepted": earlier, "a turn that another Manager accepted": elsewhere,
+    "a refused inspect": refused, "a goal of another command": otherCommand, "a hold that an answer has claimed": claimed,
+    "a hold of another turn": otherTurn, "a hold of another holder": otherHolder, "a turn without a hold": unheld,
+  })) {
+    const got = await turn.got;
+    c(`7b ${what} leaves the turn its deadline`, got?.code === "L4003", JSON.stringify(got));
+  }
+  c("7b an answer saved during those reads wins", (await answered.got)?.status === "done", JSON.stringify(await answered.got));
+  c("7b a cancellation during those reads wins", (await cancelled.got)?.name === "Cancelled", JSON.stringify(await cancelled.got));
+  c("7b the Manager was asked about every turn it accepted", [killed, requested, ordinary, earlier, refused, claimed, otherTurn, otherHolder, unheld, answered, cancelled].every(({ row }) => row.asked > 0));
 }
 
 // ── 8) the client's own death watch: presence gone, nobody commits, L4002 ─────────────────────
@@ -1662,7 +1765,7 @@ if (!placedHostOnly) {
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 21 : 136;
+const EXPECTED_CELLS = placedHostOnly ? 21 : 150;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
