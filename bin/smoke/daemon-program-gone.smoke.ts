@@ -4,7 +4,7 @@ import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { missingLaunchAgentProgram, renderLaunchAgent } from "../daemon/install-darwin.js";
 import { missingSystemdProgram } from "../daemon/install-linux-repair.js";
 import { recordedTaskFiles } from "../daemon/install-identity.js";
@@ -236,6 +236,34 @@ await cell("the record says removed only for a runtime that is there and a packa
   const elsewhere = record("rec-c", node, join(root, "other", "dist", "cotal.js"));
   assert.equal(recordedPackageRemoved(elsewhere), false, "a copy that is not under node_modules is asked about");
   assert.equal(recordedPackageRemoved({ state: join(root, "nothing-recorded") }), false, "no record");
+});
+
+await cell("on a Mac a LaunchAgent's record says removed under the same conditions", () => {
+  if (process.platform !== "darwin") return;
+  const agent = (name: string, executable: string, cli: string): { state: string } => {
+    const paths = state(name), unitPath = join(root, name, "ai.cotal.daemon.plist");
+    const { text } = renderLaunchAgent({ label: "ai.cotal.daemon", argv: [executable, "--max-semi-space-size=1", cli, "daemon", "serve"], searchPath: "/usr/bin", workingDirectory: root, logPath: join(root, "daemon.log") });
+    // The renderer names the start file of the installation that runs it, here this checkout's.
+    const source = text.replace(/<string>[^<]*daemon-cwd\.js<\/string>/, `<string>${join(dirname(cli), "daemon-cwd.js")}</string>`);
+    assert.ok(source.includes(join(dirname(cli), "daemon-cwd.js")), "the record names the start file of that package");
+    mkdirSync(paths.state, { recursive: true, mode: 0o700 });
+    writeFileSync(unitPath, source, { mode: 0o600 });
+    writeReceipt(paths, { v: 1, mechanism: "launchd-agent", unit: "ai.cotal.daemon", unitPath, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: "2027-01-01T00:00:00Z" });
+    return paths;
+  };
+  lay();
+  const paths = agent("mac-a", node, program);
+  assert.equal(recordedPackageRemoved(paths), false, "there");
+  take();
+  assert.equal(recordedPackageRemoved(paths), true, "removed");
+  const retired = join(modules, ".cotal-ai-Ab12Cd34");
+  mkdirSync(retired); writeFileSync(join(retired, "package.json"), "{}");
+  assert.equal(recordedPackageRemoved(paths), false, "npm is replacing it");
+  rmSync(retired, { recursive: true });
+  assert.equal(recordedPackageRemoved(agent("mac-b", join(root, "no-node"), program)), false, "its Node.js is gone too");
+  assert.equal(recordedPackageRemoved(agent("mac-c", node, join(root, "Cotal.app", "Contents", "Resources", "runtime", "dist", "cotal.js"))), false, "an app that was moved or removed is asked about");
+  writeFileSync(join(root, "mac-a", "ai.cotal.daemon.plist"), "<!-- changed -->", { flag: "a" });
+  assert.equal(recordedPackageRemoved(paths), false, "a changed file proves nothing");
 });
 
 await cell("a receipt for a different native mechanism does not prove removal", () => {
