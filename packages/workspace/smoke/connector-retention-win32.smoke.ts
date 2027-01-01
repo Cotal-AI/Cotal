@@ -9,6 +9,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
+import type { Win32ProcessBinding } from "../src/win32-process.js";
 
 const native = process.platform === "win32";
 const root = mkdtempSync(join(homedir(), "connector-retention-win32-"));
@@ -35,7 +36,22 @@ try {
 
   let unreadable: "boot" | "start" | "list" | undefined, listed = [process.pid];
   let writable: string | undefined;
-  if (!native) {
+  if (native) {
+    // Windows itself answers, except where a cell makes one of its answers fail.
+    const Module = (await import("node:module")).default as unknown as { _load(id: string, ...args: unknown[]): unknown };
+    const load = Module._load, fails = (what: typeof unreadable): void => { if (unreadable === what) throw new Error(`unreadable ${what}`); };
+    Module._load = function (id, ...args) {
+      const loaded = load.call(this, id, ...args);
+      if (!id.endsWith("creation.node")) return loaded;
+      const real = loaded as Win32ProcessBinding;
+      return {
+        ...real,
+        bootId: () => { fails("boot"); return real.bootId(); },
+        processes: () => { fails("list"); return real.processes(); },
+        pinProcess: (pid: number) => { if (pid !== process.pid) fails("start"); return real.pinProcess(pid); },
+      };
+    };
+  } else {
     // Keep the installed workspace entry points, locks, copies, and child process real on Linux.
     // Substitute the Windows system queries and leave the ACL walk itself in production code.
     const Module = (await import("node:module")).default as unknown as { _load(id: string, ...args: unknown[]): unknown };
@@ -175,7 +191,7 @@ try {
       }
     });
     await cell("W3 missing custody, another boot number and an unreadable list, process or boot keep the root", async () => {
-      for (const missing of native ? ["record", "other boot"] : ["record", "other boot", "start", "list", "boot"]) {
+      for (const missing of ["record", "other boot", "start", "list", "boot"]) {
         const selected = seed();
         const { record, path, hold } = await reserve(String(missing), selected);
         if (missing === "record") delete record.custody.boot;
