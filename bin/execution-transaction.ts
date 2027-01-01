@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileReplacer } from "@cotal-ai/core";
 import { executionBinding, executionLaunchBinding, executionDescriptorPath, executionLocation, executionRecord, executionSha256, executionShared, executionStore, leftGeneration, protectedExecutionEntry, replacedGeneration, selectExecutionProgram, type ExecutionBinding, type ExecutionDescriptor } from "./cotal.js";
-import { assertWritableExecutionDirectory, retainExecutionGeneration, type RetainedExecutionGeneration, writableExecutionStore, writeExecutionDescriptor } from "./execution-store.js";
+import { assertWritableExecutionDirectory, heldFileBudgetMs, retainExecutionGeneration, type RetainedExecutionGeneration, writableExecutionStore, writeExecutionDescriptor } from "./execution-store.js";
 
 interface ExecutionTransaction {
   v: 1;
@@ -16,7 +17,7 @@ interface ExecutionTransaction {
 /** Restore owner write on owned update directories before creating staging, records or configuration. */
 export function assertExecutionDestination(installed: string): boolean {
   if (existsSync(join(installed, "desktop-runtime.json"))) throw new Error("staged execution updates are unavailable on the desktop runtime");
-  if (process.platform !== "linux" && process.platform !== "darwin") throw new Error("staged execution updates are unavailable on this platform");
+  if (!["linux", "darwin", "win32"].includes(process.platform)) throw new Error("staged execution updates are unavailable on this platform");
   for (const path of [installed, join(installed, "dist"), dirname(installed), dirname(dirname(installed)), dirname(dirname(dirname(installed)))]) {
     const stat = lstatSync(path);
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`unsafe staged update destination: ${path}`);
@@ -34,7 +35,7 @@ function atomicFile(path: string, bytes: string | Buffer, mode: number, flush = 
   try {
     writeFileSync(temporary, bytes, { flag: "wx", mode, flush });
     chmodSync(temporary, mode);
-    renameSync(temporary, path);
+    fileReplacer(heldFileBudgetMs)(temporary, path);
   } finally { rmSync(temporary, { force: true }); }
 }
 
@@ -58,10 +59,12 @@ export function journalExecutionTransaction(installed: string, target: RetainedE
 
 export function readExecutionTransaction(installed: string, path: string): ExecutionTransaction {
   const store = executionStore(installed);
-  if (resolve(path) !== path || dirname(dirname(path)) !== store || !/^\.transaction-[A-Za-z0-9]+$/.test(dirname(path).slice(store.length + 1)) || !path.endsWith("/execution.json"))
+  if (resolve(path) !== path || dirname(dirname(path)) !== store || !/^\.transaction-[A-Za-z0-9]+$/.test(dirname(path).slice(store.length + 1)) || basename(path) !== "execution.json")
     throw new Error("execution recovery journal is outside this installation");
-  protectedExecutionEntry(store);
-  protectedExecutionEntry(dirname(path));
+  for (const folder of [store, dirname(path)]) {
+    if (!lstatSync(folder).isDirectory()) throw new Error("execution recovery journal is outside this installation");
+    protectedExecutionEntry(folder);
+  }
   const record = executionRecord(path) as ExecutionTransaction;
   if (!record || record.v !== 1 || record.installed !== installed || !record.previous || typeof record.previous.manifest !== "string" || typeof record.previous.bootstrap !== "string" || !record.target || !/^[a-f0-9]{32}$/.test(record.target.id))
     throw new Error("invalid execution recovery journal");
@@ -155,7 +158,7 @@ export function repairExecutionInstallModes(installed: string, repair: () => num
 
 /** Remove a superseded active descriptor after an in-place package-manager install took over. */
 export function retireSupersededExecutionDescriptor(installed: string): boolean {
-  if (existsSync(join(installed, "desktop-runtime.json")) || (process.platform !== "linux" && process.platform !== "darwin")) return false;
+  if (existsSync(join(installed, "desktop-runtime.json")) || !["linux", "darwin", "win32"].includes(process.platform)) return false;
   const descriptorPath = executionDescriptorPath(installed);
   try {
     if (!lstatSync(descriptorPath, { throwIfNoEntry: false })) return false;

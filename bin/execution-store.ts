@@ -3,9 +3,12 @@ import { randomBytes } from "node:crypto";
 import { accessSync, chmodSync, closeSync, constants, copyFileSync, cpSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { claimGlobalNpmUpdateLock, readUpdateRecovery, resolveOnPath } from "@cotal-ai/workspace";
-import { inspectLock, processStartToken } from "@cotal-ai/core";
+import { fileReplacer, inspectLock, processStartToken } from "@cotal-ai/core";
 import { executionBinding, executionDescriptorPath, executionInventory, executionLocation, executionRecord, executionSha256, executionShared, executionStore, protectedExecutionEntry, type ExecutionDescriptor } from "./cotal.js";
 import { protectExecutionCopy } from "./execution-copy-modes.js";
+
+/** How long a rename waits on Windows while another program, such as a virus scanner or a start of Cotal, holds the file. */
+export const heldFileBudgetMs = 10_000;
 
 export interface RetainedExecutionGeneration {
   id: string;
@@ -107,7 +110,7 @@ function sameFile(source: string, kept: string): boolean {
 export function retainExecutionGeneration(installedRoot: string, verifiedSource: string): RetainedExecutionGeneration {
   if (existsSync(join(installedRoot, "desktop-runtime.json")) || existsSync(join(verifiedSource, "desktop-runtime.json")))
     throw new Error("retained execution generations are unavailable on the desktop runtime");
-  if (process.platform !== "linux" && process.platform !== "darwin") throw new Error("retained execution generations are unavailable on this platform");
+  if (!["linux", "darwin", "win32"].includes(process.platform)) throw new Error("retained execution generations are unavailable on this platform");
   for (const path of [installedRoot, verifiedSource]) {
     if (!lstatSync(path).isDirectory() || lstatSync(path).isSymbolicLink()) throw new Error("execution package must be a real directory");
   }
@@ -141,7 +144,8 @@ export function retainExecutionGeneration(installedRoot: string, verifiedSource:
       const source = join(verifiedSource, relative(root, directory));
       for (const name of files.map(file => basename(file))) chmodSync(join(directory, name), lstatSync(join(source, name)).mode & 0o7777);
     }
-    protectExecutionCopy(root, shared);
+    // Windows has no modes to set: a copy there has the rights of npm's folder.
+    if (process.platform !== "win32") protectExecutionCopy(root, shared);
     if (JSON.stringify(before) !== JSON.stringify(executionInventory(root)) ||
         JSON.stringify(before) !== JSON.stringify(executionInventory(verifiedSource))) throw new Error("verified execution source changed during retention");
     const meta = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { name?: unknown; version?: unknown };
@@ -152,7 +156,7 @@ export function retainExecutionGeneration(installedRoot: string, verifiedSource:
     writeFileSync(join(staging, "inventory.json"), JSON.stringify(before), { mode: 0o600, flag: "wx" });
     if (shared) { chmodSync(join(staging, "inventory.json"), 0o644); chmodSync(staging, 0o755); }
     const id = randomBytes(16).toString("hex");
-    renameSync(staging, join(store, id));
+    fileReplacer(heldFileBudgetMs)(staging, join(store, id));
     return { id, root: join(store, id, "cotal-ai"), version: meta.version, inventorySha256 };
   } catch (error) {
     rmSync(staging, { recursive: true, force: true });
@@ -178,7 +182,7 @@ export function writeExecutionDescriptor(installedRoot: string, descriptor: Exec
   try {
     writeFileSync(temporary, `${JSON.stringify(descriptor)}\n`, { flag: "wx", mode: 0o600 });
     if (executionShared(installedRoot)) chmodSync(temporary, 0o644);
-    renameSync(temporary, path);
+    fileReplacer(heldFileBudgetMs)(temporary, path);
   } finally { rmSync(temporary, { force: true }); }
 }
 
