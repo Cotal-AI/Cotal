@@ -41,6 +41,8 @@ try {
     const Module = (await import("node:module")).default as unknown as { _load(id: string, ...args: unknown[]): unknown };
     const load = Module._load;
     Module._load = function (id, ...args) {
+      // The terminal library loads its program for the named platform, and no cell here opens a terminal.
+      if (id.startsWith("@lydell/node-pty-win32-")) return {};
       if (!id.endsWith("creation.node")) return load.call(this, id, ...args);
       return {
         bootId: () => { if (unreadable === "boot") throw new Error("unreadable boot"); return boot; },
