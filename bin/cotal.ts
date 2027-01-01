@@ -338,7 +338,6 @@ function executionProgram(root: string, verifyInventory: InventoryCheck, warn?: 
   const transition = descriptor.bindings as Record<string, unknown>[] | undefined;
   if (!matches(binding) && (!transition || !transition.some(matches))) return superseded("it does not match the installed bootstrap and package manifest");
   if (descriptor.v !== 1) throw new Error(`unsupported execution descriptor version ${String(descriptor.v)}`);
-  if (process.platform === "win32") throw new Error("retained execution generations are unavailable on Windows");
   const generation = object(descriptor.generation);
   if (typeof generation.id !== "string" || !ID.test(generation.id) || typeof generation.version !== "string" ||
       typeof generation.inventorySha256 !== "string" || !HASH.test(generation.inventorySha256)) throw new Error("invalid retained execution identity");
@@ -364,7 +363,8 @@ const MODULE_FILE = /\.[cm]?[jt]s$/;
 
 /** Verify a retained generation for one short command, which loads a few of its thousands of modules. Here the names of all files are compared,
  *  and every file that is no module is verified. A module is verified when Node loads it, and Node runs the bytes that were verified. A changed
- *  module that the command never loads goes unnoticed; every other command still verifies the whole generation. */
+ *  module that the command never loads goes unnoticed, and so does one that it starts as a program or a worker of its own; every start that
+ *  {@link startInventoryCheck} leaves out still verifies the whole generation. */
 function verifyWhatLoads(root: string, inventory: ExecutionInventoryEntry[]): void {
   const listed = new Map<string, ExecutionInventoryEntry>(), found = new Set<string>(), folders = new Set<string>();
   for (const row of inventory) listed.set(row.path, row);
@@ -387,7 +387,8 @@ function verifyWhatLoads(root: string, inventory: ExecutionInventoryEntry[]): vo
     if (path !== root) protectedFolder(dirname(path));
   };
   const verified = (path: string): Buffer => {
-    const name = relative(root, path), row = listed.get(name);
+    // The inventory's names have slashes on every platform.
+    const name = relative(root, path).split(sep).join("/"), row = listed.get(name);
     if (!row || !row.sha256) throw differs(name);
     protectedFolder(dirname(path));
     protectedExecutionEntry(path);
@@ -901,10 +902,16 @@ export function handOverToApp(io: HandoverIo, linked = false): void {
   try { io.execve!(decision.command, [decision.command].concat(io.args), io.env); } catch { /* the npm copy runs as before */ }
 }
 
-/** Every running agent starts `agent-bearer` for each renewal of its sign-in, so that command verifies what it loads. Node before 22.15 can't, and
- *  verifies every file as all other commands do. */
+/** The words of a command that can stay for hours. One that Cotal starts for itself begins with two underscores. */
+const STAYS = ["serve", "up", "join", "chat", "spawn", "attach", "watch", "console", "mcp", "acp", "supervise", "deliver", "auth-service", "feedback-intake"];
+
+/** Every running agent starts `agent-bearer` for each renewal of its sign-in, so that command verifies what it loads. On Windows, where reading every
+ *  file takes about a second, every short command does. One that stays verifies every file there too: a damaged module that it loads hours later would
+ *  end it in the middle of its work. Node before 22.15 can't verify what it loads, and verifies every file. */
 function startInventoryCheck(): InventoryCheck {
-  return process.argv[2] === "agent-bearer" && typeof nodeModule.registerHooks === "function" ? "loads" : true;
+  if (typeof nodeModule.registerHooks !== "function") return true;
+  if (process.argv[2] === "agent-bearer") return "loads";
+  return process.platform === "win32" && !process.argv.slice(2).some(word => word.startsWith("__") || STAYS.indexOf(word) >= 0) ? "loads" : true;
 }
 
 /** The program of this copy that runs, after `handOver` had its turn: what the choice has to say, and an error in it, matter only when nothing took this start over. */
