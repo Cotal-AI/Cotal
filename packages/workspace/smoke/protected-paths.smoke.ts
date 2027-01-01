@@ -519,7 +519,9 @@ if (process.platform === "linux" && process.getuid?.() !== 0) {
   };
   const python = spawnSync("python3", ["-I", "-c", "import sys; print(sys.executable)"], { encoding: "utf8" });
   if (privateGroupGap(systemAccounts, uid, gid) === undefined && python.status === 0) {
-    const base = realpathSync(mkdtempSync(join(tmpdir(), "cotal-acl-reader-")));
+    // A private folder above would decide before the access list is read.
+    const base = realpathSync(mkdtempSync(join("/tmp", "cotal-acl-reader-")));
+    chmodSync(base, 0o755);
     const tools = join(base, "tools");
     const entry = join(base, "entry");
     mkdirSync(tools); mkdirSync(entry); chmodSync(entry, 0o775);
