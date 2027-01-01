@@ -6,7 +6,7 @@ import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdi
 import { execFileSync } from "node:child_process";
 import * as nodeModule from "node:module";
 import net from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isatty } from "node:tty";
@@ -338,7 +338,6 @@ function executionProgram(root: string, verifyInventory: InventoryCheck, warn?: 
   const transition = descriptor.bindings as Record<string, unknown>[] | undefined;
   if (!matches(binding) && (!transition || !transition.some(matches))) return superseded("it does not match the installed bootstrap and package manifest");
   if (descriptor.v !== 1) throw new Error(`unsupported execution descriptor version ${String(descriptor.v)}`);
-  if (process.platform === "win32") throw new Error("retained execution generations are unavailable on Windows");
   const generation = object(descriptor.generation);
   if (typeof generation.id !== "string" || !ID.test(generation.id) || typeof generation.version !== "string" ||
       typeof generation.inventorySha256 !== "string" || !HASH.test(generation.inventorySha256)) throw new Error("invalid retained execution identity");
@@ -364,7 +363,8 @@ const MODULE_FILE = /\.[cm]?[jt]s$/;
 
 /** Verify a retained generation for one short command, which loads a few of its thousands of modules. Here the names of all files are compared,
  *  and every file that is no module is verified. A module is verified when Node loads it, and Node runs the bytes that were verified. A changed
- *  module that the command never loads goes unnoticed; every other command still verifies the whole generation. */
+ *  module that the command never loads goes unnoticed, and so does one that it starts as a program or a worker of its own; every start that
+ *  {@link startInventoryCheck} leaves out still verifies the whole generation. */
 function verifyWhatLoads(root: string, inventory: ExecutionInventoryEntry[]): void {
   const listed = new Map<string, ExecutionInventoryEntry>(), found = new Set<string>(), folders = new Set<string>();
   for (const row of inventory) listed.set(row.path, row);
@@ -387,7 +387,8 @@ function verifyWhatLoads(root: string, inventory: ExecutionInventoryEntry[]): vo
     if (path !== root) protectedFolder(dirname(path));
   };
   const verified = (path: string): Buffer => {
-    const name = relative(root, path), row = listed.get(name);
+    // The inventory's names have slashes on every platform.
+    const name = relative(root, path).split(sep).join("/"), row = listed.get(name);
     if (!row || !row.sha256) throw differs(name);
     protectedFolder(dirname(path));
     protectedExecutionEntry(path);
@@ -466,7 +467,8 @@ function previousProgram(installed: string, descriptor: Record<string, unknown>,
     return retainedProgram(installed, { id: previous.id, version: previous.version, inventorySha256: previous.inventorySha256 }, verifyInventory);
   }
   if (counted) {
-    const generations = readdirSync(executionStore(installed)).filter(name => ID.test(name) && !leftGeneration(installed, name));
+    // One that a clean-up has moved aside still exists: it can come back.
+    const generations = readdirSync(executionStore(installed)).map(name => name.replace(/^\.removing-/, "")).filter(name => ID.test(name) && !leftGeneration(installed, name));
     if (generations.length !== 1 || generations[0] !== generation.id) throw new Error("no previous generation is recorded for this one");
   }
   const binding = object(descriptor.binding);
@@ -479,7 +481,7 @@ function previousProgram(installed: string, descriptor: Record<string, unknown>,
   return { root: installed, entry, retained: false };
 }
 
-const executionStarted = Symbol.for("cotal.execution.started");
+const executionStarted = Symbol.for("cotal.execution.started"), runningRecorded = Symbol.for("cotal.execution.recorded");
 /** Whether Node was started on this file. Both sides go through the native canonical path, because
  *  Node keeps a Windows extended-length (`\\?\`) or short-name spelling in `argv[1]` and not in the
  *  module URL. */
@@ -901,10 +903,16 @@ export function handOverToApp(io: HandoverIo, linked = false): void {
   try { io.execve!(decision.command, [decision.command].concat(io.args), io.env); } catch { /* the npm copy runs as before */ }
 }
 
-/** Every running agent starts `agent-bearer` for each renewal of its sign-in, so that command verifies what it loads. Node before 22.15 can't, and
- *  verifies every file as all other commands do. */
+/** The words of a command that can stay for hours. One that Cotal starts for itself begins with two underscores. */
+const STAYS = ["serve", "up", "join", "chat", "spawn", "attach", "watch", "console", "mcp", "acp", "supervise", "deliver", "auth-service", "feedback-intake", "web", "--follow"];
+
+/** Every running agent starts `agent-bearer` for each renewal of its sign-in, so that command verifies what it loads. On Windows, where reading every
+ *  file takes about a second, every short command does. One that stays verifies every file there too: a damaged module that it loads hours later would
+ *  end it in the middle of its work. Node before 22.15 can't verify what it loads, and verifies every file. */
 function startInventoryCheck(): InventoryCheck {
-  return process.argv[2] === "agent-bearer" && typeof nodeModule.registerHooks === "function" ? "loads" : true;
+  if (typeof nodeModule.registerHooks !== "function") return true;
+  if (process.argv[2] === "agent-bearer") return "loads";
+  return process.platform === "win32" && !process.argv.slice(2).some(word => word.startsWith("__") || STAYS.indexOf(word) >= 0) ? "loads" : true;
 }
 
 /** The program of this copy that runs, after `handOver` had its turn: what the choice has to say, and an error in it, matter only when nothing took this start over. */
@@ -929,6 +937,73 @@ function handoverIo(packageRoot: string, selectedRoot: string, runs: boolean): H
   };
 }
 
+/** When this process started and from which start of the computer it is. Linux has both in files. macOS needs a program for each, and writes
+ *  the first in the language and time zone of the program that asks, so both are fixed here as packages/workspace/src/running-records.ts
+ *  reads them. */
+function ownStart(): { start: string; boot: string } {
+  try {
+    if (process.platform === "linux") return { start: processToken(process.pid), boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() };
+    const ask = (program: string, args: string[]): string => execFileSync(program, args, { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"], env: { TZ: "UTC", LC_ALL: "C" } }).trim();
+    return { start: ask("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)]), boot: ask("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"]) };
+  } catch { return { start: "", boot: "" }; }
+}
+
+/** Record beside the kept versions that this process runs the one at `root`, until it ends. The clean-up of every Cotal home on this installation
+ *  reads these records (packages/workspace/src/running-records.ts has their form). It is written before anything is loaded. False when the
+ *  version's folder went in the meantime. The clean-up marks a version before it reads the records: without a mark it will find this one, and with
+ *  a mark this start waits for its decision, a second at most and never for a mark that was left behind. A write that fails never stops a start: it
+ *  is tried again every minute, and said once when the process is still there by then. Only the account that owns the versions can write beside them.
+ *  A start file from before these records can load a version that has them, while the update to it is being published. So the version calls
+ *  this at its own start too, and the first call in a process is the one that records.
+ *  On Windows a record has the process number alone, because no file and no program of Windows gives this start file the other two values. If
+ *  Windows gives the number to another process, the version stays until that one has ended too. */
+export function recordRunningVersion(root: string): boolean {
+  const container = dirname(root), store = dirname(container), id = basename(container), windows = process.platform === "win32";
+  if (Reflect.get(globalThis, runningRecorded) || basename(store) !== ".cotal-generations" || !ID.test(id) || (!windows && lstatSync(store).uid !== process.getuid!())) return true;
+  const directory = join(store, ".running");
+  let file = "", failures = 0, timer: ReturnType<typeof setInterval> | undefined;
+  const forget = (path: string): void => { try { if (path) unlinkSync(path); } catch { /* a record too many only keeps the version */ } };
+  const write = (): void => {
+    // On macOS the first record goes out without the two values: short commands are over before the second.
+    const own = process.platform === "linux" || (timer && !windows) ? ownStart() : { start: "", boot: "" }, whole = own.start !== "" && own.boot !== "";
+    if (!file || whole) {
+      const next = join(directory, `${id}-${nodeCrypto.randomBytes(16).toString("hex")}.json`);
+      try {
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        const info = lstatSync(directory);
+        // On Windows the folder has the rights of npm's folder, as the versions beside it do.
+        if (!info.isDirectory() || (!windows && (info.uid !== process.getuid!() || (info.mode & 0o077) !== 0))) throw new Error(`${directory} is not private to this account`);
+        const space = process.platform === "linux" ? { space: readlinkSync("/proc/self/ns/pid") } : {};
+        try {
+          fs.writeFileSync(next, `${JSON.stringify({ v: 1, host: hostname(), ...space, pid: process.pid, ...(whole ? own : {}) })}\n`, { flag: "wx", mode: 0o600 });
+          // In one step, so that a clean-up finds one of the two at every moment.
+          if (file) fs.renameSync(next, file);
+          else file = next;
+        } catch (error) { forget(next); throw error; }
+        if (failures > 1) process.stderr.write("This version of Cotal is now recorded as in use.\n");
+        failures = 0;
+      } catch (error) {
+        // Without the two values a record protects the version too, so only a missing one is said.
+        if (!file) failures++;
+        if (!file && failures === 2) process.stderr.write(`Cotal can't record that this version is in use, and tries again every minute. Until then a clean-up of old versions can remove its files: ${error instanceof Error ? error.message.replace(/[\r\n]+/g, " ") : String(error)}\n`);
+      }
+    }
+    if (file && (whole || windows)) { if (timer) clearInterval(timer); }
+    else if (!timer) { timer = setInterval(write, 60000); timer.unref(); }
+  };
+  write();
+  process.on("exit", () => forget(file));
+  const marked = (): boolean => {
+    try { return Date.now() - lstatSync(join(directory, `going-${id}`)).mtimeMs < 1000; } catch { return false; }
+  };
+  for (let wait = 0; wait < 50 && (marked() || !existsSync(root)); wait++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  if (existsSync(root)) return Reflect.set(globalThis, runningRecorded, true);
+  if (timer) clearInterval(timer);
+  forget(file);
+  file = "";
+  return false;
+}
+
 /** Explicit CLI delegation for a wrapper that imports the bootstrap rather than launching it. */
 export function startExecutionProgram(): void {
   if (Reflect.get(globalThis, executionStarted)) return;
@@ -945,10 +1020,12 @@ export function startExecutionProgram(): void {
     delete process.env.COTAL_NPM_COMMAND;
   };
   // Before the guard, which counts a start of this copy that the hand-over ends here.
-  let selected = chooseExecutionProgram(packageRoot, direct ? handOver : undefined, line => process.stderr.write(`${line}\n`));
+  const say = (line: string): void => { process.stderr.write(`${line}\n`); };
+  let selected = chooseExecutionProgram(packageRoot, direct ? handOver : undefined, say);
+  if (selected) selected = guardExecutionStart(packageRoot, selected);
+  while (selected && !recordRunningVersion(selected.root)) selected = chooseExecutionProgram(packageRoot, undefined, say);
   if (!selected) process.exitCode = 1;
   else {
-    selected = guardExecutionStart(packageRoot, selected);
     if (!import.meta.url.endsWith(".ts")) {
       const logicalEntry = realpathSync.native(fileURLToPath(import.meta.url));
       const loadedEntry = realpathSync.native(join(selected.root, "dist", "cotal.js"));

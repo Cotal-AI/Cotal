@@ -171,6 +171,14 @@ export function renderWindowsUpdateTask(sid: string, argv: readonly string[], ho
   if (bytes.length > 64 * 1024) throw new Error("Windows update task source exceeds its byte limit");
   return bytes;
 }
+/** npm's own entry of the installation that this copy of Cotal belongs to. A version that an update put beside npm's package lies in the store
+ *  next to it. The service and its helper read this from their own place, so the receipt keeps the form that every version can read. */
+export function windowsInstalledEntry(own: string): string {
+  const root = dirname(dirname(realpathSync(own))), generation = dirname(root), store = dirname(generation);
+  if (basename(store) !== ".cotal-generations" || !/^[a-f0-9]{32}$/.test(basename(generation))) return own;
+  return join(dirname(store), "node_modules", "cotal-ai", "dist", "cotal.js");
+}
+
 /** Bind the helper's npm destination to the invoked global package, never the service environment. */
 export function windowsAutomaticPrefix(entry: string): string {
   const canonical = realpathSync(entry);
@@ -190,7 +198,7 @@ export function windowsAutomaticPrefix(entry: string): string {
 export function startWindowsUpdate(failures: number): void {
   if (existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url))))
     throw new Error("Windows automatic update cannot run on the desktop app runtime");
-  const prefix = windowsAutomaticPrefix(fileURLToPath(new URL("../cotal.js", import.meta.url)));
+  const prefix = windowsAutomaticPrefix(windowsInstalledEntry(fileURLToPath(new URL("../cotal.js", import.meta.url))));
   if (process.platform !== "win32" || daemonStartedByOwnedService(daemonPaths()).state !== "owned") throw new Error("Windows automatic update does not own its native daemon service");
   if (!["absent", "completed", "failed"].includes(cleanWindowsUpdate())) throw new Error(WINDOWS_INTERRUPTED_UPDATE);
   const nonce = randomBytes(16).toString("hex"), name = `cotal-update-${nonce}`;

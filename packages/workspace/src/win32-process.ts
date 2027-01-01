@@ -132,11 +132,14 @@ export function nativeWin32CreationToken(pid: number): string | undefined {
   return win32ProcessBinding().creationToken(pid);
 }
 
-/** Read boot and process evidence without leaving a handle open on the installed addon. */
-export function windowsHolderEvidence(pid: number): { boot: number; start: string; exited: boolean } {
+/** What Windows knows about one process number, read without leaving a handle open on the installed addon. A process that the complete list
+ *  doesn't name has ended. One that it names and that can't be opened has no `start`: nothing more is known. It throws when the list can't be read. */
+export function windowsHolderEvidence(pid: number): { start?: string; exited: boolean } {
   return readWindowsBinding((binding, pid) => {
-    const boot = binding.bootId(), pin = binding.pinProcess(pid);
-    try { return { boot, start: pin.token, exited: pin.exited() }; }
+    if (!binding.processes().some((row) => row.pid === pid)) return { exited: true };
+    let pin: Win32ProcessPin;
+    try { pin = binding.pinProcess(pid); } catch { return { exited: false }; }
+    try { return { start: pin.token, exited: pin.exited() }; }
     finally { pin.close(); }
   }, pid);
 }
