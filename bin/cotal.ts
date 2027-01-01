@@ -903,7 +903,7 @@ export function handOverToApp(io: HandoverIo, linked = false): void {
 }
 
 /** The words of a command that can stay for hours. One that Cotal starts for itself begins with two underscores. */
-const STAYS = ["serve", "up", "join", "chat", "spawn", "attach", "watch", "console", "mcp", "acp", "supervise", "deliver", "auth-service", "feedback-intake"];
+const STAYS = ["serve", "up", "join", "chat", "spawn", "attach", "watch", "console", "mcp", "acp", "supervise", "deliver", "auth-service", "feedback-intake", "web", "--follow"];
 
 /** Every running agent starts `agent-bearer` for each renewal of its sign-in, so that command verifies what it loads. On Windows, where reading every
  *  file takes about a second, every short command does. One that stays verifies every file there too: a damaged module that it loads hours later would
