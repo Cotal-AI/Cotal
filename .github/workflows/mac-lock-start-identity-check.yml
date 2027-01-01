@@ -1,0 +1,45 @@
+name: macOS lock ownership check
+on:
+  push:
+    branches: [lane/mac-lock-start-identity-check]
+permissions:
+  contents: read
+jobs:
+  lock:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      DO_NOT_TRACK: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - name: Confirm product revision
+        run: |
+          test "$(git rev-parse HEAD^)" = 3e04b8e02305bfb3afb8b8983489d2d345e42576
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/mac-lock-start-identity-check.yml
+      - run: pnpm install --frozen-lockfile
+      - id: build
+        run: pnpm --filter @cotal-ai/core build
+      - name: Lock suites
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          umask 077
+          export TMPDIR="$(mktemp -d "$HOME/lock-suite.XXXXXXXX")"
+          failed=0
+          for suite in stat link reclaim-deadline wake; do
+            pnpm exec tsx "packages/core/smoke/advisory-lock-$suite.smoke.ts" || failed=1
+          done
+          exit "$failed"
+      - name: Core and smoke types
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm --filter @cotal-ai/core typecheck
+      - name: Documentation and comments
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm check:docs-voice && pnpm check:docs-literals && pnpm check:doc-comments
