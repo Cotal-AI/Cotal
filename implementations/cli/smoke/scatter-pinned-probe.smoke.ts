@@ -417,7 +417,8 @@ try {
   check("the spawn refuses TARGET_UNAVAILABLE, exit 2, saying the launch was not sent, with no request id",
     unanswered.status === 2 && silent?.error?.code === "TARGET_UNAVAILABLE" && silent.error.message === "no manager answered, so the launch was not sent and nothing was launched" && silent.target?.requestId === undefined,
     { status: unanswered.status, out: unanswered.stdout.slice(0, 900), err: unanswered.stderr.slice(-600) });
-  // This folder's own stack records a running manager. Two are registered, so the silence may be the other one's.
+  // This folder's own stack records a running manager. The request waits on the queue all managers
+  // share, so nothing shows that this one is the silent one.
   recordMesh({ space: SPACE, server: SERVERS, root: rootLive, mode: "auth", origin: "up", ts: new Date().toISOString() });
   const ownManager = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "supervise"], { stdio: "ignore" });
   const releaseOwn = teardownOnSignal(ownManager);
@@ -426,8 +427,8 @@ try {
   const shared = await cli(["spawn", "nobody", "-d", "--json", "--space", SPACE]);
   let sharedReply: { error?: { code?: string; message?: string; remedy?: string } } | undefined;
   try { sharedReply = JSON.parse(shared.stdout); } catch { /* reported below */ }
-  check("with two managers registered the spawn does not blame the one this folder runs, nor advise to end it",
-    shared.status === 2 && sharedReply?.error?.code === "TARGET_UNAVAILABLE" && sharedReply.error.message?.startsWith("no manager answered (the request goes to one of this space's 2 managers)") === true &&
+  check("with a manager of this folder running, the unanswered spawn names no process and advises no kill",
+    shared.status === 2 && sharedReply?.error?.code === "TARGET_UNAVAILABLE" && sharedReply.error.message === "no manager answered, so the launch was not sent and nothing was launched" &&
       sharedReply.error.remedy?.includes("--on <instance>") === true && !shared.stdout.includes("kill") && !shared.stdout.includes(`pid ${ownManager.pid}`),
     { status: shared.status, out: shared.stdout.slice(0, 900), err: shared.stderr.slice(-600) });
   rmSync(ownPidfile, { force: true });

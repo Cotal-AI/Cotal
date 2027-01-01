@@ -980,9 +980,9 @@ async function managerProcess(target: MeshTarget | undefined, state: PidfileStat
 
 /** One probe of the space's manager service endpoint. Only a definitive no-answer is
  *  `not-answering`; a refused probe or an `unavailable` user-mode credential is `unchecked`, so a
- *  failed probe never reads as a dead rail. The operator's credential calls the class rail, so with
- *  `instanceId` an answer from another manager instance is `unchecked` too. Omitting
- *  `instanceId` leaves the answer unpinned, for a probe that is not attributing a local process. */
+ *  failed probe never reads as a dead rail. With `instanceId` the probe goes to that manager's own
+ *  address, so a no-answer is that manager's. Without it any manager of the space may be asked, for
+ *  a probe that is not attributing a local process. */
 async function managerEndpoint(target: MeshTarget, instanceId?: string): Promise<ManagerObservation> {
   try {
     let status: ManagerServiceStatus;
@@ -991,7 +991,7 @@ async function managerEndpoint(target: MeshTarget, instanceId?: string): Promise
       if (credential.kind !== "user") return { endpoint: "unchecked" };
       status = await userManagerStatus(target, instanceId);
     } else {
-      status = await managerServiceHealth(target, await staticServiceAuth(target.auth));
+      status = await managerServiceHealth(target, await staticServiceAuth(target.auth, instanceId), instanceId);
     }
     if (instanceId !== undefined && status.instanceId !== instanceId) return { endpoint: "unchecked" };
     return { endpoint: "answered", ...(typeof status.instanceId === "string" && status.instanceId ? { instanceId: status.instanceId } : {}) };
@@ -1002,14 +1002,15 @@ async function managerEndpoint(target: MeshTarget, instanceId?: string): Promise
 
 /** A controller stack's manager is an owned service, and its instance record reads `running` while
  *  the process lives, a hung one included. So a running stack manager gets the probe the legacy
- *  manager row gets. In user mode only an answer from the instance this root persisted counts. */
+ *  manager row gets, at its own address: the Next of a silent one ends its process. In user mode only
+ *  the instance this root persisted is asked. */
 async function readStackManager(target: MeshTarget, services: OwnedServiceStatus): Promise<StatusResult["stackManager"]> {
   const row = services.instances?.find((item) => item.definition === STACK_DEFINITION.manager && item.observedProcess === "running");
   if (!row?.pid) return undefined;
   const unchecked = { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" } as const;
   if (!usesRecordedBroker(target)) return unchecked;
   const pin = target.mode === "user" ? localManagerInstanceId(target.root, target.space) : row.nativeEndpoint?.instanceId;
-  if (target.mode === "user" && pin === undefined) return unchecked;
+  if (pin === undefined) return unchecked;
   const suspended = processStopped(row.pid);
   const { endpoint } = await managerEndpoint(target, pin);
   return { instanceId: row.instanceId, pid: row.pid, endpoint, ...(suspended && endpoint === "not-answering" && processStopped(row.pid) ? { suspended: true } : {}) };

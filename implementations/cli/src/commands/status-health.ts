@@ -1,5 +1,6 @@
 import { lstatSync } from "node:fs";
 import {
+  BASELINE_LIFECYCLE_ENDPOINT,
   drainAndClose,
   CotalEndpoint,
   dialerFor,
@@ -324,12 +325,14 @@ async function requireGreeting(target: MeshTarget): Promise<void> {
 
 /** The static arm's one-shot service instrument, unchanged from before the user-mode fix: a fresh
  *  identity, its minted deployer credential, and the caller triple on the SAME identity — a
- *  mismatched random actor would turn an authorized manager into a false no-answer. */
-export async function staticServiceAuth(auth: SpaceAuth | undefined): Promise<{ creds?: string; caller: { owner: string; actor: string; uid: string } }> {
+ *  mismatched random actor would turn an authorized manager into a false no-answer. With
+ *  `instanceId` the credential can also ask that one manager at its own address. */
+export async function staticServiceAuth(auth: SpaceAuth | undefined, instanceId?: string): Promise<{ creds?: string; caller: { owner: string; actor: string; uid: string } }> {
   const serviceIdentity = newIdentity();
   const serviceUid = mintLifecycleUid();
+  const own = instanceId === undefined ? {} : { endpointCapabilities: ["describe", "status"].map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command, instanceId })) };
   return {
-    creds: auth ? await mintCreds(auth, serviceIdentity, "deployer", { lifecycleUid: serviceUid }) : undefined,
+    creds: auth ? await mintCreds(auth, serviceIdentity, "deployer", { lifecycleUid: serviceUid, ...own }) : undefined,
     caller: { owner: "local", actor: serviceIdentity.id, uid: serviceUid },
   };
 }
@@ -349,10 +352,12 @@ export type ManagerServiceStatus = {
 
 /** A service registration is the health target itself.  Calling its `status` command through a
  * generic endpoint does not work on this base because a passive status endpoint has no v0.4 caller
- * rail; a one-shot standalone caller does. */
+ * rail; a one-shot standalone caller does. `instanceId` asks that manager at its own address, so its
+ * silence is that manager's; without it any manager of the space may be the one asked. */
 export async function managerServiceHealth(
   target: MeshTarget,
   auth: ({ creds?: string } | { bearer: string; sentinelCreds: string }) & { caller: { owner: string; actor: string; uid: string } },
+  instanceId?: string,
 ): Promise<ManagerServiceStatus> {
   await requireGreeting(target);
   const nc = await dialerFor(target.server)({
@@ -367,7 +372,7 @@ export async function managerServiceHealth(
     maxReconnectAttempts: 0,
   });
   try {
-    const service = await resolveService(nc, target.space, "manager", auth.caller, { deadlineMs: 3_000, commands: ["status"] });
+    const service = await resolveService(nc, target.space, "manager", auth.caller, { deadlineMs: 3_000, commands: ["status"], ...(instanceId === undefined ? {} : { instanceId }) });
     const response = await invokeRepairingSplit(nc, target.space, service, "status", undefined, { deadlineMs: 3_000 });
     if (response.reply.ok !== true)
       throw new EpEnvelopeError(response.reply.error.code === "unavailable" ? "unavailable" : "failed-precondition", response.reply.error.message);
