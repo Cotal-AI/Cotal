@@ -114,7 +114,7 @@ process.exitCode = 1;
     writeFileSync(otherTranscript, "");
     await interrupted.nativeEvent({ session_id: other, hook_event_name: "SessionStart", transcript_path: otherTranscript });
     await assert.rejects(interrupted.open("local", "second_probe", session),
-      { message: "this native conversation already has a connection; disconnect it before connecting again" });
+      { message: "this native conversation already has a connection. Use that one. Only to connect under another name, space or permissions, pass it to cotal_disconnect first: that gives up any approval the person gave for it." });
     console.log("  ✓ with two conversations bound the refusal names no connection");
     const left = await tools.get("cotal_disconnect")!.call({ connection_id: id }, {});
     assert.ok(!left.isError && left.text.includes(`Disconnected ${id}`), left.text);
