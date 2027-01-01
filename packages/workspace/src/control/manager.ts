@@ -457,12 +457,13 @@ export const handoverEnd = (): number => performance.now() + HANDOVER_WAIT_MS;
 
 /** A manager that is being replaced or stopped, or that brings its agents back after a restart, refuses
  *  every request before it runs. A read has no effect, so it can be asked again until `waiting` says that
- *  nothing is left to wait for, or until `end`. The last answer is returned either way. */
+ *  nothing is left to wait for. It is not repeated at `end` or later. The last answer is returned either way. */
 export async function pastHandover<T>(end: number, ask: () => Promise<T>, waiting: (answer: T) => boolean): Promise<T> {
   for (;;) {
     const answer = await ask();
-    if (!waiting(answer) || performance.now() >= end) return answer;
-    await new Promise((resolve) => setTimeout(resolve, HANDOVER_PAUSE_MS));
+    if (!waiting(answer)) return answer;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(HANDOVER_PAUSE_MS, Math.max(0, end - performance.now()))));
+    if (performance.now() >= end) return answer;
   }
 }
 
@@ -470,9 +471,10 @@ export async function pastHandover<T>(end: number, ask: () => Promise<T>, waitin
  *  still not answered otherwise. Silence after that refusal is the time between the two managers. */
 export function handingOver(): (instances: readonly ScatterInstanceReply[]) => boolean {
   const held = new Set<string>();
+  const refused = (slot: ScatterInstanceReply) => slot.code === "unavailable" && slot.outcome === "not-executed";
   return (instances) => {
-    for (const slot of instances) if (slot.reachable && slot.code === "unavailable") held.add(slot.instanceId);
-    return [...held].some((id) => !instances.some((slot) => slot.instanceId === id && slot.reachable && slot.code !== "unavailable"));
+    for (const slot of instances) if (slot.reachable) { if (refused(slot)) held.add(slot.instanceId); else held.delete(slot.instanceId); }
+    return held.size > 0;
   };
 }
 
@@ -608,6 +610,8 @@ export interface ScatterInstanceReply {
   error?: string;
   /** The endpoint's error code beside `error`, when its refusal carried one. */
   code?: string;
+  /** What that refusal said about the request itself: `not-executed` when it did not run. */
+  outcome?: string;
   /** Set on unreachable slots only: a slot that ANSWERED needs no liveness verdict. */
   liveness?: ScatterInstanceLiveness;
   /** The host name this instance gave in its own `status` reply, when the caller asked for it.
@@ -959,7 +963,7 @@ async function gatherManagerRead(nc: NatsConnection, space: string, command: str
   const instances: ScatterInstanceReply[] = [];
   for (const [instanceId, ar] of result.replies) {
     if (ar.reply.ok === true) instances.push({ instanceId, reachable: true, data: ar.reply.data });
-    else instances.push({ instanceId, reachable: true, error: ar.reply.error?.message ?? ar.reply.error?.code ?? "error", ...(ar.reply.error?.code ? { code: ar.reply.error.code } : {}) });
+    else instances.push({ instanceId, reachable: true, error: ar.reply.error?.message ?? ar.reply.error?.code ?? "error", ...(ar.reply.error?.code ? { code: ar.reply.error.code } : {}), ...(ar.reply.error?.outcome ? { outcome: ar.reply.error.outcome } : {}) });
   }
   // A frozen instance that never answered is UNREACHABLE — surfaced, never silently dropped
   // (pin 3) — and now carries WHY it is silent, as far as this command could establish it.

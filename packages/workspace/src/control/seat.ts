@@ -130,7 +130,7 @@ export async function locateSeat(
   client: ControlClient,
   v: ConnectFlags,
   name: string,
-  opts: { onRefusal?: "exit" | "throw"; freshRelay?: boolean; includeAsleep?: boolean } = {},
+  opts: { onRefusal?: "exit" | "throw"; freshRelay?: boolean; includeAsleep?: boolean; pastHandover?: number } = {},
 ): Promise<SeatLocation> {
   // User control authority selects one manager; it does not grant the registry reads needed
   // to scatter. Carry that selection into the targeted command's fresh credential.
@@ -157,7 +157,7 @@ export async function locateSeat(
       return { space, instances };
     };
     const held = handingOver();
-    const { space, instances } = await pastHandover(handoverEnd(), look, (seen) => locateSeatIn(seen.instances, name).kind === "unknown" && held(seen.instances));
+    const { space, instances } = await pastHandover(opts.pastHandover ?? handoverEnd(), look, (seen) => locateSeatIn(seen.instances, name).kind === "unknown" && held(seen.instances));
     const loc = locateSeatIn(instances, name);
     if (loc.kind === "pin" && opts.includeAsleep) {
       const rows = instances.find((instance) => instance.instanceId === loc.instanceId)!.data as { name: string; id: string; lifecycleUid: string }[];
@@ -195,7 +195,7 @@ export async function locateSeat(
   }
   // An agent that one manager has is not kept waiting for another manager that hands over.
   const held = handingOver();
-  const census = await pastHandover(handoverEnd(), () => scatterManager(client, probe.space, probe.server, "ps", probe.auth, probe.spaceAuth), (seen) =>
+  const census = await pastHandover(opts.pastHandover ?? handoverEnd(), () => scatterManager(client, probe.space, probe.server, "ps", probe.auth, probe.spaceAuth), (seen) =>
     seen.ok ? locateSeatIn(seen.instances, name).kind === "unknown" && held(seen.instances) : (seen.unanswered === true || seen.noLiveManager === true) && held([]));
   if (!census.ok && census.noLiveManager) return { kind: "no-manager", space: probe.space, server: probe.server, native: { code: census.code, detail: census.error } };
   if (!census.ok) throw readFailure(census, { space: probe.space, scope: "all-managers" });
@@ -339,7 +339,7 @@ export async function askYourManagers(client: ControlClient, v: ConnectFlags, co
     mode ??= t.mode;
     const reply = await askManager(client, t.space, t.server, command, undefined, t.auth, "owner", undefined, { instanceId, pastHandover: end });
     if (reply.ok) instances.push({ instanceId, reachable: true, data: reply.data, ...(host ? { reportedHost: host } : {}) });
-    else if (reply.answered) instances.push({ instanceId, reachable: true, error: reply.error ?? "the manager refused the read", ...(reply.code ? { code: reply.code } : {}) });
+    else if (reply.answered) instances.push({ instanceId, reachable: true, error: reply.error ?? "the manager refused the read", ...(reply.code ? { code: reply.code } : {}), ...(reply.outcome ? { outcome: reply.outcome } : {}) });
     else if (reply.unanswered) instances.push({ instanceId, reachable: false });
     else throw managerReadFailure(reply, { space: t.space, scope: "manager", managerInstanceId: instanceId }, command, true);
   }

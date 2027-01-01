@@ -376,11 +376,11 @@ const inputRetryWords = (name: string, text: string, v: Pick<FlagValues<typeof i
 
 /** Resolve a targeted verb's manager and retain the presence-selected seat for its fresh caller.
  *  `rest` is the command words after the agent name that a remedy has to repeat. */
-export async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest: readonly string[] = [], options: { openMesh?: boolean; onRefusal?: "throw"; includeAsleep?: boolean } = {}): Promise<ManagerPin> {
+export async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest: readonly string[] = [], options: { openMesh?: boolean; onRefusal?: "throw"; includeAsleep?: boolean; pastHandover?: number } = {}): Promise<ManagerPin> {
   const named = onRemedyVerb(verb, v, rest);
   const on = await managerPin(v, named);
   if (on !== undefined) return { instanceId: on };
-  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal, freshRelay: verb === "cotal input", includeAsleep: options.includeAsleep });
+  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal, freshRelay: verb === "cotal input", includeAsleep: options.includeAsleep, pastHandover: options.pastHandover });
   if (loc.kind === "pin") return { instanceId: loc.instanceId, expectedSeat: loc.expectedSeat };
   if (loc.kind === "unpinned") return {};
   // Refused before anything is sent, as `ps` refuses, rather than after a describe no manager can answer.
@@ -964,12 +964,13 @@ async function readNamedSeat(values: FlagValues<typeof psFlags>, name: string): 
   if (name === "manager") return readSeats(values, "ps", on);
   const { mode } = await connectOrThrow(values, "observer", { readOnly: true });
   if (mode === "user") return readSeats(values, "ps", on);
-  const pin = on === undefined ? await pinForTarget({ ...values, name } as never, "cotal status", [], { openMesh: mode === "open" }) : { instanceId: on };
+  const end = handoverEnd();
+  const pin = on === undefined ? await pinForTarget({ ...values, name } as never, "cotal status", [], { openMesh: mode === "open", pastHandover: end }) : { instanceId: on };
   const t = await resolveControlTarget(values, "control-caller-privileged", pin.instanceId, { onRefusal: "throw" });
   recordOperationSpace(t.space);
   if (on !== undefined && !t.auth.bearer) await refuseUnregisteredManager(t.space, t.server, t.auth, on);
   const target = { space: t.space, scope: "agent", managerInstanceId: pin.instanceId ?? null };
-  const reply = await askManager(cliControl, t.space, t.server, "status", { name }, t.auth, "any", undefined, { ...pin, pastHandover: handoverEnd() });
+  const reply = await askManager(cliControl, t.space, t.server, "status", { name }, t.auth, "any", undefined, { ...pin, pastHandover: end });
   if (!reply.ok) throw readFailure(reply, target);
   const instanceId = reply.managerInstanceId ?? pin.instanceId;
   if (!instanceId) throw new CommandFailure("failed", "OPERATION_FAILED", "the manager did not attribute its named agent read", { target });

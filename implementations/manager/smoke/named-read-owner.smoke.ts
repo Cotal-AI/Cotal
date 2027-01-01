@@ -381,6 +381,9 @@ try {
   const held = await handingOver("locate-held", 6_000, () => locateSeat(unseen, ctx, "second", { onRefusal: "throw" }));
   check("an agent on the one that hands over is located once it serves again",
     held.prepared && held.result.kind === "pin" && held.result.instanceId === iid2 && held.tookMs >= 6_000, held);
+  const spent = await handingOver("locate-spent", undefined, () => locateSeat(unseen, ctx, "second", { onRefusal: "throw", pastHandover: performance.now() }));
+  check("a lookup whose command has used up its time asks once and does not start a new wait",
+    spent.prepared && spent.result.kind === "unknown" && spent.tookMs < 10_000, spent);
   // Stop only the owned manager's serving connection while its real seat continues publishing.
   (m1 as unknown as Priv).leaseStopping = true;
   await (m1 as unknown as Priv).servePlane.serviceServe.nc.close();
