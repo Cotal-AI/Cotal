@@ -164,10 +164,13 @@ for (const [op, words] of [["login-start", "signing in"], ["register", "register
 {
   const helper = readFileSync(new URL("../../desktop/src-tauri/installers/service-update.mjs", import.meta.url), "utf8");
   const timeouts = /\? 70_000 : 25_000\)/.exec(helper) ? { probe: 70_000, commit: 25_000 } : undefined;
-  const commitBound = exported.RETAIN_COMMIT_BOUND_MS, probeBound = exported.RETAIN_PROBE_BOUND_MS;
+  const commitBound = exported.RETAIN_COMMIT_BOUND_MS, probeBound = exported.RETAIN_PROBE_BOUND_MS, stopBound = exported.STOP_PROBE_BOUND_MS;
   check("f1-order: the service's commit bound is below setup's 25 s commit wait, and its probe bound below setup's 70 s probe wait",
     timeouts !== undefined && typeof commitBound === "number" && typeof probeBound === "number"
       && commitBound > 0 && commitBound < timeouts.commit && probeBound > 0 && probeBound < timeouts.probe, { timeouts, commitBound, probeBound });
+  const look = Number(/reason: "observation-timeout" \}\), (\d+)_000\)/.exec(readFileSync(new URL("../daemon/install.ts", import.meta.url), "utf8"))?.[1]) * 1000;
+  check("f1-order: an ordinary stop's probe gets the whole of one look, and is answered before setup stops waiting",
+    timeouts !== undefined && typeof stopBound === "number" && look > 0 && stopBound > look && stopBound < timeouts.probe, { timeouts, look, stopBound });
 }
 
 {

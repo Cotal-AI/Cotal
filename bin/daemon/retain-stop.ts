@@ -31,6 +31,10 @@ export const RETAIN_COMMIT_BOUND_MS = 20_000;
  *  fence until it settles, and only then is the fence given back. */
 export const RETAIN_PROBE_BOUND_MS = 60_000;
 
+/** How long an ordinary stop's probe may look at the launch provenance before its requester is answered. One look takes up
+ *  to 65 s, and a second requester waits for the first one's look before its own. Every requester waits 70 s. */
+export const STOP_PROBE_BOUND_MS = 67_000;
+
 type Observation = boolean | { state: "owned" | "not-owned" | "unknown" } | undefined;
 type Code = "DEPENDENCY_UNAVAILABLE" | "HANDOFF_UNAVAILABLE" | "HANDOFF_NOT_HELD" | "HANDOFF_CHANGED" | "HANDOFF_BUSY";
 type Refusal = [code: Code, message: string];
@@ -62,16 +66,16 @@ interface Deps {
   platform?: string;
 }
 
-const TIMED_OUT = Symbol("timed out");
+export const TIMED_OUT = Symbol("timed out");
 
 /** The value, or TIMED_OUT once `ms` pass first. The work itself keeps running. */
-function within<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+export function within<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([work, new Promise<typeof TIMED_OUT>(resolve => { timer = setTimeout(() => resolve(TIMED_OUT), ms); })])
     .finally(() => clearTimeout(timer));
 }
 
-const seconds = (ms: number) => {
+export const seconds = (ms: number) => {
   const n = Math.max(1, Math.ceil(ms / 1000));
   return `${n} second${n === 1 ? "" : "s"}`;
 };

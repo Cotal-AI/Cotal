@@ -32,6 +32,30 @@ try {
   console.log(`Retained restart refusal fixture: ${root}`);
 }
 
+{
+  const dir = join(root, "r2"), state = join(root, "s2");
+  for (const path of [dir, state]) mkdirSync(path, { mode: 0o700 });
+  const paths = { dir, state, socket: join(dir, "d.sock"), lock: join(state, "daemon.lock") };
+  let looked = (_allowed: boolean): void => {};
+  const daemon = await serveDaemon({ paths, version: "0.0.0-slow", sessionDir: state, stopAllowed: () => new Promise<boolean>(resolve => { looked = resolve; }), stopProbeMs: 50 });
+  const socket = await openVerified({ paths });
+  try {
+    await assert.rejects(requestInstalledDaemon(socket, "daemon-stop", false, 10_000), (error: unknown) => {
+      assert.ok(error instanceof CommandFailure);
+      assert.deepEqual(error.native, { code: "DEPENDENCY_UNAVAILABLE", detail: "the check of the daemon's native launch provenance did not finish in 1 second; it was not stopped" });
+      return true;
+    });
+    looked(true);
+    await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(requestInstalledDaemon(socket, "daemon-stop", true), /DEPENDENCY_UNAVAILABLE: the daemon has no verified native launch provenance; it was not stopped/);
+    assert.equal((await requestInstalledDaemon(socket, "status")).version, "0.0.0-slow", "a yes after the refusal stops nothing");
+    console.log("PASS a launch check that takes too long is refused by name, and its late yes stops nothing");
+  } finally {
+    socket.destroy();
+    await daemon.close();
+  }
+}
+
 const invalid = [
   { v: 999 }, { id: "unrelated" }, { event: "login-result" },
   { error: null }, { error: { code: 42, message: "untrusted" } },
