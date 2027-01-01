@@ -1,0 +1,34 @@
+name: macOS recovery with a physical home
+on:
+  push:
+    branches: [lane/mac-recovery-physical]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: pnpm
+      - name: Confirm only the fixture changed
+        run: |
+          test "$(git rev-parse HEAD^)" = 6b1353060b65738981756e97fcc61b8927488ac7
+          test "$(git rev-parse HEAD~2)" = 2bfd0e09e157b2666cbef59f6e0f9503dede4e23
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/mac-recovery-physical.yml
+          test "$(git diff --name-only HEAD~2 HEAD^)" = implementations/cli/smoke/update-recovery-retirement.smoke.ts
+      - run: pnpm install --frozen-lockfile
+      - id: build
+        run: pnpm --filter 'cotal-ai...' build
+      - name: Recovery retirement
+        run: pnpm exec tsx implementations/cli/smoke/update-recovery-retirement.smoke.ts
+      - name: CLI smoke types
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm --filter @cotal-ai/cli exec tsc -p tsconfig.smoke.json
