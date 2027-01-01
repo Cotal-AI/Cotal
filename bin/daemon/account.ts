@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { measureComputerVitals, type ComputerVitals } from "@cotal-ai/manager/vitals";
@@ -18,7 +19,7 @@ import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 import { askAccount, changedSince, SwitchKept, type SwitchOn } from "./space-switch.js";
 
 const ACCOUNT_POLL_MS = 5_000;
-type AccountContext = { state: AccountComputerStatus; recordError?: string; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead; watch?: boolean };
+type AccountContext = { state: AccountComputerStatus; recordError?: string; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead; watch?: boolean; signIn?: string };
 
 function readSignedOutIdp(home: string): string | undefined {
   const file = join(home, "daemon", "signed-out-account.json");
@@ -307,6 +308,19 @@ function agentsRunHere(reconciler: ReturnType<typeof createAccountReconciler>, o
   try { const held = reconciler.custody(owner); return reconciler.view().some(row => row.observed === "connected" && held.has(row.space)); } catch { return false; }
 }
 
+/** What is kept of a saved sign-in to tell a later one from it. Never the sign-in itself. */
+function signInMark(session: ReturnType<typeof loadIdpSession>): string | undefined {
+  return session?.token ? createHash("sha256").update(session.token).digest("hex") : undefined;
+}
+
+/** Whether the same person has signed in again since the host refused the sign-in this account was last asked with. `cotal login` only
+ *  saves the new one and tells the service nothing. A computer that was removed from the account waits for a sign-in made through the service. */
+function signedInSince(context: AccountContext | undefined, account: { sub: string }, session: ReturnType<typeof loadIdpSession>): boolean {
+  if (context?.state.mode !== "sign-in-required" || context.state.reason === "computer-removed" || context.work || context.signIn === undefined) return false;
+  const mark = signInMark(session);
+  return mark !== undefined && mark !== context.signIn && session!.sub === account.sub;
+}
+
 /** An answer from the host counts for the account's health, and what fails here after it is logged again. */
 function pollEnded(context: AccountContext, reconciler: ReturnType<typeof createAccountReconciler>, owner: string, transient: boolean): void {
   const answered = !transient && context.state.mode !== "sign-in-required";
@@ -354,9 +368,13 @@ export function createAccountComputer(home: string, version: string, reconciler:
     if (signedOutIdp) { signedOutIdp = undefined; clearSignedOutIdp(home); }
     for (const key of contexts.keys()) if (!accounts.some(account => account.ownerKey === key)) { contexts.get(key)!.abort.abort(); contexts.delete(key); }
     accounts.forEach((account) => {
+      const session = loadIdpSession(home, account.idpUrl);
+      if (signedInSince(contexts.get(account.ownerKey), account, session)) {
+        log("daemon: account computer has a new sign-in");
+        contexts.get(account.ownerKey)!.abort.abort(); contexts.delete(account.ownerKey);
+      }
       const context = accountContext(contexts.get(account.ownerKey), () => observedComputerId(home, account, observe), () => computerRecordProblem(home, account), log);
       const { machineId } = context.state;
-      const session = loadIdpSession(home, account.idpUrl);
       Object.assign(context.state, { idpUrl: account.idpUrl, sub: account.sub, label: session?.label, computer: name });
       if (context.cloud?.state === "retrying") {
         context.cloud.notice = accountCloudNotice(context.cloud, Date.now(), retried(context));
@@ -369,6 +387,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       const now = Date.now();
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
       const hooks = { beginRetry, finishRetry, requireSignIn, log };
+      context.signIn = signInMark(session);
       context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { pollEnded(context, reconciler, account.ownerKey, polled.transient); if (!polled.transient && !paused && !stopped) watches.follow(context); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted || saved.threw(error)) return;
         // An unreadable list of spaces is not the host's refusal: its answer stands. So does a sign-in the host asked for meanwhile.

@@ -75,6 +75,8 @@ let mode = 200, puts = 0, gets = 0, tokens = 0;
 const asked = () => gets + puts;
 /** When each of those requests arrived. */
 const askedAt: number[] = [];
+/** The sign-in saved on this computer. Every request must carry this one. */
+let savedSession = "fixture-session";
 let tokenStatus = 200;
 let refusal: Record<string, unknown> | undefined;
 let retryAfter: string | undefined;
@@ -87,6 +89,9 @@ let holdGet = false;
 /** Hold the next GET, or the next request of either kind. */
 let holdNext: "get" | "any" | undefined;
 let heldReply: import("node:http").ServerResponse | undefined;
+/** Hold the next answer of the token route. */
+let holdToken = false;
+let heldToken: import("node:http").ServerResponse | undefined;
 const isolatedHosts = new Map<string, ReturnType<typeof recordIsolationHost>>();
 const recordUnavailable = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer. Sign out and sign in again to list this computer anew.";
 function recordIsolationHost() {
@@ -136,9 +141,9 @@ function isolationReply(req: import("node:http").IncomingMessage, res: import("n
 const fixture = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   if (isolatedHosts.size) { isolationReply(req, res); return; }
-  assert.equal(req.headers.authorization, "Bearer fixture-session");
+  assert.equal(req.headers.authorization, `Bearer ${savedSession}`);
   const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
-  if (req.url === "/api/auth/token") { tokens++; res.writeHead(tokenBody.token ? tokenStatus : 401); res.end(JSON.stringify(tokenBody.token ? tokenBody : {})); return; }
+  if (req.url === "/api/auth/token") { tokens++; if (holdToken) { heldToken = res; return; } res.writeHead(tokenBody.token ? tokenStatus : 401); res.end(JSON.stringify(tokenBody.token ? tokenBody : {})); return; }
   if (!machine) { res.writeHead(404); res.end("{}"); return; }
   askedAt.push(Date.now());
   if (req.method === "PUT") {
@@ -1120,6 +1125,33 @@ try {
   daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
   await until(() => tokens > rejectedTokens && daemon.status().account?.mode === "sign-in-required" && daemon.status().account?.message === "sign in again", "a rejected session asks for a sign-in after the refusal whose token check fails", 30_000);
   const stoppedRejected = asked(); await sleep(5_500); assert.equal(asked(), stoppedRejected, "a rejected session stops");
+  // `cotal login` in a terminal saves a sign-in and tells the service nothing. The same sign-in written again isn't a new one.
+  const signInByHand = (token: string) => { savedSession = token; saveIdpSession(machineHome, idpUrl, { token, sub: "owner", label: "owner@example.test", expiresAt: Date.now() / 1000 + 7200 }); };
+  mode = 200; tokenBody = { token: "fixture-jwt" }; signInByHand("fixture-session");
+  await sleep(5_500); assert.equal(asked(), stoppedRejected, "the refused sign-in isn't asked again when its file is written again");
+  assert.equal(daemon.status().account?.mode, "sign-in-required");
+  mode = 401; tokenBody = {}; const refusedBefore = asked(), refusedTokens = tokens; signInByHand("fixture-session-refused-too");
+  await until(() => asked() > refusedBefore && tokens > refusedTokens && daemon.status().account?.mode === "sign-in-required", "a new sign-in that is refused as well is asked for again", 20_000);
+  await sleep(16_000);
+  assert.deepEqual([asked() - refusedBefore, tokens - refusedTokens, daemon.status().account?.mode], [1, 1, "sign-in-required"], "it is tried once, and then the service waits over three checks");
+  mode = 200; tokenBody = { token: "fixture-jwt" };
+  const putsBefore = puts, getsBefore = gets; signInByHand("fixture-session-by-hand");
+  await until(() => puts > putsBefore && gets > getsBefore && daemon.status().account?.mode === "account" && daemon.status().account?.message === undefined, "a new sign-in of the same person is taken up without a restart", 20_000);
+  assert.equal(daemon.status().account?.hostSupport, "supported");
+  assert.equal(daemon.status().account?.accounts?.length, 1, "the account is listed once");
+  console.log("ok a sign-in made by hand in a terminal is taken up by the running service");
+  // The host refuses a request with the old sign-in, and its last word on that sign-in comes only after a new one was saved.
+  mode = 401; holdToken = true;
+  await until(() => heldToken !== undefined, "the refused request asks whether its sign-in still stands", 20_000);
+  const late = heldToken!, listed = daemon.status().account?.desiredRevision, lateBefore = asked();
+  holdToken = false; heldToken = undefined; mode = 200; revision++; etag = '"late"';
+  signInByHand("fixture-session-meanwhile");
+  late.writeHead(401); late.end("{}");
+  await until(() => daemon.status().account?.mode === "sign-in-required", "the late refusal ends the old sign-in", 5_000);
+  assert.deepEqual([asked(), daemon.status().account?.desiredRevision], [lateBefore, listed], "nothing is asked with the old sign-in any more, and nothing of its answer is applied");
+  await until(() => asked() >= lateBefore + 2 && daemon.status().account?.mode === "account" && daemon.status().account?.desiredRevision === revision, "the service goes on with the new sign-in", 20_000);
+  assert.equal(daemon.status().account?.message, undefined);
+  console.log("ok a late refusal of the old sign-in doesn't touch the new one");
   await daemon.close(); mode = 200; tokenBody = { token: "fixture-jwt" }; const returned = gets;
   daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
   await until(() => gets > returned, "registration is asked again after the rejected session", 20_000);
@@ -1159,8 +1191,8 @@ try {
   await until(() => asked() > afterLimit, "the rate limit is asked again after the host's wait", 16_000);
   assert.ok(Date.now() - limitedAt >= 8_000, "the observed wait covers the host's nine seconds");
   retryAfter = undefined;
-  mode = 200; revision = 3; const healing = gets;
-  await until(() => gets > healing && daemon.status().account?.cloud === undefined && daemon.status().account?.desiredRevision === 3, "a later 200 clears the retry", 20_000);
+  mode = 200; revision = 4; const healing = gets;
+  await until(() => gets > healing && daemon.status().account?.cloud === undefined && daemon.status().account?.desiredRevision === 4, "a later 200 clears the retry", 20_000);
   refusal = { code: "computer-removed" }; mode = 401; holdNext = "any"; const removed = asked();
   await until(() => heldReply !== undefined && asked() > removed, "the next request waits for the removal", 20_000);
   holdNext = undefined; const answered = heldReply!; heldReply = undefined;
@@ -1173,6 +1205,9 @@ try {
   assert.equal(removedStatus.result.account?.reason, "computer-removed");
   assert.equal(removedStatus.result.account?.message, "This computer was removed from your account. Sign in to add it back.");
   const halted = asked(); await sleep(5_500); assert.equal(asked(), halted, "a removed computer stops");
+  signInByHand("fixture-session-after-removal");
+  await sleep(5_500); assert.equal(asked(), halted, "a sign-in made by hand doesn't list a removed computer again");
+  assert.equal(daemon.status().account?.reason, "computer-removed");
   mode = 404; refusal = undefined; tokenBody = { token: "fixture-jwt" }; await daemon.close();
   daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
   await until(() => daemon.status().account?.mode === "per-space", "404 explicitly reports unsupported per-space mode");
