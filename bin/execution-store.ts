@@ -125,10 +125,10 @@ export function retainExecutionGeneration(installedRoot: string, verifiedSource:
   const staging = mkdtempSync(join(store, ".preparing-"));
   try {
     const root = join(staging, "cotal-ai");
-    // Most files of a release are those of the selected one. Cloned from there, they take no disk space of their own, and the
-    // two stay separate files: a write to one never reaches the other.
-    const selected = selectedGeneration(installedRoot, store), unchanged = new Map<string, string[]>();
-    const changed = selected && clonesFiles(join(selected, "package.json"), join(staging, "clone")) && ((from: string, to: string): boolean => {
+    // Most files of a release are those of the version in use: the selected one, or the installed package before any is selected.
+    // Cloned from there, they take no disk space of their own, and the two stay separate files: a write to one never reaches the other.
+    const selected = selectedGeneration(installedRoot, store) ?? installedRoot, unchanged = new Map<string, string[]>();
+    const changed = clonesFiles(join(selected, "package.json"), join(staging, "clone")) && ((from: string, to: string): boolean => {
       const kept = join(selected, relative(verifiedSource, from)), directory = dirname(to);
       if (!sameFile(from, kept)) return true;
       const files = unchanged.get(directory);
