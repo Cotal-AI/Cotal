@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
-import { meshesDir, removeMesh } from "@cotal-ai/workspace";
+import { meshesDir, recordMesh, removeMesh } from "@cotal-ai/workspace";
 import type { createAccountReconciler } from "../daemon/account-reconcile.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { managerStatusScopeRefusal } from "../daemon/manager-start-failure.js";
@@ -51,7 +51,7 @@ const ready = (origin: string, slug: string) => ({
   },
 });
 const unavailable = (slug: string) => ({ id: `id-${slug}`, slug, name: slug, kind: "team", role: "member", unavailable: "the space is not served right now" });
-const sentence = (name: string) => `daemon: the Manager for ${name} did not start; trying again when the list changes or in 30 seconds`;
+const sentence = (name: string, reason: string) => `daemon: the Manager for ${name} did not start; trying again when the list changes or in 30 seconds. Reason: ${reason}`;
 
 const changed = (row: ReturnType<typeof ready>, change?: "registration") =>
   change === "registration" ? { ...row, registration: { ...row.registration, server: "nats://127.0.0.1:2" } } : row;
@@ -233,6 +233,25 @@ cell("signing out an account that also lists a held space leaves the holder's ho
   run => run.logged[1] === 1 && run.logged[2] === 1 ? { pass: "no second attempt at the holder's unchanged list after the other account signed out" }
     : { fail: `${run.logged[2]} attempts after the other account signed out, expected 1` });
 
+// Two signed-in accounts list a space whose name a registration made here by hand already has, so neither can save it. Their rows differ,
+// as the rows of two accounts do. The list after the hold is the run's own control that an attempt is counted.
+const byHand = () => recordMesh({ space: "alpha", server: "nats://127.0.0.1:9", root: process.env.COTAL_HOME!, mode: "auth", origin: "manual", ts: new Date().toISOString() });
+const later = () => { const now = Date.now; Date.now = () => now() + 31_000; };
+const twoAccounts = await reconcile([
+  { row: "ready", revision: 1, before: byHand }, { row: "ready", revision: 7, as: "other" }, { row: "ready", revision: 1 }, { row: "ready", revision: 7, as: "other" },
+  { row: "ready", revision: 1, before: later }, { row: "ready", revision: 7, as: "other" }]);
+cell("two accounts whose lists both fail on one space are tried once each inside the hold", twoAccounts, run => run.logged[0] === 1 && run.logged[5] > run.logged[3],
+  run => run.logged[1] === 2 && run.logged[3] === 2 && run.logged[5] === 4 ? { pass: "two attempts across four unchanged lists, two more after the hold" }
+    : { fail: `${run.logged[3]} attempts across four unchanged lists and ${run.logged[5]} after the hold, expected 2 and 4` });
+
+// The second account takes the space off its list and puts it back while the first account still waits. That is a new request of its own.
+const putBack = await reconcile([
+  { row: "ready", revision: 1, before: byHand }, { row: "ready", revision: 7, as: "other" }, { row: "none", revision: 7, as: "other" }, { row: "ready", revision: 7, as: "other" },
+  { row: "ready", revision: 1 }]);
+cell("a space that one of two accounts took away and brought back is tried for that account only", putBack, run => run.logged[0] === 1 && run.logged[1] === 2,
+  run => run.logged[3] === 3 && run.logged[4] === 3 ? { pass: "one more attempt for the account that brought it back, none for the other" }
+    : { fail: `${run.logged[3]} attempts after it was brought back and ${run.logged[4]} after the other account's list, expected 3 and 3` });
+
 // A space that was never saved, taken out of the list and put back unchanged, is a new request for it.
 const dropped = await reconcile([{ row: "unavailable", revision: 1 }, { row: "none", revision: 1 }, { row: "unavailable", revision: 1 }]);
 cell("a space the list took away and brought back is tried at the list that brings it back", dropped, run => run.logged[0] === 1,
@@ -270,18 +289,21 @@ cell("guard: a list from before the removal doesn't bring the space back, and a 
 
 const scoped = await reconcile([{ row: "ready", revision: 1 }], "alpha", true);
 cell("log: a start the broker refuses for the spawn scope leaves exactly one line, with the fixed text", scoped, run => run.starts[0] === 1,
-  run => run.lines.length === 1 && run.lines[0] === sentence("alpha") ? { pass: "one line, the fixed text with the space's name" }
+  run => run.lines.length === 1 && run.lines[0] === sentence("alpha", "the broker refused the Manager status request") ? { pass: "one line, the fixed text with the space's name" }
     : { fail: `${run.lines.length} lines for one refused start, or a line that is not the fixed text` });
 
 const written = await newLines();
 if (written === undefined) report("log: one failed attempt leaves exactly one line, with the fixed text", "NOT REACHED", "the daemon did not reach the failed attempt");
-else report("log: one failed attempt leaves exactly one line, with the fixed text", written.length === 1 && written[0] === sentence("alpha") ? "PASS" : "FAIL",
-  written.length === 1 && written[0] === sentence("alpha") ? "one line, the fixed text with the space's name" : `${written.length} lines for one failed attempt, or a line that is not the fixed text`);
+else report("log: one failed attempt leaves exactly one line, with the fixed text", written.length === 1 && written[0] === sentence("alpha", "account space is currently unavailable") ? "PASS" : "FAIL",
+  written.length === 1 && written[0] === sentence("alpha", "account space is currently unavailable") ? "one line, the fixed text with the space's name" : `${written.length} lines for one failed attempt, or a line that is not the fixed text`);
+
+cell("log: a space that a registration made here by hand holds is named as the reason", twoAccounts, run => run.lines.length > 0,
+  run => run.lines[0] === sentence("alpha", "a different local registration owns this space name") ? { pass: "the line says what holds the name" } : { fail: "the line does not say what holds the name" });
 
 // The slug is the account host's text. A name that is not a space name must not reach the log line.
 const unsafe = await reconcile([{ row: "unavailable", revision: 1 }], "al\npha");
 cell("log: a slug with a line break gives one line that does not name it", unsafe, run => run.lines.length > 0,
-  run => run.lines.length === 1 && run.lines[0] === sentence("a space") ? { pass: "one line, the fixed text for an unnamed space" }
+  run => run.lines.length === 1 && run.lines[0] === sentence("a space", "account space is currently unavailable") ? { pass: "one line, the fixed text for an unnamed space" }
     : { fail: `${run.lines.length} lines, or a line that is not the fixed text for an unnamed space` });
 
 emitSentinel({ passed, failed });
