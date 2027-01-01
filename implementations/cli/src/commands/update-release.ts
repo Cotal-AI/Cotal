@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
-import { macStartEvidence, runningTimer } from "@cotal-ai/core";
+import { runningTimer } from "@cotal-ai/core";
 import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, timeUpdatePart, updateStep, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
 import { archiveDigests, archiveMatchesIntegrity, releaseArchiveMetadata } from "../lib/release-archive.js";
@@ -446,10 +446,7 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime, t
     if (process.platform === "linux" || process.platform === "darwin") {
       const start = processStartToken(process.pid);
       if (!start) throw new Error("cannot identify the archive cache owner");
-      const { darwinStartMs } = macStartEvidence(process.pid);
-      // Older cleaners skip an unfamiliar third line instead of trusting the local time.
-      const utc = darwinStartMs === undefined ? "" : `utc:${darwinStartMs}\n`;
-      writeFileSync(join(cache, ".owner"), `${process.pid}\n${start}\n${utc}`, { mode: 0o600, flag: "wx" });
+      writeFileSync(join(cache, ".owner"), `${process.pid}\n${start}\n`, { mode: 0o600, flag: "wx" });
     }
     const part = <T>(name: "archives-view" | "archives-cache", work: () => Promise<T>): Promise<T> => timed ? timeUpdatePart(name, work) : work();
     await part("archives-view", () => readReleaseMetadata(version, rt, cache, options, pending, names, cancel, timeouts));

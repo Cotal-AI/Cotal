@@ -86,14 +86,12 @@ export function collectUpdateCaches(parent: string): void {
     const file = join(cache, ".owner");
     const info = lstatSync(file);
     if (!info.isFile() || info.uid !== uid || info.size > 256 || (info.mode & 0o077) !== 0) return false;
-    // A closure cache carries its installation key. Only Mac archive checks add a UTC line.
-    const owner = /^([1-9]\d*)\n([^\r\n]+)\n(?:(?:([a-f0-9]{64})|utc:([1-9]\d{0,15}))\n)?$/.exec(readFileSync(file, "utf8"));
+    const owner = /^([1-9]\d*)\n([^\r\n]+)\n(?:([a-f0-9]{64})\n)?$/.exec(readFileSync(file, "utf8"));
     const pid = Number(owner?.[1]);
     if (!owner || owner[3] !== key || !Number.isSafeInteger(pid) || pid <= 1) return false;
-    const utc = owner[4] === undefined ? undefined : Number(owner[4]);
-    if (utc !== undefined && (process.platform !== "darwin" || !Number.isSafeInteger(utc) || utc % 1000 !== 0)) return false;
+    // The cache has only local start text. A different Mac display cannot prove PID reuse.
     const current = recoveryProcessStartToken(pid);
-    return current === undefined || processStartMatches(pid, owner[2], utc, current) === false;
+    return current === undefined || processStartMatches(pid, owner[2], undefined, current) === false;
   };
   const absentGroup = (pid: number): boolean => {
     if (!Number.isSafeInteger(pid) || pid < 2) return false;

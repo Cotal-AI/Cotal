@@ -96,16 +96,7 @@ const specsOf = (calls: Fake["calls"]): string[][] => calls.filter(call => call.
 // A clean check: every package is read once, every archive is requested once, and the work overlaps but stays bounded.
 {
   const run = fake();
-  let owner = "";
-  if (process.platform === "darwin") {
-    const npm = run.rt.npmAsync;
-    run.rt.npmAsync = (args, cache, forward, stop) => {
-      if (!owner && cache) owner = readFileSync(join(cache, ".owner"), "utf8");
-      return npm(args, cache, forward, stop);
-    };
-  }
   const pending = await checkReleaseArchives(VERSION, run.rt);
-  if (process.platform === "darwin") check("a Mac release check records its UTC start before the first npm call", /\nutc:[1-9]\d+000\n$/.test(owner));
   check("clean check: the closure is every one of the thirteen packages", [...pending].sort().join() === [...NAMES].sort().join(), [...pending]);
   const viewed = run.calls.filter(call => call.args[0] === "view").map(call => call.args[1]);
   check("clean check: every package's metadata is read exactly once", viewed.length === NAMES.length && new Set(viewed).size === NAMES.length && NAMES.every(name => viewed.includes(`${name}@${VERSION}`)), viewed);
@@ -123,18 +114,15 @@ const specsOf = (calls: Fake["calls"]): string[][] => calls.filter(call => call.
 if (process.platform === "darwin") {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "archive-cleanup-")));
   try {
-    const cache = (start: string) => {
+    const cache = (pid: number) => {
       const dir = mkdtempSync(join(root, "cotal-release-check-"));
-      writeFileSync(join(dir, ".owner"), `${process.pid}\n${start}\n`, { mode: 0o600 });
+      writeFileSync(join(dir, ".owner"), `${pid}\nanother local time\n`, { mode: 0o600 });
       return dir;
     };
-    const old = cache("another local time");
-    const invalid = cache("another local time\nutc:bad");
-    const reused = cache(`${processStartToken(process.pid)}\nutc:1000`);
+    const running = cache(process.pid), ended = cache(2147483647);
     collectUpdateCaches(root);
-    check("a legacy display difference keeps a running archive cache", existsSync(old));
-    check("an invalid UTC line keeps the cache", existsSync(invalid));
-    check("a distinct UTC start permits cleanup even when local text matches", !existsSync(reused));
+    check("a different local display keeps a running archive cache", existsSync(running));
+    check("an absent owner permits archive cache cleanup", !existsSync(ended));
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
