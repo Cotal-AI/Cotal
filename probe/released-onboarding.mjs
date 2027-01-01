@@ -21,7 +21,7 @@ const markers = { persona: 'onboarding prompt', dm: 'Onboarding direct message',
 const execute = promisify(execFile);
 const results = new Map();
 const labels = ['download-done', 'installer-ended', 'window-there', 'first-words', 'sign-in', 'turn-on-space', `install-${appName}`,
-  'cancel-agent-sign-in', 'start-signed-out', 'start-agent', 'first-reply', 'versions-for-cloud', 'library', 'skills', 'sign-out-with-an-agent'];
+  'cancel-agent-sign-in', 'start-signed-out', 'start-agent', 'first-reply', 'update-with-a-running-agent', 'same-agent-after-the-update', 'answers-after-the-update'];
 const linuxLeft = [];
 let page, host, model, artifacts, launched, answeredAt, closeWindow, bridgeText, actualVersion = 'unverified';
 const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:COTAL_|ANTHROPIC_|OPENAI_|CODEX_HOME$|CLAUDE_CODE_OAUTH_TOKEN$|CLAUDE_CONFIG_DIR$)/i.test(name)));
@@ -423,6 +423,74 @@ try {
     return `started over the space Manager from a second signed-in client of the same account${stillOut ? '; the agent app still reads as signed out' : ''}`;
   });
   await step('first-reply', started, () => firstReply(node, entry, client, () => { answeredAt = Date.now(); }));
+  // The app's own update while the agent runs: the same setup, started with the same words, after the window has closed.
+  const next = process.env.NEXT, newSetup = join(temp, `Cotal_${next}_x64-setup.exe`);
+  const where = path => (path ?? '(no path)').replace(process.env.LOCALAPPDATA ?? '\0', '%LOCALAPPDATA%').replace(homedir(), '~');
+  /** Every program's number, parent, start, name and file. What is on a command line is never read. */
+  const everything = async () => JSON.parse((await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid=$_.ProcessId; parent=$_.ParentProcessId; born=$_.CreationDate.ToUniversalTime().ToString('o'); name=$_.Name; file=$_.ExecutablePath } } | ConvertTo-Json -Compress"],
+  { windowsHide: true, timeout: 90_000, maxBuffer: 16e6 })).stdout);
+  /** The agent's program, everything it started and what started it. */
+  const tree = async () => {
+    const all = await everything(), by = new Map(all.map(one => [one.pid, one])), heads = all.filter(one => /^claude\.exe$/i.test(one.name));
+    const under = one => { for (let at = one, i = 0; at && i < 12; at = by.get(at.parent), i++) if (heads.some(head => head.pid === at.pid)) return true; return false; };
+    const host = heads.map(head => by.get(head.parent)).filter(Boolean);
+    return { heads, mine: all.filter(under), host };
+  };
+  const line = one => `${one.pid} parent ${one.parent} ${one.name} ${where(one.file)} since ${one.born.slice(11, 19)}`;
+  /** A file that setup replaces. Copies for running agents lie in folders of their own. */
+  const replaced = one => { const file = (one.file ?? '').toLowerCase(), root = app.toLowerCase(); return file === `${root}\\node.exe` || file === `${root}\\cotal-desktop.exe` || file.startsWith(`${root}\\runtime\\`); };
+  let before;
+  const updated = await step('update-with-a-running-agent', results.get('first-reply') === 'PASS', async () => {
+    before = await tree();
+    for (const one of [...before.host, ...before.mine]) console.log(`info before: ${line(one)}`);
+    check(before.heads.length > 0, 'No running Claude Code program was found.');
+    console.log(`info before: of the agent's programs ${before.mine.filter(replaced).length} run from a file that setup replaces`);
+    await execute('taskkill', ['/IM', 'cotal-desktop.exe', '/F'], { windowsHide: true }).catch(() => undefined); page = undefined; bridgeText = '(the window is closed)';
+    const from = Date.now(), code = await new Promise((resolve, reject) => {
+      const child = spawn(newSetup, ['/P', '/UPDATE'], { env, stdio: 'ignore' }), timer = setTimeout(() => { child.kill(); resolve('no end after 10 minutes'); }, 600_000);
+      child.once('error', reject); child.once('exit', value => { clearTimeout(timer); resolve(value); });
+    });
+    const now = JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version;
+    console.log(`info setup of ${next} ended with ${code} after ${seconds(Date.now() - from)}s; installed is ${now}`);
+    check(code === 0 && now === next, `Setup ended with ${code}, and ${now} is installed.`);
+    let last = '';
+    const ready = await until(async () => {
+      const read = JSON.parse(await cli(['daemon', 'status', '--json'], 20_000).catch(error => error.stdout || '{}')).result, host = read?.managers?.find(one => one.space === space);
+      const words = `service ${read?.version} ${read?.state}; agent host ${host?.state}`;
+      if (words !== last) { last = words; console.log(`info +${seconds(Date.now() - from)}s ${words}`); }
+      return read?.version === next && read.state === 'ready' && host?.state === 'answering' && host;
+    }, 300_000, 'The background service of the new version has no answering agent host.');
+    return `${version} -> ${next} in ${seconds(Date.now() - from)}s; agent host ${ready.state}`;
+  });
+  await step('same-agent-after-the-update', updated, async () => {
+    const after = await tree();
+    for (const one of [...after.host, ...after.mine]) console.log(`info after: ${line(one)}`);
+    const same = one => after.mine.some(other => other.pid === one.pid && other.born === one.born), gone = before.mine.filter(one => !same(one));
+    for (const one of gone) console.log(`info gone: ${line(one)}`);
+    check(before.heads.every(same), 'The agent\'s program is another one than before the update.');
+    check(!after.mine.some(replaced), 'A program of the agent runs from a file that setup replaces.');
+    return `${before.heads.length} Claude Code program(s) and ${before.mine.length - before.heads.length - gone.filter(one => !before.heads.includes(one)).length} of ${before.mine.length - before.heads.length} helpers are the same programs as before`;
+  });
+  await step('answers-after-the-update', updated, async () => {
+    markers.dm = 'Second message after the update'; markers.reply = 'Second reply after the update'; model.seen.length = 0;
+    // Hooks are short, so one loop beside the turn notes every program that starts.
+    const stop = join(root, 'watched-enough'), known = await everything(); let noted = '';
+    const watcher = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      "$seen=@{}; while (!(Test-Path $env:TRIAL_STOP)) { foreach ($p in Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,ExecutablePath,CreationDate) { $key=\"$($p.ProcessId) $($p.CreationDate.Ticks)\"; if (!$seen[$key]) { $seen[$key]=1; [pscustomobject]@{ pid=$p.ProcessId; parent=$p.ParentProcessId; born=$p.CreationDate.ToUniversalTime().ToString('o'); name=$p.Name; file=$p.ExecutablePath } | ConvertTo-Json -Compress } } }"],
+    { env: { ...env, TRIAL_STOP: stop }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    watcher.stdout.on('data', chunk => { noted += chunk; });
+    const closed = new Promise(done => watcher.once('close', done));
+    await until(() => noted.includes('\n'), 30_000, 'The list of programs did not start.');
+    const said = await firstReply(node, entry, client, () => {}).finally(async () => { writeFileSync(stop, ''); await Promise.race([closed, delay(20_000)]); watcher.kill(); });
+    const all = new Map([...known, ...noted.split(/\r?\n/).filter(Boolean).map(text => JSON.parse(text))].map(one => [one.pid, one])), old = new Set(known.map(one => one.pid));
+    const ofAgent = one => { for (let at = one, i = 0; at && i < 12; at = all.get(at.parent), i++) if (/^claude\.exe$/i.test(at.name)) return true; return false; };
+    const caught = new Map([...all].filter(([pid, one]) => !old.has(pid) && ofAgent(one)));
+    for (const one of caught.values()) console.log(`info started in this turn: ${line(one)}`);
+    check(![...caught.values()].some(replaced), 'The agent started a program from a file that setup replaces.');
+    return `${said}; ${caught.size} programs seen starting in this turn`;
+  });
+  if (process.env.WAY !== 'update') {
   // What Cloud's computer page asks for: the programs and versions, from the installed background service.
   await step('versions-for-cloud', started, async () => {
     const from = Date.now();
@@ -624,7 +692,8 @@ try {
     if (process.env.WAY === 'up') return signOut('with-an-agent', async () => {});
     return signOut('with-an-agent', process.env.WAY === 'down' ? () => ask('down') : async () => { host.kill('SIGKILL'); await broker(); });
   });
-} catch { /* Missing setup or fixture prerequisites are named below without dumping process details. */ }
+  }
+} catch (error) { console.log(`info stopped: ${String(error?.message ?? error).slice(0, 300)}`); /* Missing setup or fixture prerequisites are named below without dumping process details. */ }
 finally {
   // What the background service and the space's agent host wrote, without anything secret in it: these are a made-up account's own logs.
   const daemon = join(homedir(), '.cotal', 'daemon');
