@@ -1651,9 +1651,12 @@ original is untouched.
 The local saved-session picker on Linux with Claude Code 2.1.332 or later lists sessions from a
 project store writable only by the host user. On a system that gives every user a
 private group, such as Ubuntu, Claude Code makes that folder writable by the group. The Manager accepts
-it when the group is the user's own private group and the folder has no extended access list. The same
+it when the group is the user's own private group and the folder has no extended access list. On Linux
+it also accepts the folder when a folder above it, owned by the user or root, gives its group and other
+accounts no search permission. `~/.claude/projects` with mode 0700 is such a folder. The same
 rule holds for a launch that reopens a managed seat's own conversation, and that launch also requires a
-transcript writable only by the user. For a session picked from the list, the connector checks the
+transcript writable only by the user. When that launch refuses the folder because of its group, the
+refusal begins with the `chmod g-w <folder>` command that helps. For a session picked from the list, the connector checks the
 approved directory, store and revision, then streams the full transcript to a private fork before
 any model turn. A child process copies and verifies the transcript so the Manager can keep answering.
 If the source changed before copying, list it again. The fork needs space for a full copy on the

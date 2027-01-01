@@ -578,6 +578,41 @@ if (process.platform === "linux" && process.getuid?.() !== 0) {
   }
 }
 
+// 6f. An open folder that its group can write is accepted below a folder nobody else may search, and where it is now decides. The account
+//     data is made up and names a directory source, so the group can't be proven here. /tmp, so that no private folder of the runner is above.
+if (process.platform === "linux") {
+  const uid = process.getuid!();
+  const directory = accounts({ nameServices: () => "passwd: files systemd sss\ngroup: files systemd sss\n" });
+  const base = realpathSync(mkdtempSync(join("/tmp", "cotal-open-parent-")));
+  const parent = join(base, "parent"), middle = join(parent, "middle"), folder = join(middle, "folder");
+  mkdirSync(folder, { recursive: true });
+  for (const path of [base, parent, middle]) chmodSync(path, 0o755);
+  chmodSync(folder, 0o775);
+  const open = openSync(folder, constants.O_RDONLY | constants.O_DIRECTORY);
+  const judged = (): string => { try { return openFolderWriterGap(open, directory) ?? "accepted"; } catch (error) { return (error as Error).message; } };
+  const unproven = "is group-writable and the private-group proof is unavailable: /etc/nsswitch.conf names sss for passwd, which may list only part of its accounts";
+  try {
+    assert.equal(judged(), unproven, "below folders that everybody may search, the group decides, and here it can't be proven");
+    chmodSync(middle, 0o700);
+    assert.equal(judged(), "accepted", "a parent with mode 0700 is enough");
+    for (const mode of [0o710, 0o701, 0o702]) { chmodSync(middle, mode); assert.equal(judged(), unproven, `a parent with mode 0${mode.toString(8)} is not enough`); }
+    if (uid !== 0) { chmodSync(middle, 0o300); assert.equal(judged(), unproven, "a parent that can't be opened counts as none"); }
+    chmodSync(middle, 0o755); chmodSync(parent, 0o700);
+    assert.equal(judged(), "accepted", "so is one further up");
+    chmodSync(folder, 0o777);
+    assert.equal(judged(), "is writable by every local account", "world write is refused below it too");
+    chmodSync(folder, 0o775);
+    renameSync(folder, join(base, "moved"));
+    assert.equal(judged(), unproven, "a folder moved out of it after it was opened is judged where it is now");
+    renameSync(join(base, "moved"), folder);
+    assert.equal(judged(), "accepted", "and again once it is back");
+  } finally {
+    closeSync(open);
+    chmodSync(middle, 0o700);
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
 // 7. One place picks the record model from the platform. Only win32 takes the Windows access-list
 //    model; every other platform keeps the owner, mode and link checks, and this host has them.
 assert.equal(localRecordAccess("win32"), "windows-acl", "win32 selects the Windows access-list model");
