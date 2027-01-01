@@ -14,8 +14,10 @@ const DIAL_MS = 2_000;
 type End = (socket: Duplex) => void;
 
 const servers: Server[] = [];
+const connections: Socket[] = [];
 async function listen(server: Server): Promise<number> {
   servers.push(server);
+  server.on("connection", (socket: Socket) => connections.push(socket));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return (server.address() as AddressInfo).port;
 }
@@ -89,4 +91,6 @@ check("an address nobody listens on is not an unanswered sign-in",
   nobody.error instanceof Error && unansweredDial(nobody.error) === undefined, { error: String(nobody.error) });
 
 for (const server of servers) server.close();
+// A stand-in that never answers the websocket closing handshake would keep this process open.
+for (const connection of connections) connection.destroy();
 finish();
