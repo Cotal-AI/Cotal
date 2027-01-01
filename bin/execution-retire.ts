@@ -1,6 +1,6 @@
-import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { claimGlobalNpmUpdateLock, connectorSetHeld, readUpdateRecovery } from "@cotal-ai/workspace";
+import { claimGlobalNpmUpdateLock, connectorSetHeld, forgetEndedPrograms, keptVersionRuns, markGoing, readUpdateRecovery } from "@cotal-ai/workspace";
 import { executionDescriptorPath, executionRecord, executionStore, type ExecutionDescriptor } from "./cotal.js";
 import { writeExecutionDescriptor } from "./execution-store.js";
 
@@ -19,12 +19,31 @@ export function removeOwned(path: string): void {
   rmSync(path, { recursive: true, force: true });
 }
 
-/** The version in a generation's own package file, or undefined when it cannot be read as one. */
-function generationVersion(container: string): string | undefined {
+/** The version in a generation's own package file and whether its programs record that they run, or undefined when it cannot be read as one. */
+function generationPackage(container: string): { version: string; records: boolean } | undefined {
   try {
-    const { version } = JSON.parse(readFileSync(join(container, "cotal-ai", "package.json"), "utf8")) as { version?: unknown };
-    return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) ? version : undefined;
+    const { version, cotalRunningRecords } = JSON.parse(readFileSync(join(container, "cotal-ai", "package.json"), "utf8")) as { version?: unknown; cotalRunningRecords?: unknown };
+    return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) ? { version, records: cotalRunningRecords === 1 } : undefined;
   } catch { return undefined; }
+}
+
+const stillRuns = (version: string): string => `kept Cotal ${version}: a program started from it still runs, or its end could not be shown`;
+
+/** Remove a generation that nothing runs from, or return why it stays. The records beside the generations speak for every Cotal home on the
+ *  installation, and the ones in this home's settings folder for this home. A program records itself before it loads anything and then looks for the mark made here.
+ *  Without one its record is found here, and with one it waits for the decision. The second look is for a clean-up that was paused for longer than
+ *  a program waits. */
+function removeUnused(installed: string, store: string, id: string): string | undefined {
+  const found = generationPackage(join(store, id));
+  if (!found) return `kept the generation ${id}: its version could not be read`;
+  if (!found.records) return `kept Cotal ${found.version}: that version does not record which programs run from it, so their end can't be shown`;
+  const aside = join(store, `.removing-${id}`), decided = markGoing(store, id);
+  try {
+    if (connectorSetHeld(join(installed, "dist", "cotal.js"), found.version) || keptVersionRuns(store, id)) return stillRuns(found.version);
+    renameSync(join(store, id), aside);
+    if (keptVersionRuns(store, id)) { renameSync(aside, join(store, id)); return stillRuns(found.version); }
+  } finally { decided(); }
+  removeOwned(aside);
 }
 
 /** The generation ids an unfinished update transaction still needs, or undefined when one cannot be read. */
@@ -42,7 +61,7 @@ function transactionIds(store: string): Set<string> | undefined {
 }
 
 /** Once a release has answered, the store keeps the generation that is selected, the one it replaced, and any other
- *  whose Manager or agents still run: an agent started there can name files of that folder for as long as it lives.
+ *  that a program can still run from: an agent started there can name files of that folder for as long as it lives.
  *  A generation the guard left is retired first: the descriptor names what it fell back to, and the
  *  failed release's directory goes with the rest. Never runs beside an update, and never waits for one. */
 export function retireSupersededGenerations(installed: string, report: (line: string) => void = line => process.stderr.write(`${line}\n`)): string[] {
@@ -54,6 +73,13 @@ export function retireSupersededGenerations(installed: string, report: (line: st
     release = claimGlobalNpmUpdateLock(dirname(installed));
   } catch { return removed; }
   try {
+    // What a clean-up that was cut off had moved away: back to its place if a program runs from it.
+    for (const name of readdirSync(store)) {
+      const id = /^\.removing-([a-f0-9]{32})$/.exec(name)?.[1];
+      if (!id) continue;
+      if (keptVersionRuns(store, id)) renameSync(join(store, name), join(store, id));
+      else removeOwned(join(store, name));
+    }
     const descriptorPath = executionDescriptorPath(installed);
     let descriptor = existsSync(descriptorPath) ? executionRecord(descriptorPath) as ExecutionDescriptor : undefined;
     if (descriptor && existsSync(join(store, `.left-${descriptor.generation.id}.json`))) {
@@ -64,28 +90,23 @@ export function retireSupersededGenerations(installed: string, report: (line: st
         writeExecutionDescriptor(installed, descriptor);
         rmSync(join(store, `.left-${left}.json`), { force: true });
         report(`retired the generation that did not start: ${left}`);
-      } else {
-        // It replaced the installed tree, which selection returns while the mark stands. Keep the descriptor and the
-        // mark (a published bootstrap with no descriptor is refused) and drop only the failed generation's files.
-        if (existsSync(join(store, left))) removeOwned(join(store, left));
-        report(`removed the files of the generation that did not start: ${left}`);
       }
     }
     const protectedIds = transactionIds(store);
     if (!protectedIds) return removed;
     const keep = new Set([descriptor?.generation.id, descriptor?.previous?.id, ...protectedIds]);
-    if (descriptor && existsSync(join(store, `.left-${descriptor.generation.id}.json`)) && !descriptor.previous) keep.delete(descriptor.generation.id);
+    // It replaced the installed tree, which selection returns while the mark stands. The descriptor and the mark stay (a
+    // published bootstrap with no descriptor is refused), and the failed generation's files go like any other's.
+    const failed = descriptor && !descriptor.previous && existsSync(join(store, `.left-${descriptor.generation.id}.json`)) ? descriptor.generation.id : undefined;
+    if (failed) keep.delete(failed);
     for (const name of readdirSync(store)) {
       if (!ID.test(name) || keep.has(name)) continue;
-      const version = generationVersion(join(store, name));
-      if (version === undefined || connectorSetHeld(join(installed, "dist", "cotal.js"), version)) {
-        report(version === undefined ? `kept the generation ${name}: its version could not be read`
-          : `kept Cotal ${version}: a Manager or an agent started under it still runs, or its end could not be shown`);
-        continue;
-      }
-      removeOwned(join(store, name));
-      removed.push(name);
+      const kept = removeUnused(installed, store, name);
+      if (kept) report(kept);
+      else if (name === failed) report(`removed the files of the generation that did not start: ${name}`);
+      else removed.push(name);
     }
+    forgetEndedPrograms(store);
     // A mark or a start record outlives nothing: it goes with the generation it names.
     const present = new Set(readdirSync(store).filter(name => ID.test(name)));
     for (const name of readdirSync(store)) {
