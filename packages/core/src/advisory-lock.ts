@@ -124,7 +124,7 @@ type StoredOwner = LockOwner & { readonly darwinStartMs?: number };
 function darwinStartMs(pid: number): number | undefined {
   try {
     const start = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000, env: { LC_ALL: "C", TZ: "UTC" },
+      encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"], timeout: 2_000, env: { LC_ALL: "C", TZ: "UTC" },
     }).trim();
     const ms = Date.parse(`${start} UTC`);
     return Number.isFinite(ms) ? ms : undefined;
