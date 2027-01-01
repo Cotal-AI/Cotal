@@ -202,7 +202,7 @@ async function child(): Promise<void> {
     check("2e-1 a folder only its owner can write needs no rule", owned.spec !== undefined && asked.length === 0, { owned, asked });
     chmodSync(project, 0o775);
     const unruled = outcome({ reopenSession: SESSION });
-    check("2e-2 without a rule, a group-writable folder is refused by path", unruled.spec === undefined && unruled.error?.includes(`the project folder is writable by its group, and only this user may write it: ${project}`) === true, unruled);
+    check("2e-2 without a rule, a group-writable folder is refused by path", unruled.spec === undefined && unruled.error?.includes(`run \`chmod g-w ${project}\` and try again: the project folder is writable by its group, and only this user may write it`) === true, unruled);
     const accepted = outcome({ reopenSession: SESSION, folderWriterGap: rule() });
     check("2e-3 with a rule that accepts it at each opening of the folder, the seat reopens the transcript", flagValue(accepted.spec?.args ?? [], "--resume") === transcript && asked.length === 2 && asked.every((ino) => ino === lstatSync(project).ino), { accepted, asked });
     const refusedByRule = outcome({ reopenSession: SESSION, folderWriterGap: rule("is group-writable and its group has other members") });
@@ -280,11 +280,24 @@ async function child(): Promise<void> {
       const base = { space, name: "sleeper", lifecycleUid: "a".repeat(32), cwd, folderWriterGap: openFolderWriterGap } as LaunchOpts;
       let fork = "";
       try { if (reopenClaudePickerFork({ ...base, resume: picked }, process.env) !== transcript) fork = "another path"; } catch (e) { fork = (e as Error).message; }
-      const list = await listing();
+      const list = await listing().catch((e: Error) => e.message);
       return { reopen: outcome({ reopenSession: SESSION, folderWriterGap: openFolderWriterGap }).error ?? "", fork, list: /^Saved sessions need Claude Code/.test(list) ? "" : list };
     };
     const refusedFor = (r: { reopen: string; fork: string; list: string }, why: string) => [r.reopen, r.fork, r.list].every((reason) => reason.includes(why));
     chmodSync(project, 0o775);
+    // A host whose accounts can't be listed: only the folders above can decide.
+    const blind = join(root, "no-accounts"), searched = process.env.PATH;
+    mkdirSync(blind, { mode: 0o700 });
+    writeFileSync(join(blind, "getent"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    process.env.PATH = `${blind}:${searched}`;
+    const above = [dirname(project), profile, root, dirname(root)];
+    const shut = await judge();
+    check("2f-0e below a folder that nobody else may search, all three take a folder its group can write", above.some((dir) => (lstatSync(dir).mode & 0o011) === 0) && shut.reopen === "" && shut.fork === "" && shut.list === "", shut);
+    for (const dir of above) chmodSync(dir, 0o755);
+    const reachable = await judge();
+    process.env.PATH = searched;
+    const step = `run \`chmod g-w ${project}\` and try again: the project folder is group-writable`;
+    check("2f-0f once other accounts may search every folder above it, all three refuse it, and the reopen names the command before the reason", refusedFor(reachable, "the private-group proof is unavailable") && reachable.reopen.includes(step), reachable);
     // Read apart from the rule under test, so a rule that refuses everything fails here.
     const rowsOf = (file: string) => readFileSync(file, "utf8").split("\n").map((line) => line.split(":"));
     const accounts = rowsOf("/etc/passwd"), me = accounts.find((row) => row[2] === String(process.getuid!()));
@@ -324,6 +337,7 @@ async function child(): Promise<void> {
     }
     unlinkSync(pickedRecord);
     chmodSync(project, 0o700);
+    for (const dir of above) chmodSync(dir, 0o700);
 
     console.log("[2c] a first launch pins its session id, and names it before Claude starts");
     const managedRoot = join(root, "workspace");
@@ -509,7 +523,8 @@ async function child(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const base = tmpdir();
+  // The folders above the project decide too, so a private TMPDIR of the runner must not be one of them.
+  const base = process.platform === "linux" ? "/tmp" : tmpdir();
   if (process.platform !== "win32") {
     // 10 bytes for `/cs-XXXXXX` plus 42 bytes for `/cotal-ctl-<22>/ctl.sock`.
     const limit = (process.platform === "darwin" ? 104 : 108) - 52;

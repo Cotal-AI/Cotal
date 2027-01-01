@@ -355,15 +355,39 @@ export function localWriterGap(path: string, stat: EntryStat, ancestor = false):
   return { reason: gap.reason, ...(chmod ? { chmod } : {}) };
 }
 
+/** Whether a folder above the one open as `fd` keeps every other account out: it belongs to `uid` or root, others may not write it, and
+ *  neither its group nor others may search it. Each step opens the parent of the folder opened before it, so the answer is about where the
+ *  folder is now and not about a path. A step that fails finds no such folder. Linux only, where an access list grants nothing that the
+ *  group bits leave out. */
+function belowPrivateFolder(fd: number, uid: number): boolean {
+  if (process.platform !== "linux") return false;
+  let current = fd;
+  try {
+    for (let below = fstatSync(fd);;) {
+      const parent = openSync(`/proc/self/fd/${current}/..`, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NONBLOCK);
+      if (current !== fd) closeSync(current);
+      current = parent;
+      const stat = fstatSync(parent);
+      if (stat.dev === below.dev && stat.ino === below.ino) return false;
+      if ((stat.uid === uid || stat.uid === 0) && (stat.mode & 0o013) === 0) return true;
+      below = stat;
+    }
+  } catch { return false; }
+  finally { if (current !== fd) closeSync(current); }
+}
+
 /** Why another local account could write the folder open as `fd`, or nothing when none can: the rule of
  *  {@link protectionGap}, with nothing kept from an earlier check. The group's members are read now, and
- *  the owner, the mode and the access list come from the descriptor, so they describe one folder. Throws
- *  when that evidence could not be read, which says nothing about the folder. */
-export function openFolderWriterGap(fd: number): string | undefined {
+ *  the owner, the mode, the access list and the folders above come from the descriptor, so they describe one
+ *  folder. Throws when that evidence could not be read, which says nothing about the folder. */
+export function openFolderWriterGap(fd: number, accounts = systemAccounts): string | undefined {
   if (localRecordAccess() !== "posix") throw new Error("is a folder whose writers this system cannot name");
   const stat = fstatSync(fd), uid = process.getuid!();
   if (!stat.isDirectory()) return "is not a folder";
-  const reason = protectionGap("", stat, { policy: { uid, privateGroupGap: (gid) => privateGroupGap(systemAccounts, uid, gid), extendedAcl: () => systemAcl({ fd }) } })?.reason;
+  const reason = protectionGap("", stat, {
+    policy: { uid, privateGroupGap: (gid) => privateGroupGap(accounts, uid, gid), extendedAcl: () => systemAcl({ fd }) },
+    privateAncestor: (stat.mode & 0o020) !== 0 && belowPrivateFolder(fd, uid),
+  })?.reason;
   if (reason?.includes(PROOF_UNAVAILABLE)) throw new Error(reason);
   return reason;
 }

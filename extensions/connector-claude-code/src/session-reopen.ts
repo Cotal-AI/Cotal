@@ -69,10 +69,15 @@ function assertOwnProject(project: string, cwd: string, path: string, folderWrit
   if (realpathSync(cwd) !== cwd) return refuse(`${cwd} is not a canonical folder`);
   if (!lstatSync(project, { throwIfNoEntry: false })) return refuse(`no transcript at ${path}`);
   if (realpathSync(project) !== project) return refuse(`${project} is not the seat's own project folder`);
-  // The reason comes first: the Manager cuts a long refusal, and a path alone can fill it.
   const { gap } = checkClaudeProject(project, folderWriterGap);
-  if (gap !== undefined) return refuse(`the project folder ${gap}, and only this user may write it: ${project}`);
+  if (gap === undefined) return;
+  // The Manager cuts a long refusal. Where one command is the way out it comes first, otherwise the reason does, because a path alone can fill it.
+  if (/^is (?:group-writable|writable by its group)\b/.test(gap))
+    return refuse(`run \`chmod g-w ${shellPath(project)}\` and try again: the project folder ${gap}, and only this user may write it`);
+  return refuse(`the project folder ${gap}, and only this user may write it: ${project}`);
 }
+
+const shellPath = (path: string): string => /^[A-Za-z0-9_./+-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`;
 
 /** The transcript itself, checked the same way. */
 function assertOwnTranscript(path: string, cwd: string, id: string, refuse: (why: string) => never, inChild: boolean, writersChecked: boolean): void | Promise<void> {
