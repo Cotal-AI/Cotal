@@ -325,7 +325,7 @@ The sections [Local service definitions](#local-service-definitions),
 describe each preset and the process driver in detail.
 
 
-### Give up a manager stop that never finished [#service-abandon-stop]
+### Give up a stop that never finished [#service-abandon-stop]
 
 A manager started on its own that is killed before it confirms its stop leaves that stop
 unconfirmed. `start`, `stop`, `restart` and `remove` then refuse that instance. The refusal names the stop's
@@ -335,10 +335,13 @@ request ID and the command that gives it up:
 cotal service stop manager --instance <id> --space <space> --abandon-stop <request-id> --yes
 ```
 
-The command refuses `LIFECYCLE_BLOCKED` while the manager or the command that sent the stop still runs, and
+The same holds for a broker saved with the [broker preset](#broker-preset), when its process took longer to
+exit than the stop waited or the stop command was interrupted.
+
+The command refuses `LIFECYCLE_BLOCKED` while the service or the command that sent the stop still runs, and
 `TARGET_NOT_FOUND` for an ID the instance does not retain. Otherwise it removes the request, records the
-instance `failed` and warns `STOP_ABANDONED`, and the next `start` launches the manager again. It does not
-confirm that the manager stopped or released its agents' seats, and a seat that runs outside the manager
+instance `failed` and warns `STOP_ABANDONED`, and the next `start` launches the service again. It does not
+confirm that a manager stopped or released its agents' seats, and a seat that runs outside the manager
 process may still run. To give up a stack member's stop, use
 [`cotal down --abandon-stop`](cli-startup-reference.mdx#up).
 
@@ -465,7 +468,8 @@ Broker stop has a separate kernel-exit policy, with no invented endpoint princip
 Known live or unresolved dependants refuse. After confirmation the controller rechecks the scope
 and process, sends one SIGTERM and waits for that incarnation to exit. Its receipt distinguishes
 process exit and removal of the ports file from a native shutdown acknowledgement or cleanup.
-An unconfirmed stop keeps its original request; no force kill, replay or restart follows. A typed
+An unconfirmed stop keeps its original request; no force kill, replay or restart follows. Once the
+process has exited, [`--abandon-stop`](#service-abandon-stop) gives that stop up. A typed
 adapter refusal before child launch keeps its boundary code, safe cause and remedy. Its local
 instance receipt remains diagnostic history, recorded as failed with no process, so a later start,
 stop, removal or `down` is not blocked by it. Named multi-service stops do not use this policy. Local registry absence does not prove that

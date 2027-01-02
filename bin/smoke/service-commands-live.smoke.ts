@@ -820,6 +820,33 @@ try {
     const presetStop = cotal(["service", "stop", "b0", "--space", PRESET_SPACE, "--yes"]);
     presetBrokerUp = presetStop.status !== 0;
     check("  and with its log file moved away, service stop b0 --yes still stops it", presetStop.status === 0 && out(presetStop).includes("Original broker process exited"), out(presetStop));
+
+    // ---- A broker that outlives its stop is given up by name, then starts and stops again ----------
+    const slowStart = cotal(["service", "start", "b0", "--space", PRESET_SPACE]);
+    presetBrokerUp = slowStart.status === 0;
+    const slowStatus = () => JSON.parse(cotal(["service", "status", "b0", "--space", PRESET_SPACE, "--json"]).stdout).result as { pid: number; instanceId: string; requestId: string; recordedState: string; observedProcess: string };
+    const slow = slowStatus();
+    process.kill(slow.pid, "SIGSTOP");
+    const slowStop = cotal(["service", "stop", "b0", "--space", PRESET_SPACE, "--yes"]);
+    const giveUp = ["service", "stop", "b0", "--instance", slow.instanceId, "--space", PRESET_SPACE, "--abandon-stop", slowStatus().requestId, "--yes"];
+    const wayOut = `\`cotal ${giveUp.join(" ")}\` gives that stop up`;
+    check("a broker that outlives its stop is reported unconfirmed, with the command that gives the stop up", slowStop.status === 3 && out(slowStop).includes(wayOut), out(slowStop));
+    const early = cotal(giveUp);
+    check("  which refuses while that broker still runs", early.status === 2 && out(early).includes("the process this stop request names still runs; nothing was abandoned"), out(early));
+    process.kill(slow.pid, "SIGCONT");
+    for (const until = Date.now() + 20_000; slowStatus().observedProcess === "running" && Date.now() < until;) await new Promise((done) => setTimeout(done, 200));
+    presetBrokerUp = slowStatus().observedProcess === "running";
+    for (const action of [["stop", "--yes"], ["start"], ["remove", "--yes"]]) {
+      const refused = cotal(["service", action[0], "b0", "--space", PRESET_SPACE, ...action.slice(1)]);
+      check(`  once it has exited, service ${action[0]} b0 refuses and names that command`, refused.status === 3 && out(refused).includes(wayOut), out(refused));
+    }
+    const given = cotal(giveUp), givenStatus = slowStatus();
+    check("  which then gives the stop up and records the broker failed", given.status === 0 && out(given).includes("Unconfirmed stop given up") && out(given).includes("of the service b0 was abandoned: its process exited with no receipt") && givenStatus.recordedState === "failed", { given: out(given), givenStatus });
+    const freshStart = cotal(["service", "start", "b0", "--space", PRESET_SPACE]);
+    presetBrokerUp = freshStart.status === 0;
+    const freshStop = cotal(["service", "stop", "b0", "--space", PRESET_SPACE, "--yes"]);
+    presetBrokerUp &&= freshStop.status !== 0;
+    check("  after which the broker starts and stops again", freshStart.status === 0 && freshStop.status === 0 && out(freshStop).includes("Original broker process exited"), { start: out(freshStart), stop: out(freshStop) });
   }
 } catch (e) {
   check(`suite ran without throwing: ${e instanceof Error ? e.message : String(e)}`, false, e instanceof Error ? e.stack : e);
