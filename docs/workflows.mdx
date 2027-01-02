@@ -79,7 +79,7 @@ After a Manager restart, inspect the same run before doing anything else. The Ma
 
 | Recorded state | What to do |
 | --- | --- |
-| `running` | Check for an open question or recent steps. The state alone doesn't tell you what the agent is doing right now. Don't start a second run to continue this one. |
+| `running` | Check for an open question or recent steps. The state alone doesn't tell you what the agent is doing right now. Don't start a second run to continue this one. If an answer stays **not recorded yet**, the Manager that had the run may be gone: start it again, or use `cotal run resume <runId>`. |
 | `released` | The run is no longer being driven. If automatic recovery has ended and the cause is resolved, use `cotal run resume <runId>`, or `cotal_run` with `verb: "resume"` and the same `runId`. |
 | `completed` | Review the recorded results. The run can't resume. |
 | `failed` | Read **Failure** and **Step errors** in `cotal run show` for the cause. Fix the issue before starting a new run; this run can't resume. |

@@ -219,7 +219,8 @@ function journalPage(view: RunStatusView, offset: number, context: RunJournalPag
  *  `ask` also lists the amendments filed under the token it settled under (an ask's last attempt
  *  token rides its pending entries), read from the answer records on `kv`, and a settled ask or a
  *  cancelled pause the answer its last attempt accepted. Each step in a branch that lost a settled
- *  `race` names that race. */
+ *  `race` names that race. A pause takes its answer before the run's driver records the step, so the
+ *  last row of a step that still reads pending lists the answer its pause accepted. */
 export async function journalRows(
   kv: KV,
   endpoint: string,
@@ -254,6 +255,13 @@ export async function journalRows(
         at: a.at,
       })) }),
     });
+  }
+  const last = new Map(rows.flatMap((row, i) => row.kind === "step" ? [[row.step, i] as const] : []));
+  for (const [step, i] of last) {
+    const row = rows[i] as StepJournalRow;
+    const token = row.state === "pending" && row.asks !== undefined ? stepPauseToken(steps.get(step)!) : undefined;
+    const answer = token === undefined ? undefined : await acceptedPauseAnswer(kv, endpoint, token);
+    if (answer !== undefined) rows[i] = { ...row, answer };
   }
   // The step key grammar reserves `/`, `#` and `:`, so a race's branch holds exactly the steps under
   // `<race>/b:<branch>/`.

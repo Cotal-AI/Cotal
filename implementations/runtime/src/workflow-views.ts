@@ -87,23 +87,39 @@ function lastRows(view: RunStatusView): Map<string, StepRow> {
   return steps;
 }
 
+/** Whether a step's last row is a pause that still takes an answer. One that took its answer is over,
+ *  also while the run has not recorded the step. */
+const isOpen = (row: StepRow) => row.state === "pending" && row.asks !== undefined && row.answer === undefined;
+
 /** The step keys of a run's open checkpoints and asks, which `run answer` takes. */
 export function openRequestKeys(view: RunStatusView): string[] {
-  return [...lastRows(view).values()].filter((row) => row.state === "pending" && row.asks !== undefined).map((row) => row.step);
+  return [...lastRows(view).values()].filter(isOpen).map((row) => row.step);
+}
+
+/** What to do about answers the run has not recorded: nothing resumes a revoked run, a released one
+ *  needs a resume, and any other one records them within seconds unless its driver is gone. */
+function unrecordedAnswers(rows: readonly StepRow[], released: boolean, revoked: boolean): string[] {
+  const steps = rows.map((row) => oneLine(row.step)).join(", ");
+  if (revoked) return [`The answer to ${steps} is saved, but the run's admission is revoked, so the run is not resumed or taken back.`];
+  if (released) return [`The run stopped before it recorded the answer to ${steps}. Resume it, and it goes on with that answer.`];
+  return [`The run has not recorded the answer to ${steps} yet. A running driver does that within seconds, so read the run again first.`,
+    "If this stays, nothing may be driving the run. Start the manager that had it again, or resume the run."];
 }
 
 export function printRunDetail(space: string, view: RunStatusView, values: OutputValues): void {
   const shown = view.journal.slice(-(values.limit === undefined ? 20 : Number(values.limit)));
   const steps = lastRows(view);
-  const needsAnswer = [...steps.values()].filter((row) => row.state === "pending" && row.asks !== undefined);
+  const needsAnswer = [...steps.values()].filter(isOpen);
   const answered = [...steps.values()].filter((row) => row.answer !== undefined);
+  const ended = view.status?.state === "completed" || view.status?.state === "failed";
+  const waiting = ended ? [] : answered.filter((row) => row.state === "pending");
   // The program read an accepted answer only when its step resolved in a branch that did not lose a race.
   const actedOn = (row: StepRow) => row.status === "ok" && row.lostRace === undefined;
   // A step a race cancelled names the branch that won it, which that race's own row records.
   const winners = new Map(view.journal.flatMap((row) => row.kind === "step" && row.winner !== undefined ? [[row.step, row.winner] as const] : []));
-  const ignored = answered.some((row) => !actedOn(row));
+  const ignored = answered.some((row) => !actedOn(row) && !waiting.includes(row));
   const artifacts = answered.some((row) => row.answer?.artifact !== undefined || row.amendments?.some((m) => m.artifact !== undefined));
-  const answers = answered.flatMap((row) => [answerRow(row.step, actedOn(row) ? "answered" : "not acted on", row.answer!, artifacts), ...(row.amendments ?? []).map((m) => answerRow(row.step, "amended", m, artifacts))]);
+  const answers = answered.flatMap((row) => [answerRow(row.step, waiting.includes(row) ? "not recorded yet" : actedOn(row) ? "answered" : "not acted on", row.answer!, artifacts), ...(row.amendments ?? []).map((m) => answerRow(row.step, "amended", m, artifacts))]);
   const cut = answered.some((row) => valueCut(row.answer!) || (row.amendments ?? []).some(valueCut));
   // A recorded message is the handler's or the program's text, so each of its lines is escaped.
   const errored = [...steps.values()].filter((row) => row.errorMessage !== undefined);
@@ -131,8 +147,9 @@ export function printRunDetail(space: string, view: RunStatusView, values: Outpu
     ...(needsAnswer.length ? [{ title: "Needs an answer", blocks: [{ kind: "table" as const, columns: [{ key: "step", label: "Step" }, { key: "asks", label: "Request" }, ...(needsAnswer.some((row) => row.addressee !== undefined) ? [{ key: "escalation", label: "Escalation" }] : [])], rows: needsAnswer.map((row) => ({ step: row.step, asks: row.asks ?? "", escalation: escalation(row) })) },
       ...needsAnswer.flatMap((row) => row.schema !== undefined ? [{ kind: "lines" as const, lines: [`Schema for ${row.step}: ${JSON.stringify(row.schema)}`] }] : []),
       ...(view.revoked ? [{ kind: "lines" as const, lines: [{ text: "The run's admission is revoked, so these requests take no answer.", tone: "failed" as const }] }] : [])] }] : []),
-    ...(answers.length ? [{ title: "Answers", blocks: [{ kind: "table" as const, columns: [{ key: "step", label: "Step" }, { key: "record", label: "Record" }, { key: "value", label: "Value" }, { key: "by", label: "By" }, ...(artifacts ? [{ key: "artifact", label: "Artifact" }] : []), { key: "at", label: "At" }, { key: "id", label: "Answer id" }], rows: answers }, { kind: "lines" as const, lines: [{ text: ignored ? "The run acted on each answered line. It never read a line marked not acted on, because that step's branch lost a race or was cancelled. Each amended line records a later position, and the last one is current." : "The run acted on the answered value. Each amended line records a later position, and the last one is current.", tone: "hint" as const },
+    ...(answers.length ? [{ title: "Answers", blocks: [{ kind: "table" as const, columns: [{ key: "step", label: "Step" }, { key: "record", label: "Record" }, { key: "value", label: "Value" }, { key: "by", label: "By" }, ...(artifacts ? [{ key: "artifact", label: "Artifact" }] : []), { key: "at", label: "At" }, { key: "id", label: "Answer id" }], rows: answers }, { kind: "lines" as const, lines: [...(answered.length === waiting.length ? [] : [{ text: ignored ? "The run acted on each answered line. It never read a line marked not acted on, because that step's branch lost a race or was cancelled. Each amended line records a later position, and the last one is current." : "The run acted on the answered value. Each amended line records a later position, and the last one is current.", tone: "hint" as const }]),
       ...(cut ? [{ text: `A value longer than ${ANSWER_VALUE_SHOWN} characters is cut here; --json carries it whole.`, tone: "hint" as const }] : [])] }] }] : []),
+    ...(waiting.length ? [{ title: "Answered, not recorded yet", blocks: [{ kind: "lines" as const, lines: unrecordedAnswers(waiting, released, view.revoked !== undefined) }] }] : []),
     // The run's failure, as its status records it. When a step's error is that failure, it is
     // printed once, under Step errors, and named here. A failure that neither the status nor a
     // journal row records is named as raised outside any step.
@@ -143,7 +160,7 @@ export function printRunDetail(space: string, view: RunStatusView, values: Outpu
     ...(released ? [{ title: "Released", blocks: [{ kind: "lines" as const, lines: ["The recorded driver released this run; its status does not record why. For a hosted run, inspect the executing manager's log. For a locally driven run, inspect the driving process's output."] }] }] : []),
     ...(errored.length ? [{ title: "Step errors", blocks: [{ kind: "lines" as const, lines: errored.flatMap((row) => [{ text: `${row.step}  ${row.outcome}`, tone: "failed" as const }, ...row.errorMessage!.split("\n").map((line) => `  ${oneLine(line)}`)]) }] }] : []),
     { title: `Journal · last ${shown.length} of ${view.journal.length}`, blocks: [shown.length ? { kind: "table", columns: [{ key: "number", label: "Entry" }, { key: "step", label: "Step" }, { key: "outcome", label: "Recorded outcome" }], rows: shown.map((row) => ({ number: String(row.n), step: row.kind === "activation" ? "holder activation" : row.step, outcome: row.kind === "activation" ? `epoch ${row.epoch}` : row.winner !== undefined ? `${row.outcome}, ${row.winner} won` : row.outcome === "cancelled" && row.lostRace !== undefined ? `cancelled, ${winners.get(row.lostRace) ?? "another branch"} won ${row.lostRace}` : row.outcome })) } : { kind: "lines", lines: ["No journal entries in this view."] }, { kind: "lines", lines: [{ text: "Use --limit <n> for up to 1000 rows, or --json for the full returned journal. A step outcome is not proof that every external task succeeded.", tone: "hint" }] }] },
-    { title: "Next", blocks: [{ kind: "commands", items: [...(needsAnswer.length && !view.revoked ? [{ command: answerCommand, description: "Answer an open request" }] : []), { command: showJson, description: "Read the complete returned status and journal" }, ...(unrecorded && !values.local ? [{ command: `cotal service logs stack-manager --space ${space}`, description: "Read the stack manager's log, where a hosted run's failure outside any step is recorded" }] : [])] },
+    { title: "Next", blocks: [{ kind: "commands", items: [...(needsAnswer.length && !view.revoked ? [{ command: answerCommand, description: "Answer an open request" }] : []), { command: showJson, description: "Read the complete returned status and journal" }, ...(waiting.length && !view.revoked && !values.local && values.endpoint === undefined ? [{ command: `cotal r resume ${runToken(view.runId)}${route}${managerPin(values)}`, description: "Continue the run when nothing drives it" }] : []), ...(unrecorded && !values.local ? [{ command: `cotal service logs stack-manager --space ${space}`, description: "Read the stack manager's log, where a hosted run's failure outside any step is recorded" }] : [])] },
       ...(unrecorded && values.local ? [{ kind: "lines" as const, lines: ["If this run was driven locally, check the driving process's output for the failure."] }] : [])] },
   ] }));
 }
