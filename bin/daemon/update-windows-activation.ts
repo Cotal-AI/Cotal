@@ -8,10 +8,12 @@ import { scheduledTaskService } from "./install-win32.js";
 import { nativeRun } from "./install-native-run.js";
 import { checkWindowsRecordedUnit } from "./ownership-win32.js";
 import { installedGenerationVersion } from "./generation.js";
+import { nextWindowsGeneration } from "./update-generation-win32.js";
+import { windowsServiceStartWait } from "./update-handoff-limit.js";
 import { saveWindowsActivation, windowsActivationDeferred } from "./update-windows-result.js";
 
 /** Record the authenticated running generation before the worker can replace the package. */
-export async function captureWindowsAutomaticActivation(nonce: string): Promise<{ activate(): Promise<void> }> {
+export async function captureWindowsAutomaticActivation(nonce: string): Promise<{ activate(): Promise<void>; startNext(deadline: number | undefined): Promise<void> }> {
   if (process.platform !== "win32") throw new Error("automatic Windows activation requires Windows");
   const paths = daemonPaths();
   const receipt = readReceipt(paths);
@@ -34,9 +36,12 @@ export async function captureWindowsAutomaticActivation(nonce: string): Promise<
   const source = reply.result.version;
   const retainsManagers = reply.result.hostedHandoff === true;
   saveWindowsActivation({ v: 1, nonce, source, target: source, activation: "pending", observedAt: Date.now() });
+  // An update never fails for this: without it the service's own timer starts the next one.
+  const next = retainsManagers ? await nextWindowsGeneration(paths).catch(() => undefined) : undefined;
+  let released = false;
   return {
     async activate() {
-      const target = installedGenerationVersion();
+      const target = installedGenerationVersion(identity.installedEntry);
       if (readUpdateRecovery()) throw new Error("the installed release still has an unresolved update recovery record");
       const release = claimUpdateClosureAccess();
       try {
@@ -44,8 +49,11 @@ export async function captureWindowsAutomaticActivation(nonce: string): Promise<
         if (target !== source && retainsManagers && deferredUpdateActivation(entry, target) === windowsActivationDeferred) {
           recordUpdateActivation(entry, target);
           saveWindowsActivation({ v: 1, nonce, source, target, activation: "released", observedAt: Date.now() });
+          released = true;
         } else saveWindowsActivation({ v: 1, nonce, source, target, activation: target === source ? "not-needed" : "deferred", observedAt: Date.now() });
       } finally { release(); }
     },
+    /** The running service ends by itself once it has seen the released version. Starts the next one then. */
+    async startNext(deadline) { if (released) await next?.start(windowsServiceStartWait(deadline)); },
   };
 }

@@ -64,13 +64,21 @@ export function managerStack(manager: LocalManager): ManagerStack {
   catch { return "unrecorded"; }
 }
 
-/** The end of a sentence that tells a person how to restart a Manager. It ends the agents there. */
-export function restartStep(manager: LocalManager, stack: ManagerStack = managerStack(manager)): string {
+/** The end of a sentence that tells a person how to restart a Manager. It ends the agents there. Command Prompt and
+ *  Windows PowerShell quote a folder and join commands differently, so on Windows each command stands alone. */
+export function restartStep(manager: LocalManager, stack: ManagerStack = managerStack(manager), platform: NodeJS.Platform = process.platform): string {
   const space = shellPath(manager.space);
-  const inFolder = `cd ${shellPath(manager.root)} && `;
-  if (stack === "remote") return `\`${inFolder}cotal manager restart --with-agents --yes --space ${space}\``;
-  if (stack === "recorded") return `\`${inFolder}cotal down --with-agents --yes --space ${space} && cotal up --space ${space}\``;
-  return `\`${inFolder}cotal down --with-agents --yes\`, then start it again the way you started it.`;
+  const [open, inFolder, next] = platform === "win32"
+    ? [`open a terminal in ${manager.root}, run `, "", "`, then `"]
+    : ["", `cd ${shellPath(manager.root)} && `, " && "];
+  if (stack === "remote") return `${open}\`${inFolder}cotal manager restart --with-agents --yes --space ${space}\``;
+  if (stack === "recorded") return `${open}\`${inFolder}cotal down --with-agents --yes --space ${space}${next}cotal up --space ${space}\``;
+  return `${open}\`${inFolder}cotal down --with-agents --yes\`, then start it again the way you started it.`;
+}
+
+/** What a person reads about a Manager that the update does not move. */
+export function keepsVersionLine(manager: LocalManager & { readonly instanceId: string }): string {
+  return `Manager ${manager.instanceId} keeps its agents on the previous version and takes the installed version at its next restart. When their work is finished, restart from its recorded folder: ${restartStep(manager)}`;
 }
 
 /** The same where agents sleep for an update. `cotal down` leaves them asleep, and `--with-agents` would end them too.

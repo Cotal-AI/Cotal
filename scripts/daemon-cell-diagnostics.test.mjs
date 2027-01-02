@@ -274,7 +274,7 @@ test('inspectInstalledUpdateRoute distinguishes in-place and staged routes and f
   writeFileSync(join(pkgRoot, 'package.json'), JSON.stringify({ name: 'cotal-ai', version: '0.164.13' }), { mode: 0o600 });
   writeFileSync(join(distDir, 'cotal.js'), bootstrap, { mode: 0o600 });
 
-  const inPlace = inspectInstalledUpdateRoute(pkgRoot, 'linux');
+  const inPlace = inspectInstalledUpdateRoute(pkgRoot);
   assert.deepEqual(inPlace, {
     name: 'cotal-ai',
     version: '0.164.13',
@@ -304,7 +304,7 @@ test('inspectInstalledUpdateRoute distinguishes in-place and staged routes and f
   };
   writeFileSync(join(storeRoot, activeName), JSON.stringify(validActive), { mode: 0o600 });
 
-  const staged = inspectInstalledUpdateRoute(pkgRoot, 'linux');
+  const staged = inspectInstalledUpdateRoute(pkgRoot);
   assert.equal(staged.updateRoute, 'staged');
   assert.equal(staged.version, '0.164.1013');
   assert.equal(staged.selectedCliVersion, '0.164.1013');
@@ -322,6 +322,6 @@ test('inspectInstalledUpdateRoute distinguishes in-place and staged routes and f
     const broken = structuredClone(validActive);
     mutate(broken);
     writeFileSync(join(storeRoot, activeName), JSON.stringify(broken), { mode: 0o600 });
-    assert.throws(() => inspectInstalledUpdateRoute(pkgRoot, 'linux'));
+    assert.throws(() => inspectInstalledUpdateRoute(pkgRoot));
   }
 });

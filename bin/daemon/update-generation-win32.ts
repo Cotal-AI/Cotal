@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { acquireLockAsync } from "@cotal-ai/core";
 import { CommandFailure, win32ProcessBinding, type Win32ProcessPin } from "@cotal-ai/workspace";
 import { queryDaemon } from "./client.js";
@@ -66,7 +67,8 @@ export function closeWindowsGeneration(): void {
   captured?.pin?.close(); captured = undefined;
 }
 
-/** Native supervision after a published Windows daemon exits successfully needs an explicit Run. */
+/** Native supervision after a published Windows daemon exits successfully needs an explicit Run. `poll` answers true once the next one runs,
+ *  false where it is not to be started, and nothing while the old one still lives. */
 export async function windowsGenerationLifecycle(paths: DaemonPaths, remainingMs: () => number, quiet = false): Promise<{ poll(remainingMs: number): Promise<boolean | void>; close(): void }> {
   if (process.platform === "win32" && !captured) await captureWindowsGeneration(paths);
   if (process.platform !== "win32" || !captured || captured.paths.lock !== paths.lock)
@@ -83,7 +85,8 @@ export async function windowsGenerationLifecycle(paths: DaemonPaths, remainingMs
   const task = scheduledTaskService(run);
   return {
     async poll(remainingMs: number) {
-      if (started || (retained.pin && !retained.pin.exited())) return;
+      if (started) return true;
+      if (retained.pin && !retained.pin.exited()) return;
       const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"), { waitMs: remainingMs });
       try {
       if (personStopped(paths)) {
@@ -112,12 +115,28 @@ export async function windowsGenerationLifecycle(paths: DaemonPaths, remainingMs
         }
         throw new Error("the Windows daemon task is absent or disabled; update did not enable it");
       }
-      if (native.instances !== 0) { started = true; return; }
+      if (native.instances !== 0) { started = true; return true; }
       // startEnabled performs its own fresh source/principal/action/enabled/instance check.
       task.startEnabled(receipt);
       started = true;
+      return true;
       } finally { lock.release(); }
     },
     close: closeWindowsGeneration,
+  };
+}
+
+/** Holds the service that runs now. `start` waits until that process has ended by itself and then starts the next one, as an update by hand
+ *  does. Where it does not, the one-minute timer of the service's task still starts it. */
+export async function nextWindowsGeneration(paths: DaemonPaths): Promise<{ start(waitMs: number): Promise<void> }> {
+  let end = 0;
+  const left = () => end - performance.now();
+  const lifecycle = await windowsGenerationLifecycle(paths, left, true);
+  return {
+    async start(waitMs) {
+      end = performance.now() + waitMs;
+      try { while (left() > 0 && await lifecycle.poll(left()) === undefined) await delay(250); }
+      finally { lifecycle.close(); }
+    },
   };
 }

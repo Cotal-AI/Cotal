@@ -360,6 +360,10 @@ the previous updater died before its child was allowed to start, or that the rec
 its process group are gone. A live writer or unreadable evidence leaves the record intact.
 A successful retry also removes private update scratch when it can confirm that the updater and
 its workers have exited.
+On Windows, rerun `cotal update --self` after the update's window was closed or the computer was
+switched off. The command asks Windows whether anything of the interrupted npm run is still going.
+When nothing is, it restores the interrupted update and continues. Otherwise it waits up to ten
+minutes, then refuses and asks you to retry.
 For an older record without child custody, manual repair still requires this account's other
 application processes to exit. It stops only this installation's service after confirming its
 hosted Managers have no seats, and starts the enabled service again after the attempt.
@@ -656,6 +660,8 @@ run in separate systemd user services on Linux, LaunchAgents on macOS, and per-u
 tasks on Windows. They keep their agents and mesh connections when the background service updates
 or recovers from a crash. Status marks these Managers as retained
 and reports the version they started with. Managers launched after activation use the new version.
+On Windows, an automatic update starts the background service again as soon as the old one has ended.
+If it can't, the service's task starts it within a minute.
 
 A retained Manager on an older version moves to the installed version by itself, on Linux, macOS and
 Windows alike. This applies to the installed background service, the one the system's service manager
@@ -729,6 +735,10 @@ On Linux and macOS, plain `cotal update` moves the manager of a local stack to t
 the agents on it to sleep first and wakes them after the move, each in its conversation. See
 [Agents that run during an update](cli-maintenance.mdx#running-agents) for what it waits for, and for
 the agents and earlier managers where it changes nothing and exits 1.
+
+On Windows, no update moves the manager of a local stack. An update beside the running version leaves
+that manager and its agents running, and prints the commands that restart it on the installed version.
+They end its agents, so finish their work first.
 
 When `update` moves a manager to the new version, the manager and its delivery service start with the
 `TMPDIR` you had when you ran `update`. They do not get `TMP` or `TEMP`. If `TMPDIR` names a folder you
@@ -948,7 +958,12 @@ If connector retention refuses because another account can delete a folder's con
 self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop
 installer and cannot retry the npm update.
 
-While npm replaces the installed package on Windows, the update's npm worker uses a private copy of
+When npm installed Cotal on Windows, `cotal update --self` puts the new version beside the one that
+runs. You don't have to stop a local stack first. Its Manager and agents go on with the version they
+started with, and your next `cotal` command runs the new one. An update that is cut off leaves a
+working `cotal`. The first update from a release without this change still replaces the files in place.
+
+When an update on Windows replaces the installed package in place, its npm worker uses a private copy of
 the installed identity helper, `creation.node`, so the worker does not hold that file in the tree
 npm is replacing. An update with a background service installed can still map another helper from
 that tree. The copy is made in a new folder in the update's temporary scratch folder that only
@@ -956,7 +971,9 @@ your account can use, after the installed file matches the build receipt beside 
 the file is not corrupted. It sits in the same folder, so the trust in the installed tree is the same
 as before. If the file does not match, or the private folder cannot be made, the update stops and says
 so. It does not load the installed file instead. The update removes the copy when it finishes. A
-killed update leaves its scratch folder, as it did before. An update from a release without this
+killed update leaves its scratch folder. A later `cotal update --self` that succeeds removes it when
+nothing in it was touched for 24 hours, it holds only what such an update makes, and no process uses
+that copy any more. An update from a release without this
 change still maps the installed helper for its first npm run.
 
 From 0.167.1, self-update restores owner write permission on user-owned package, `dist`,
@@ -968,6 +985,7 @@ If an installation owned by another account is not writable, the update refuses 
 For a root-owned npm installation, have an administrator follow the printed npm install command.
 The command uses `sudo` if it is on PATH, otherwise `doas` if it is on PATH. If neither is
 available, the administrator runs `npm install -g --prefix '<install-prefix>' cotal-ai@latest` as root.
+On Windows, the administrator runs the printed command in a terminal opened with **Run as administrator**.
 Then run `cotal update` as your normal account to reconcile your connectors and extensions.
 Keep any `--space`, `--server`, `--creds` or `--on` selection from the original command.
 
@@ -975,7 +993,8 @@ From 0.167.1, retrying `cotal update --self` after killing its updater waits up 
 for its recorded live install or reconciliation child to finish. The reservation stays held during
 that wait. The command then restores the interrupted transaction and continues the requested
 self-update. An expired wait, an unpublished child PID or ambiguous descendant state still refuses
-without starting a competing replacement.
+without starting a competing replacement. On Windows, an interrupted npm run that is over does not
+refuse the next update.
 
 When two `cotal update --self` commands target the same npm installation, one waits up to ten
 minutes for the other update to finish. Only a command that has to wait prints a waiting line, once.
@@ -1056,29 +1075,47 @@ it is not installed. Reinstall it with `cotal ext add <original-spec>` or drop t
 
 ### A release that does not start [#release-that-does-not-start]
 
-On Linux and macOS, a release that an update installed is unconfirmed until its background service has
+A release that an update put beside the running version is unconfirmed until its background service has
 started, told the service manager it is ready, and answered one status request. If the service of an
 unconfirmed release exits with an error three times in a row, the next start runs the version it
-replaced, once. The daemon records the update as failed, with the version that did not start and the
+replaced, once. Windows starts the service again once a minute, so there it takes about four minutes. The daemon records the update as failed, with the version that did not start and the
 reason, in `cotal daemon status` under Updates. A start that the service manager, the system or a person
-stopped is not counted, and a release that has answered once is never left. Another daemon home on the
-same installation counts its own starts, and a release that any home has confirmed is not left.
+stopped is not counted. Neither is one that is refused because another background service already runs for
+the same daemon home, such as a `cotal daemon serve` in a terminal. A release that has answered once is
+never left. Another daemon home on the same installation counts its own starts, and a release that any
+home has confirmed is not left.
 
 After that, the automatic update does not install the version that did not start again by itself, and
 takes a newer version when there is one. The record says so: `Cotal 0.152.0 did not start, so Cotal went back to 0.151.2`.
-With automatic updates off, it ends with `Run cotal update --self to try 0.152.0 again, or wait for a newer version`,
+With automatic updates off, and always on Windows, it ends with `Run cotal update --self to try 0.152.0 again, or wait for a newer version`,
 and that command installs the version again and counts its starts the same way. A later successful update
 to a newer version clears the record.
 
 The service log has the error text of the failed starts: `journalctl --user -u cotal-daemon` on Linux, or
-`daemon.log` in the daemon folder on macOS. Once the older release answers, the store keeps the selected
-release and the one it replaced, and removes the others.
+`daemon.log` in the daemon folder on macOS and Windows. Once the older release answers, the store keeps the selected
+release and the one it replaced, and removes the others once nothing runs from them.
 
 On Linux an update swaps the daemon's worker and does not restart its owner process, so a new release's
 owner first starts at the next service restart or reboot. The version Cotal goes back to may therefore
 never have run as an owner on this computer. The guard acts only in a release that contains it, so it
 protects the update after the release that ships it, and the first update from an earlier release only
-when that earlier release is still the installed package. Windows keeps its own activation behavior.
+when that earlier release is still the installed package. An update that replaces the installed package in place,
+as on Windows the first one from an earlier release does, has no version beside it to go back to.
+
+### When older versions are removed [#older-versions-removed]
+
+On Linux, macOS and Windows, `cotal update --self` keeps each version in a folder of its own beside the
+installation. On Windows it does so when npm installed Cotal. A version takes about 165 MB there, and its
+folder has the rights of npm's folder. A minute after the background service starts, it removes the
+versions that nothing needs. Without the background service they stay.
+The selected version and the one it replaced always stay. Any other version stays while a program or
+an agent still runs from it, also one that belongs to another Cotal home of your account.
+
+Each program and agent says so with a small record in `.cotal-generations/.running`. The record holds
+the process and the computer's name, and on Linux and macOS the start of the computer. A version also stays when Cotal can't
+show that the program has ended, for example on another computer that shares the folder. Cotal tells
+those computers apart by name, so give each its own. Versions from before these records don't write
+any, so they stay too. The service's log names each version that it keeps and why.
 
 ### Update availability [#update-availability]
 
@@ -1451,7 +1488,7 @@ Agents that are already running keep the copy they started with until they exit.
 fails leaves the current connectors selected and removes its copy. Cotal removes an earlier copy
 once no running process uses it. It keeps every copy while it cannot read which copy a running
 process uses. It removes only copies that a connector change made or replaced, so a copy that an
-unreadable selection record named stays. On Windows, Cotal checks retained paths for other writers and uses process ID, creation time and boot identity to verify holders. It keeps a copy when the evidence is unreadable.
+unreadable selection record named stays. On Windows, Cotal checks retained paths for other writers. A process there has ended when Windows no longer lists its ID or when that ID belongs to a process with another creation time. Cotal keeps a copy when it can't read the process list or can't open the process.
 Source checkouts and the desktop app on Windows still change their single copy in place.
 
 After a successful seed, Cotal can remove older connector sets from this installation when it

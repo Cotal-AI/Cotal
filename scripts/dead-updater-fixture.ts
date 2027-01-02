@@ -125,7 +125,7 @@ export async function prepareDeadUpdater(context: Context) {
         assert.deepEqual(pin(producer.pid), { pid: producer.pid, start: producer.start });
         assertUnfenced(await query("live owner still held daemon"));
         assert.equal(JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).version, report.source);
-        e.pausedExecution = inspectInstalledUpdateRoute(pkg, process.platform);
+        e.pausedExecution = inspectInstalledUpdateRoute(pkg);
         assert.equal(e.pausedExecution.selectedCliVersion, report.source);
         e.pausedRecovery = existsSync(join(cotalHome, "update-recovery.json")) ? JSON.parse(readFileSync(join(cotalHome, "update-recovery.json"), "utf8")) : null;
         e.killRequestedAt = Date.now(); await kill(); e.killedAt = Date.now();

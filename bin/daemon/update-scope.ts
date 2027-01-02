@@ -12,6 +12,7 @@ import { installedDaemonIdentity, planUninstall, unitReceiptFile } from "./insta
 import { recordedSourceMarked, recordedSystemdArgv } from "./install-identity.js";
 import { readReceipt } from "./install-receipt.js";
 import { boundedLinuxUpdater } from "./update-linux.js";
+import { windowsUpdateFinished } from "./update-windows.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 
 function run(file: string, args: string[]): string {
@@ -189,6 +190,8 @@ export async function adoptAutomaticUpdateChild(): Promise<boolean | void> {
 /** Activation may retire the daemon while the updater is still awaiting the next generation. */
 export function automaticUpdateOutsideDaemon(): boolean {
   try {
+    // The helper on Windows is a scheduled task of its own, which the end of the service does not touch.
+    if (process.platform === "win32") return windowsUpdateFinished();
     const recovery = readUpdateRecovery();
     const owner = recovery?.owner;
     if (recovery?.admission?.disposition !== "retain-hosted" || recovery.phase !== "verified-ready" || !owner || processBirth(owner.pid) !== owner.start) return false;

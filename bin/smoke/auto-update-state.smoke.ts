@@ -45,6 +45,12 @@ try {
  }
  assert.equal(updater.status().lastResult, sentence, "the cap text does not replace the fallback sentence while the failed release is the newest");
  assert.deepEqual(updater.status().fallback, fallback);
+ if (process.platform === "win32") {
+  const activation = join(home, "update-windows-activation.json");
+  writeFileSync(activation, JSON.stringify({ v: 1, nonce: "b".repeat(32), source: "1.0.0", target: "2.0.0", activation: "failed", observedAt: Date.now() }), { mode: 0o600 });
+  assert.equal(updater.status().lastResult, sentence, "what the Windows updater saved about the start of that release does not replace it either");
+  rmSync(activation);
+ }
  writeFileSync(path, JSON.stringify({ version: "2.0.0", failures: 2, result: "failed twice", next: Date.now() + 3600_000 }));
  assert.equal(updater.status().fallback, undefined, "an old record without the field shows what it showed before");
  recordUpdateCompletion("2.0.0", "updated to 2.0.0", true);

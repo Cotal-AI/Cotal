@@ -42,6 +42,13 @@ export function windowsHelperLeft(end: number, monoNow = performance.now()): num
   return left > 0 ? left : undefined;
 }
 
+/** How long the Windows helper waits for the old service to end before it leaves the next start to the service's own minute timer. */
+export const WINDOWS_SERVICE_START_WAIT_MS = 2 * 60_000;
+/** The part of that wait which still ends half a minute before the receipt's deadline, so the helper is never stopped in the middle of a start. */
+export function windowsServiceStartWait(deadline: number | undefined, now = Date.now()): number {
+  return deadline === undefined ? WINDOWS_SERVICE_START_WAIT_MS : Math.max(0, Math.min(WINDOWS_SERVICE_START_WAIT_MS, deadline - now - 30_000));
+}
+
 /** Task Scheduler's execution limit for a task that must never be stopped for running long, such as the Manager's. */
 export const WINDOWS_TASK_NO_LIMIT = "PT0S";
 

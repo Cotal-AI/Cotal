@@ -2,9 +2,10 @@
 /** The generation-local Node preflight and CLI entry. Reached through the built-ins bootstrap. */
 import { homedir } from "node:os";
 import { dirname, isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
 import { setFlagsFromString } from "node:v8";
 import { useProgramCache } from "./compile-cache.js";
-import { ensureSupportedNode } from "./cotal.js";
+import { ensureSupportedNode, recordRunningVersion } from "./cotal.js";
 
 // The updater probes this form. Leave usage and invalid-home diagnostics to the dispatcher.
 async function runVersionFlag(): Promise<boolean> {
@@ -49,6 +50,7 @@ async function start(): Promise<void> {
 }
 
 ensureSupportedNode();
+recordRunningVersion(fileURLToPath(new URL("..", import.meta.url)));
 setFlagsFromString("--no-maglev");
 setFlagsFromString("--no-concurrent-sparkplug");
 // After the flags, because the compiled code belongs to them, and before everything that is loaded below.
