@@ -128,6 +128,20 @@ try {
   check("a live no-token reservation selects with-agents", legacyArmed.withAgents === true, legacyArmed);
   check("the legacy destructive intent is one-shot", !existsSync(intentPath));
 
+  const oldRoot = join(root, "old");
+  const oldContext: LocalProcessContext = { root: oldRoot, space: "intent-smoke" };
+  const oldRecord = join(oldRoot, ".cotal", "manager.pid");
+  mkdirSync(join(oldRoot, ".cotal"), { recursive: true });
+  writeFileSync(oldRecord, String(process.pid));
+  writeFileSync(`${oldRecord}.stopping`, String(process.pid));
+  const oldAttempt = { target: { pid: process.pid }, stopper: { pid: process.pid, marker: `${oldRecord}.stopping` }, withAgents: false };
+  armManagerShutdownIntent(oldContext, oldAttempt, tokens);
+  check("a stop that reserved the root-scoped record of an old manager is published",
+    existsSync(canonicalLocalProcessPath(MANAGER_SHUTDOWN_INTENT, oldContext)));
+  assert.throws(() => armManagerShutdownIntent(oldContext, { ...oldAttempt, stopper: { pid: process.pid, marker: `${canonicalLocalProcessPath(MANAGER_PIDFILE, oldContext)}.stopping` } }, tokens),
+    /stop reservation marker is not this manager's/);
+  check("a reservation beside another record is still refused", true);
+
   // A platform with no stable process-start token (Windows today, or another ps-less host) writes
   // the same honest bare-pid shape as a pre-pin manager. The CLI compatibility path must signal that
   // record rather than call this helper. Keep the helper's narrower contract explicit here: injected
