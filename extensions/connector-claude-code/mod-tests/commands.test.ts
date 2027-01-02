@@ -2,7 +2,7 @@
 // `pnpm smoke:claude-command-mod` runs them and checks the count.
 import { describe, expect, mock, test, type Engine } from 'claude-code/testing'
 import type { On, SessionCompactResult, SessionMessage } from 'claude-code'
-import { rejected, STEER_AT_END, STEER_NOTE, STEER_SECTION, wakePrompt } from '../hooks/commands.js'
+import { rejected, standingText, STEER_AT_END, STEER_NOTE, STEER_SECTION, wakePrompt } from '../hooks/commands.js'
 
 type Source = 'builtin' | 'user' | 'plugin' | 'mcp'
 type Entry = { name: string; description: string; source: Source }
@@ -61,6 +61,8 @@ interface Options {
   version?: string
   /** The engine's own values `$.state.get({ plugin: 'engine', key })` answers. */
   engine?: Record<string, unknown>
+  /** Files beside the plugin's own, read at each call. `undefined` cannot be read. */
+  files?: Record<string, () => string | undefined>
   /** A hook keeps the conversation on a rewind, with this reason. */
   loadSkip?: string
 }
@@ -73,7 +75,7 @@ function seat(on: On, options: Options = {}) {
   const answers = new Map<string, (frame: Frame) => void>()
   let wake = () => {}
   mock.env(on, options.env ?? { COTAL_NAME: 'seat-a' })
-  on('fs.read', (_, e) => e.path.endsWith('/.mcp.json')
+  on('fs.read', (_, e) => options.files?.[e.path] ? { value: options.files[e.path]!() ?? '' } : e.path.endsWith('/.mcp.json')
     ? { value: JSON.stringify({ mcpServers: { cotal: { command: options.node ?? 'node' } } }) }
     : options.nativeBinding ? { value: JSON.stringify({ argv: [options.node ?? 'node'] }) } : { deny: 'this test has no CLI record' })
   on('session.id', () => ({ value: options.session?.() ?? 'sdk-session' }))
@@ -831,6 +833,86 @@ describe('steer', () => {
     expect(record.ends).toBe(1)
     await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 5, isAborted: false, reason: 'answer' })
     expect(record.logs).toHaveLength(1)
+  })
+})
+
+// What the owner saves for a running agent. Claude Code composes the system prompt for each request, and the
+// saved Operating Model and limits come into it where a conversation begins.
+describe('standing rules', () => {
+  const DIR = '/work/.cotal/seat-stores/a/skills', STARTED = '/tmp/cotal-claude-standing-a/standing.md'
+  const files = (on: On, before: string, now: string | undefined) => {
+    const held = { now, unreadable: false, skipped: false, session: 's1', state: undefined as unknown }
+    const seated = seat(on, { env: { COTAL_NAME: 'seat-a', COTAL_SKILLS_DIR: DIR, COTAL_STANDING_AT_START: STARTED }, session: () => held.session,
+      compacted: () => held.skipped ? { skip: 'nothing to compact' } : KEPT,
+      files: { [STARTED]: () => before, [`${DIR}/guidance.md`]: () => held.unreadable ? undefined : held.now } })
+    on('fs.list', () => held.unreadable ? { deny: 'no permission' } : { value: held.now === undefined ? [] : [{ name: 'guidance.md', kind: 'file' as const, size: 1, mtimeMs: 1, isLink: false }] })
+    on('state.get', { plugin: 'cotal', key: 'standing' }, () => ({ value: { value: held.state as { session: string } | undefined, version: held.state ? 1 : 0 } }))
+    on('state.set', { plugin: 'cotal', key: 'standing' }, (_, e) => {
+      held.state = e.value
+      return { value: undefined }
+    })
+    return { ...seated, held }
+  }
+  const rules = async ($: Engine) => {
+    const { sections } = await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] })
+    return sections.find((s) => s.id === 'cotal:standing')?.text
+  }
+  test('an agent whose rules are those of its start gets no section', async ($, on) => {
+    files(on, 'Role one.', 'Role one.\n')
+    await start($)
+    expect(await rules($)).toBe(undefined)
+  })
+  test('a role saved while it runs waits for the next conversation, then replaces the one of the start', async ($, on) => {
+    const { held } = files(on, 'Role one.', 'Role one.\n')
+    await start($)
+    await rules($)
+    held.now = 'Role two.\n\nLimits set for you:\n- Never delete a file.\n'
+    expect(await rules($)).toBe(undefined)
+    held.session = 's2'
+    const text = await rules($)
+    expect(text).toBe(standingText('Role one.', 'Role two.\n\nLimits set for you:\n- Never delete a file.'))
+    expect(text).toContain('instead of the ones that stand later')
+  })
+  test('a compaction reads the saved rules again, and one of a subagent or one that was skipped does not', async ($, on) => {
+    const { held } = files(on, 'Role one.', 'Role one.')
+    await start($)
+    await rules($)
+    held.now = 'Role two.'
+    await $.session.compact({ trigger: 'manual', agentId: 'a1', messages: TRANSCRIPT })
+    expect(await rules($)).toBe(undefined)
+    held.skipped = true
+    await compactNow($)
+    expect(await rules($)).toBe(undefined)
+    held.skipped = false
+    await compactNow($)
+    expect(await rules($)).toContain('Role two.')
+  })
+  test('a limit for an agent that started without any is given without a word about others', async ($, on) => {
+    const { held } = files(on, '', undefined)
+    await start($)
+    expect(await rules($)).toBe(undefined)
+    held.now = 'Limits set for you:\n- Never delete a file.'
+    held.session = 's2'
+    expect(await rules($)).toBe('Your owner changed your Operating Model or your limits after this agent started. Follow these:\n\nLimits set for you:\n- Never delete a file.')
+  })
+  test('rules the owner took away are named as gone', async ($, on) => {
+    const { held } = files(on, 'Role one.', undefined)
+    held.session = 's2'
+    await start($)
+    expect(await rules($)).toContain('no longer apply')
+  })
+  test('rules that cannot be read leave the agent with what it has, said once, and are read once they can be', async ($, on) => {
+    const { held, record } = files(on, 'Role one.', 'Role two.')
+    await start($)
+    expect(await rules($)).toContain('Role two.')
+    held.unreadable = true
+    held.session = 's2'
+    expect(await rules($)).toContain('Role two.')
+    expect(await rules($)).toContain('Role two.')
+    expect(record.logs).toHaveLength(1)
+    held.unreadable = false
+    held.now = 'Role three.'
+    expect(await rules($)).toContain('Role three.')
   })
 })
 

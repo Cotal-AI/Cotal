@@ -130,6 +130,42 @@ export const STEER_SECTION = {
   text: 'A note from the cotal plugin that begins "Cotal: your owner sent this" carries words the person typed into this conversation\'s Cotal Session while you work. ' +
     'They are the person\'s own message to you. Act on them in the turn you are in, as on a message typed here.',
 };
+// The seat's Operating Model and limits. Claude's system prompt ends with the ones of the seat's start and
+// keeps them while Claude Code runs. What the owner saves meanwhile begins with the next conversation:
+// after /clear, /resume or a compaction this section carries it.
+const STANDING = { plugin: 'cotal', key: 'standing' };
+export const standingText = (before, now) => now
+  ? `Your owner changed your Operating Model or your limits after this agent started. Follow these${before ? ' instead of the ones that stand later in these instructions' : ''}:\n\n${now}`
+  : 'Your owner took away your Operating Model and your limits after this agent started. The ones that stand later in these instructions no longer apply.';
+
+async function savedStanding($, dir, started) {
+  const before = (await $.fs.read(started)).trim();
+  const saved = (await $.fs.list(dir)).some(({ name }) => name === 'guidance.md');
+  const now = saved ? (await $.fs.read(`${dir}/guidance.md`)).trim() : '';
+  return now === before ? {} : { text: standingText(before, now) };
+}
+
+let unread = false;
+async function standing($) {
+  const dir = (await $.env.get('COTAL_SKILLS_DIR'))?.trim();
+  const started = (await $.env.get('COTAL_STANDING_AT_START'))?.trim();
+  if (!dir || !started) return undefined;
+  let held;
+  try {
+    held = (await $.state.get(STANDING)).value;
+    const session = await $.session.id();
+    if (held?.session === session) return held.text;
+    const now = await savedStanding($, dir, started);
+    await $.state.set(STANDING, { session, ...now });
+    return now.text;
+  } catch (error) {
+    // A file that cannot be read says nothing about what the owner chose, so the agent keeps what it has.
+    if (!unread) $.ui.log(`Cotal could not read this agent's saved Operating Model and limits, so the ones it has stay: ${messageOf(error)}`);
+    unread = true;
+    return held?.text;
+  }
+}
+
 // What holds a turn open at its end for words that came after its last tool call.
 export const STEER_AT_END = 'Cotal: your owner sent you a message as this turn was ending. It is in the Cotal note that comes with this text. Act on it before you end the turn.';
 
@@ -630,7 +666,8 @@ export function register(on) {
   });
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e);
-    return { ...composed, sections: [...composed.sections, STEER_SECTION] };
+    const text = await standing($);
+    return { ...composed, sections: [...composed.sections, STEER_SECTION, ...(text === undefined ? [] : [{ id: 'cotal:standing', scope: 'session', text }])] };
   });
   on('turn.start', { turnId: /./ }, async ($, e, next) => {
     if (e.agentId === undefined) {
@@ -695,6 +732,14 @@ export function register(on) {
       throw error;
     }
     watch.report(result?.skip !== undefined ? 'skipped' : 'completed');
+    return result;
+  });
+  // A compacted conversation reads the saved Operating Model and limits again, as a new one does.
+  on('session.compact', { trigger: /^(auto|manual|plugin)$/ }, async ($, e, next) => {
+    const result = await next(e);
+    if (e.agentId === undefined && result?.skip === undefined) {
+      await $.state.get(STANDING).then(({ value }) => value && $.state.set(STANDING, { ...value, session: '' })).catch(() => {});
+    }
     return result;
   });
   on('turn.complete', { turnId: /./ }, async ($, e, next) => {

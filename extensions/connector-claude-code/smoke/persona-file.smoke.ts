@@ -54,6 +54,8 @@ try {
     const text = readFileSync(guided.args[guided.args.indexOf("--append-system-prompt-file") + 1] ?? "", "utf8");
     check(`the rules of the Operating Model reach Claude complete and last, ${label}`, text.endsWith(`\n\n${rules}`) && text.startsWith(configPath ? marker : added.slice(0, 40)), text.length);
     check(`no rule stands in an argument, ${label}`, !guided.args.some((arg) => arg.includes("Operating Model")));
+    const started = guided.env?.COTAL_STANDING_AT_START ?? "";
+    check(`the rules of this start are kept in a private file of their own, ${label}`, readFileSync(started, "utf8") === rules && (process.platform === "win32" || (statSync(started).mode & 0o777) === 0o600) && guided.artifacts?.includes(dirname(started)));
     for (const file of guided.artifacts ?? []) rmSync(file, { recursive: true, force: true });
   }
 

@@ -49,6 +49,8 @@ effect at its next start.
 
 Cotal saves the change for that agent. An application that supports live changes takes it between turns. Cotal waits up to ten seconds for a report and says a skill is gone only when the application confirms it. Personal copies remain available. When the application needs a restart, the old skills remain available until it restarts. A new Operating Model or role starts with the next conversation.
 
+An agent in a Claude Code terminal reads its saved Operating Model and limits again after `/clear`, `/resume` and a compaction. They then replace the ones it started with. When the saved file cannot be read, the agent keeps what it has and its terminal says so. A Claude Code agent without a terminal reads them at its next start.
+
 | Application | While the agent runs |
 | --- | --- |
 | Claude Code | From 2.1.358: add, change the version, switch off. A terminal session needs the command module. |

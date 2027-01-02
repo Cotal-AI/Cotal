@@ -15,6 +15,9 @@ declare module 'claude-code' {
     cotal: {
       hold: Hold;
       modelSwitch: { session: string; model?: string; effort?: string };
+      /** The conversation that last read the seat's Operating Model and limits, and the section it got.
+       *  `session` is empty after a compaction, so the next prompt reads them again. */
+      standing: { session: string; text?: string };
     };
   }
 }

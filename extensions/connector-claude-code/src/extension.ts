@@ -452,6 +452,9 @@ function finishClaudeLaunch(state: {
       pushMcpConfigArgs(args, artifacts, shared, mcpServers, exclusive);
 
       if (agentFile) env.COTAL_AGENT_FILE = agentFile;
+      // The command mod compares what the owner saves later with the Operating Model and limits of this start.
+      // Read before the persona file is written: a change in between is then told twice, never lost.
+      if (opts.skills?.dir !== undefined) env.COTAL_STANDING_AT_START = writeLaunchArtifact(artifacts, "cotal-claude-standing-", "standing.md", seatGuidance(env) ?? "");
       // A persona can carry private project vocabulary or instructions. Passing its body through
       // `--append-system-prompt` publishes it in the process argv to every same-host observer.
       // Claude Code has a native file-shaped input, so write the text owner-only and expose only
