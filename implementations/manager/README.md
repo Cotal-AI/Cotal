@@ -10,7 +10,8 @@ It owns process lifecycle and config, not the agents' work; agents still coordin
 over the mesh.
 
 On an authenticated space, `cotal manager set --max-agents <n>` saves and changes the running
-Manager's slot limit without ending any seat. See the [Manager lifecycle reference](../../docs/control-lifecycle.mdx#changing-the-manager-slot-limit).
+Manager's slot limit without ending any seat. `--seat-cap <n|unlimited>` does the same for the live
+seats it admits per owner, and `--max-sessions <n>` for the terminals open at a time. See the [Manager lifecycle reference](../../docs/control-lifecycle.mdx#changing-the-manager-slot-limit).
 
 When a launch or supervised recovery fails, an unreadable output snapshot is logged as
 `<name>: last output unavailable: <reason>`. Closed-session read failures and failed recovery

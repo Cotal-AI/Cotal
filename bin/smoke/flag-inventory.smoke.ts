@@ -155,7 +155,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // harness transcript store a preserve-state cut captures. `--file`/`--run` are the historical
   // `spawn -f` teardown, which the redesign moves to `team remove <deployment-id>`. `--abandon-stop`
   // (2026-10) names the one member stop request a controller stack's down abandons.
-  down: { flags: ["abandon-launch:string", "abandon-stop:string", "dry-run:boolean", "file:string:f", "instance:string", "json:boolean:j", "plain:boolean", "preserve-state:boolean", "run:string", "session-store:string", "space:string:s", "store-dir:string", "with-agents:boolean", "yes:boolean:y"], positionals: true },
+  down: { flags: ["abandon-launch:string", "abandon-stop:string", "dry-run:boolean", "file:string:f", "instance:string", "json:boolean:j", "keep-agents:boolean", "plain:boolean", "preserve-state:boolean", "run:string", "session-store:string", "space:string:s", "store-dir:string", "with-agents:boolean", "yes:boolean:y"], positionals: true },
   backup: { flags: ["accept-missing-source:boolean", "discard-history:boolean", "dry-run:boolean", "json:boolean:j", "only:string", "plain:boolean", "store-dir:string", "yes:boolean:y"], positionals: true },
   reset: { flags: ["dry-run:boolean", "json:boolean:j", "plain:boolean", "yes:boolean:y"], positionals: true },
   // `space` (2026-10): the registered spaces and one in full, on the structured output contract.
@@ -350,7 +350,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // The manager's lifecycle verbs and guarded maintenance over the hidden `reconcile-gate` and `seats`
   // command objects below. The CLI runs `manager <verb>` as `service <verb> manager`, with the service
   // flags and the manager preset's options, so the group itself declares only maintenance flags.
-  manager: { flags: ["drain:boolean", "dry-run:boolean", "endpoint:string", "instance:string", "json:boolean:j", "max-agents:string", "plain:boolean", "server:string", "space:string:s", "stop-held:string", "yes:boolean:y"], positionals: true },
+  manager: { flags: ["drain:boolean", "dry-run:boolean", "endpoint:string", "instance:string", "json:boolean:j", "max-agents:string", "max-sessions:string", "plain:boolean", "seat-cap:string", "server:string", "space:string:s", "stop-held:string", "yes:boolean:y"], positionals: true },
 
   // ---- Hidden entries the design keeps --------------------------------------------------------
   // The four deprecated daemon entries keep their pre-cut parsers for persisted callers (OS units,

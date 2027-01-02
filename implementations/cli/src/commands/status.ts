@@ -19,6 +19,7 @@ import {
   authDir,
   isCommandFailure,
   readMaintenanceJournal,
+  recordedLocalProcessPaths,
   recordsElsewhereError,
   restoreRolledBackRuns,
   brokerAddressForDisplay,
@@ -69,7 +70,7 @@ import { cliVersion, cliProvenance, readExtensionVersions } from "../lib/version
 import { agentSkillsSkew } from "../lib/agent-skills.js";
 import { cliPackageRoot } from "../seed/paths.js";
 import { automaticUpdateNotes } from "./update-fallback-notice.js";
-import { readRestRecord, restingLines } from "./update-rest.js";
+import { readRestRecord, REST_RECORD, restingLines } from "./update-rest.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
 import { clientStatusRows, connectorHarnesses, connectorStatusRows, machineStatus, recordedWebUrl, webInstalled, type HarnessStatus } from "../lib/status.js";
@@ -295,6 +296,8 @@ export async function status(args: ParsedArgs): Promise<void> {
   const recoveringOtherSpace = sourceMissing && maintenance !== null && (target.space !== maintenance.space || target.root !== undefined && !sameDir(target.root, maintenance.root));
   if (!recovery || recoveringOtherSpace) hints.push(...selectedHints);
   if (selected.ok) readRestingAgents(selected.target, gaps, hints);
+  for (const { space } of blocked ? [] : recordedLocalProcessPaths(REST_RECORD, root))
+    if (space !== undefined && !(selected.ok && selected.target.space === space && sameDir(selected.target.root, root))) readRestingAgents({ root, space }, gaps, hints, true);
   if (sourceMissing && maintenance?.space) withdrawOperationNote("FOLDER_SPACE_NOT_RUNNING", maintenance.space);
   if (!blocked) readStackStoreWarnings(root, gaps, hints);
   if (selected.ok && selected.target.origin === "up" && !sameDir(root, selected.target.root))
@@ -383,10 +386,12 @@ function unreadFolder(root: string, code: string): StatusResult["folder"] {
   return { root, auth: { state: "unreadable", spaces: [], userAuth: false, error }, personas: { root: personaDir(root), default: "unreadable", demo: null, error }, launches: null, processes: null, processSpace: null, storedState: false, controllerStack: false, stackJournal: "unreadable", noManager: false, stackBlock: null };
 }
 
-/** Name the agents an update left asleep and what it waits for. */
-function readRestingAgents(target: { root: string; space: string }, gaps: Gaps, hints: string[]): void {
+/** Name the agents an update or a stop left asleep and what an update waits for. `unselected`: this folder's stack is
+ *  stopped or not the selected one. Only those of a stop are named then, since an update goes on with a running agent host. */
+function readRestingAgents(target: { root: string; space: string }, gaps: Gaps, hints: string[], unselected = false): void {
   try {
-    hints.push(...restingLines(readRestRecord(target), target.root).map((line) => line.trim()));
+    const record = readRestRecord(target);
+    if (!unselected || record?.by === "stop") hints.push(...restingLines(record, target.root).map((line) => line.trim()));
   } catch (error) {
     gaps.add("UPDATE_RECORD_UNREADABLE", (error as Error).message, target);
   }

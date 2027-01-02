@@ -106,7 +106,7 @@ function linkedDownRetry(values: ParsedArgs["values"]): string {
   const requested = values as { file?: string; run?: string; space?: string; instance?: string; "store-dir"?: string; "session-store"?: string[]; "abandon-stop"?: string; "abandon-launch"?: string; "dry-run"?: boolean; yes?: boolean; "with-agents"?: boolean; "preserve-state"?: boolean; json?: boolean; plain?: boolean };
   const word = (flag: string, value: string | undefined): string => value === undefined ? "" : ` --${flag}${value.startsWith("-") ? "=" : " "}${shellWord(flag === "store-dir" || flag === "session-store" || flag === "file" ? resolve(value) : value)}`;
   const stores = (requested["session-store"] ?? []).map((path) => word("session-store", path)).join("");
-  const flags = ["dry-run", "yes", "with-agents", "preserve-state", "json", "plain"].filter((flag) => requested[flag as keyof typeof requested] === true).map((flag) => ` --${flag}`).join("");
+  const flags = ["dry-run", "yes", "with-agents", "keep-agents", "preserve-state", "json", "plain"].filter((flag) => requested[flag as keyof typeof requested] === true).map((flag) => ` --${flag}`).join("");
   return `cotal down${word("file", requested.file)}${word("run", requested.run)}${word("space", requested.space)}${word("instance", requested.instance)}${word("store-dir", requested["store-dir"])}${stores}${word("abandon-stop", requested["abandon-stop"])}${word("abandon-launch", requested["abandon-launch"])}${flags}`;
 }
 
@@ -143,6 +143,10 @@ function checkLegacyStopSpace({ space, ...flags }: ParsedArgs["values"]): boolea
  *  set selection, reservation and impact preflight. Legacy bare-stack integration stays separate. */
 export function validateDownArguments(args: ParsedArgs): void {
   presentationOf(args.values);
+  if (args.values["keep-agents"] !== undefined) {
+    const other = Object.entries(args.values).find(([name, value]) => value !== undefined && !["keep-agents", "space", "yes", "json", "plain"].includes(name) && !(Array.isArray(value) && value.length === 0))?.[0];
+    if (args.positionals.length || other) throw new CommandFailure("refused", "USAGE_INVALID", `--keep-agents puts the agents of this folder's stack to sleep and then stops the whole stack, so it takes no ${args.positionals.length ? "service name" : `--${other}`}; nothing was stopped`);
+  }
   for (const flag of ["file", "run"] as const) {
     const value = args.values[flag];
     if (typeof value === "string" && !value.trim())
@@ -604,6 +608,16 @@ export async function down(args: ParsedArgs): Promise<void> {
   finally { releaseOutput(); }
 }
 
+/** `--keep-agents`: the agents go to sleep first, then the same stop runs without the flag. */
+async function keepAgentsDown(args: ParsedArgs): Promise<void> {
+  const root = cotalRoot(), values: ParsedArgs["values"] = { ...args.values, "keep-agents": undefined };
+  const journal = controllerStackRecorded(root) ? readStackJournal(root, true)?.journal : undefined;
+  // A request that the stop itself refuses puts nobody to sleep, and a stopped stack has nobody to put to sleep.
+  if (values.space !== undefined && values.space !== journal?.space || legacyStackOtherHome(root) !== undefined || !journal && stoppedLegacyStack(values)) return downCommand({ ...args, values });
+  const { stopWithAgentsAsleep } = await import("./down-keep-agents.js");
+  await stopWithAgentsAsleep({ root, space: journal?.space ?? guardLegacyBareDown().space }, values, () => downCommand({ ...args, values: { ...values, yes: true } }));
+}
+
 /** One named service is a thin native-controller alias. The retained bare-stack and manifest
  *  paths below have not yet been replaced by the approved whole-stack controller. */
 async function downCommand(args: ParsedArgs): Promise<void> {
@@ -612,6 +626,7 @@ async function downCommand(args: ParsedArgs): Promise<void> {
   if (args.positionals.length) return service(namedStopArguments(args), "down");
   const gone = goneRootDown(args.values);
   if (gone) return goneRootStackDown(gone.space, gone.root, args.values);
+  if (args.values["keep-agents"] === true) return keepAgentsDown(args);
   if (controllerStackRecorded(cotalRoot())) return stackDown(cotalRoot(), args.values);
   const ownerHome = legacyStackOtherHome(cotalRoot());
   if (ownerHome !== undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "this folder's running stack belongs to another Cotal home; nothing was stopped", { target: { root: cotalRoot(), home: ownerHome }, remedy: stackHomeRemedy(ownerHome) });

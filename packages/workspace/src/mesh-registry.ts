@@ -61,7 +61,7 @@ export interface MeshEntry {
    *  `cotal attach` dies. Absent means the operator never asked for exposure: loopback, as before. */
   attachHost?: string;
   /**
-   * The operator-set live-session ceiling for this mesh's manager (`cotal up --max-sessions` /
+   * The live-session ceiling this mesh's manager is started with (`cotal up --max-sessions` /
    * `cotal supervise --max-sessions`). Recorded because it is a DECISION, not a derivable fact:
    * the plane defaults to 64 when the option is omitted, and a
    * same-root repair, resume, or `spawn -f` that restarts the manager without this field silently

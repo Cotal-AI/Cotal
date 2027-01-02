@@ -7,7 +7,8 @@ import { dirname, join } from "node:path";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { daemonManagerRoot, homeCotalDir, localProcessPath, recordMesh, shellPath, stackJournalPath } from "@cotal-ai/workspace";
 import type { ManagerReply } from "@cotal-ai/workspace/control";
-import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestDeps, type RestHost } from "../src/commands/update-rest.js";
+import { notAllAsleep, restAllSeen } from "../src/commands/down-keep-agents.js";
+import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestDeps, type RestHost, type WakeDeps } from "../src/commands/update-rest.js";
 import { updateServices } from "../src/commands/update-services.js";
 import { managerStack, moveRight, noMoveLines, silentManagerLine, type StayingManager } from "../src/commands/update-stay.js";
 import type { UpdateRuntime } from "../src/commands/update.js";
@@ -196,6 +197,108 @@ try {
     assert.deepEqual([...manager.agents.values()].map(({ status }) => status), ["running", "running"]);
     check("a turn that waits for a sleeping agent ends by the printed command, and both wake");
   }
+  {
+    const at: RestHost = { ...host(), by: "stop" }, manager = new StandIn();
+    manager.add("parent");
+    manager.add("child", { startedBy: "parent", background: "unknown" });
+    manager.add("resting", { status: "asleep", asleepAt: 7 });
+    manager.afterSleep = (name) => { if (name === "child") manager.agents.get("parent")!.busy = "is in a turn (working)"; };
+    const asked = deps(manager, () => true), rest = await restAgents(at, asked);
+    assert.deepEqual(asked.lines, [
+      "This stop cannot see whether child runs a command in the background. Such a command ends when the agent goes to sleep.",
+      "The stack of lab stops when its agents are asleep. This stop waits, because:",
+      "  parent is in a turn (working)",
+      "    cotal sleep parent --now --space lab",
+      "  Asleep until then: child.",
+      "  A `--now` line above ends what that agent is doing and keeps its conversation. The next `cotal up` wakes it with the others.",
+      "  If parent waits for an answer from one of the sleeping agents, its turn can't end by itself; the line above ends it.",
+      "  Ctrl-C stops the wait. `cotal down --keep-agents` goes on from here later, and `cotal up` wakes the sleeping agents.",
+    ]);
+    check("a stop that keeps its agents says what it waits for in its own words");
+    const record = readRestRecord(at)!;
+    assert.equal(record.by, "stop");
+    assert.match(restingLines(record, at.root).join("\n"), /^`cotal down --keep-agents` put child to sleep on the agent host for lab at .+\. Messages for it are kept\.\nRun `cotal up` in .+ to wake it\.$/);
+    const partial = notAllAsleep(at, rest, ["child"])!;
+    assert.deepEqual([partial.outcome, partial.code, partial.message], ["partial", "OPERATION_PARTIAL", "not every agent is asleep; the stack was not stopped"]);
+    assert.match(partial.remedy ?? "", /The next `cotal up` wakes it with the others\. Asleep already: child\. `cotal up` wakes it in its conversation$/);
+    check("when the wait ends, the stack is left running and the agent asleep is named with the way to wake it");
+    delete manager.agents.get("parent")!.busy;
+    const rested = await restAgents(at, deps(manager));
+    assert.deepEqual([rested, notAllAsleep(at, rested, [])], [{ kind: "asleep" }, undefined]);
+    assert.equal(readRestRecord(at)!.by, "stop");
+    await wakeRested(at, wakeDeps(manager));
+    assert.deepEqual([...manager.agents].map(([name, { status }]) => `${name} ${status}`), ["parent running", "child running", "resting asleep"]);
+    assert.equal(existsSync(recordFile(at)), false);
+    check("the same stop goes on later, and the agents of both wake while one that a person put to sleep stays asleep");
+    assert.deepEqual(wokenLines("lab", { awake: [], asleep: [], gone: ["first"] }, "stop"), ["The agent host for lab no longer lists first, which the stop had put to sleep."]);
+  }
+  {
+    const at: RestHost = { ...host(), by: "stop" }, manager = new StandIn();
+    manager.add("first");
+    manager.add("fixed", { never: "runs on an open mesh, where it can't sleep" });
+    const rest = await restAgents(at, deps(manager));
+    assert.equal(rest.kind, "cannot");
+    assert.deepEqual([manager.order, existsSync(recordFile(at))], [[], false]);
+    const refused = notAllAsleep(at, rest, [])!;
+    assert.deepEqual([refused.outcome, refused.code], ["refused", "LIFECYCLE_BLOCKED"]);
+    assert.ok(!/Asleep already/.test(refused.remedy ?? ""));
+    check("one agent that can never sleep refuses the stop before any other goes to sleep");
+  }
+  {
+    /** A person without `admin` asks. The host lists only `mine`. Its status counts the same and leaves the limits out, or,
+     *  on a host for a remote space, counts every agent and gives them. */
+    const person = (manager: StandIn, remote: boolean): RestDeps => ({
+      ...deps(manager),
+      ask: async (command, args, timeoutMs) => {
+        const counted = [...manager.agents].filter(([name, { status }]) => status !== "asleep" && (remote || name.startsWith("mine"))).length;
+        if (command === "managerStatus") return { ok: true, data: { agentCount: counted, ...(remote ? { slotLimit: { maxAgents: 50, aboveLimit: false } } : {}) } };
+        const reply = await manager.ask(command, args, timeoutMs);
+        return command === "ps" && reply.ok ? { ok: true, data: (reply.data as { name: string }[]).filter(({ name }) => name.startsWith("mine")) } : reply;
+      },
+    });
+    for (const remote of [false, true]) {
+      const at: RestHost = { ...host(), by: "stop" }, manager = new StandIn();
+      manager.add("mine");
+      manager.add("theirs");
+      assert.deepEqual(await restAllSeen(at, person(manager, remote), true), { kind: "hidden" });
+      assert.deepEqual([manager.order, existsSync(recordFile(at))], [[], false]);
+      check(`another person's running agent that ${remote ? "the host of a remote space" : "the host"} does not list refuses the stop, and nobody is put to sleep`);
+    }
+    {
+      const at: RestHost = { ...host(), by: "stop" }, manager = new StandIn();
+      manager.add("mine");
+      manager.add("mine-ended", { status: "exited" });
+      assert.deepEqual(await restAllSeen(at, person(manager, true), true), { kind: "asleep" });
+      assert.deepEqual(manager.order, ["sleep mine"]);
+      check("on the host of a remote space a person whose agents are the only ones there stops it with them asleep");
+    }
+    {
+      const at: RestHost = { ...host(), by: "stop" }, manager = new StandIn();
+      manager.add("mine");
+      manager.afterSleep = () => { manager.add("theirs"); };
+      assert.deepEqual(await restAllSeen(at, person(manager, true), true), { kind: "hidden" });
+      assert.deepEqual(readRestRecord(at)!.agents.map(({ name }) => name), ["mine"]);
+      check("one that starts while the others go to sleep refuses the stop as well, and those asleep stay in the record");
+    }
+    const at: RestHost = { ...host(), by: "stop" };
+    for (const silent of ["ps", "managerStatus"]) {
+      const manager = new StandIn(), asked = person(manager, true);
+      assert.deepEqual(await restAllSeen(at, { ...asked, ask: async (command, args, timeoutMs) => command === silent ? { ok: false, error: "no reply" } : asked.ask(command, args, timeoutMs) }, true), { kind: "unread" });
+    }
+    const refused = notAllAsleep(at, { kind: "hidden" }, [])!;
+    assert.deepEqual([refused.outcome, refused.code, refused.message], ["refused", "LIFECYCLE_BLOCKED", "your sign-in does not show every agent of this stack, so an agent of another person could end without being asked; the stack was not stopped"]);
+    assert.match(refused.remedy ?? "", /a sign-in that has the `admin` scope/);
+    check("a sign-in that sees only its own agents refuses the stop, which would end the others unasked");
+  }
+  {
+    const at = host(), manager = new StandIn();
+    manager.add("first");
+    await restAgents({ ...at, by: "stop" }, deps(manager));
+    assert.deepEqual(await restAgents(at, deps(manager)), { kind: "asleep" });
+    const record = readRestRecord(at)!;
+    assert.deepEqual([record.by, record.agents.map(({ name }) => name)], [undefined, ["first"]]);
+    check("an update that comes to the record of a stop takes it over and wakes its agents");
+  }
   for (const next of ["cotal update", "cotal up"]) {
     const at = host(), manager = new StandIn();
     manager.add("parent");
@@ -279,6 +382,34 @@ try {
     assert.deepEqual(wokenLines("lab", woken).slice(1), ["Still asleep: second's wake did not start; second is still asleep: its folder is gone", "    cotal wake second --space lab"]);
     assert.deepEqual(readRestRecord(at)!.agents.map(({ name }) => name), ["second"]);
     check("an agent that does not wake holds up no other, is named with the command, and stays in the record");
+  }
+  {
+    const at = host(), manager = new StandIn(), names = ["first", "second", "third", "fourth", "fifth"];
+    for (const name of names) manager.add(name);
+    await restAgents(at, deps(manager));
+    const woken = await wakeRested(at, { ...wakeDeps(manager), stopped: () => manager.order.some((step) => step.startsWith("wake ")) });
+    const left = names.filter((name) => manager.agents.get(name)!.status === "asleep");
+    assert.ok(left.length >= 2 && left.length < 5);
+    assert.deepEqual([woken.awake.length, woken.asleep, woken.gone, [...woken.kept!].sort()], [5 - left.length, [], [], [...left].sort()]);
+    assert.match(wokenLines("lab", woken, "stop").join("\n"), /^Awake again .+\nNot woken, because a stop was requested: .+\. The next `cotal up` wakes them\.$/);
+    assert.deepEqual(readRestRecord(at)!.agents.map(({ name }) => name).sort(), [...left].sort());
+    await wakeRested(at, wakeDeps(manager));
+    assert.ok([...manager.agents.values()].every(({ status }) => status === "running") && !existsSync(recordFile(at)));
+    check("a stop requested during the wake wakes no further agent, and the next start wakes the rest");
+  }
+  {
+    const at = host(), manager = new StandIn();
+    for (const name of ["first", "second"]) manager.add(name);
+    await restAgents(at, deps(manager));
+    let stopping = false;
+    const cut: WakeDeps["ask"] = async (command, args, timeoutMs) => {
+      if (command !== "wake") return manager.ask(command, args, timeoutMs);
+      stopping = true;
+      return { ok: false, error: "the connection closed" };
+    };
+    assert.deepEqual(await wakeRested(at, { ...wakeDeps(manager), ask: cut, stopped: () => stopping }), { awake: [], asleep: [], gone: [], kept: ["first", "second"] });
+    assert.deepEqual(readRestRecord(at)!.agents.map(({ name }) => name), ["first", "second"]);
+    check("a wake that the stop cut off keeps its agent for the next start and is not named with a command that needs the host");
   }
   {
     const at = host(), manager = new StandIn();
