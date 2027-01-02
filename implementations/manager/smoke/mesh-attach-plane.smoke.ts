@@ -353,9 +353,10 @@ interface Seen {
   onAnswer?: () => Promise<unknown>;
 }
 const seen: Seen[] = [];
+let ceiling = 2;
 const planeK = new ManagerSessionPlane({
   space: SPACE, serving: SERVING, signer: { keyId: "sk1", keyPair: signer }, resolveAnchor,
-  ledgerKv, ttlMs: 60_000, window: 16, maxSessions: 2, viewerCheckMs: CHECK_MS,
+  ledgerKv, ttlMs: 60_000, window: 16, get maxSessions() { return ceiling; }, viewerCheckMs: CHECK_MS,
   servingCredential: {
     ...openMeshServing,
     open: async (cred) => {
@@ -423,6 +424,19 @@ const view = async (grant: SessionGrant) => {
   c("both sessions without a viewer end", await closes(a) && await closes(b));
   c("…each on the second report in a row, not on the first", endedOnTwo(a) && endedOnTwo(b), [trace(a), trace(b)]);
   c("their connections close and the agent keeps running", await until(() => a.nc.isClosed() && b.nc.isClosed()) && quiet.status() === "running", quiet.status());
+}
+{
+  ceiling = 3;
+  const a = await opens(), b = await opens();
+  // The look that the cells above started ends at its next check, now that a slot is free.
+  await wait(2 * CHECK_MS);
+  ceiling = 1;
+  await wait(4 * CHECK_MS);
+  c("a lowered ceiling ends no session", a.answers.length === 0 && b.answers.length === 0 && await stateOf(a) === "active" && await stateOf(b) === "active", [trace(a), trace(b)]);
+  const refusal = await attachQuiet().catch((e: Error & { code?: string }) => e);
+  c("…the next attach is refused over it", (refusal as { code?: string }).code === "resource-exhausted" && /maximum of 1 /.test((refusal as Error).message), refusal);
+  c("…and that refusal starts the look for lost viewers", await closes(a) && await closes(b) && endedOnTwo(a) && endedOnTwo(b), [trace(a), trace(b)]);
+  ceiling = 2;
 }
 {
   // The first viewer types nothing for the whole time.

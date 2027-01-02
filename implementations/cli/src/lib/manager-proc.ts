@@ -14,7 +14,7 @@ import {
   MANAGER_DELIVERY_AWARE_MARKER, MANAGER_LOGFILE, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MANAGER_SPARE_CAPABILITY,
   type CommandReader, type LivenessProbe, type LocalProcess, type LocalProcessContext, type ManagerSpareSeats, type ProcessIdentityRecord,
   type ProcessRecord, type ProcessRecordState, type SeatCap,
-  parsePositiveIntegerFlag, seatCapText, seatRecordPath, spaceSegment, verifyIdentityPin, writePidPair,
+  parsePositiveIntegerFlag, seatCapText, seatRecordPath, startedMaxSessions, spaceSegment, verifyIdentityPin, writePidPair,
 } from "@cotal-ai/workspace";
 import { c } from "../ui.js";
 import { stopLocalProcess } from "./local-process-stop.js";
@@ -30,11 +30,11 @@ import { goneStandaloneDaemon } from "./update-manager-daemon-linux.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** The `--max-sessions` value a live `cotal supervise` argv is actually serving.
+/** The `--max-sessions` value a live `cotal supervise` argv was started with.
  *
  *  The manager reads that flag only at start. A refresh that records a different number while this
  *  process stays up is a durable lie: MeshEntry claims a ceiling the live plane is not enforcing.
- *  Absent from argv means the plane default of 64, not a recorded decision. */
+ *  `cotal manager set` changes the ceiling later and saves that beside the manager. Absent from argv means the plane default of 64, not a recorded decision. */
 export function maxSessionsFromSuperviseArgv(command: string): number | undefined {
   const tokens = command.trim().split(/\s+/);
   for (let i = 0; i < tokens.length; i++) {
@@ -52,11 +52,12 @@ export function maxSessionsFromSuperviseArgv(command: string): number | undefine
   return undefined;
 }
 
-/** True only when the live supervisor argv is proven to already be serving `requested`.
- *  An unreadable command line cannot prove that, so it is a refusal — persist would guess. */
-export function liveManagerWouldApplyMaxSessions(command: string | undefined, requested: number): boolean {
+/** True only when the live supervisor is proven to already be serving `requested`: by its argv, or by the
+ *  change `cotal manager set` saved over that. An unreadable command line cannot prove it, so it is a
+ *  refusal — persist would guess. */
+export function liveManagerWouldApplyMaxSessions(command: string | undefined, requested: number, context: LocalProcessContext): boolean {
   if (command === undefined) return false;
-  return maxSessionsFromSuperviseArgv(command) === requested;
+  return startedMaxSessions(context, maxSessionsFromSuperviseArgv(command)) === requested;
 }
 
 /** The space whose manager this folder's commands mean. Every helper below defaults to it, and the

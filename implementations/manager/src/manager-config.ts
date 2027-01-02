@@ -23,15 +23,17 @@ export interface ManagerConfig {
   readonly workspaceRoot: string;
   readonly eventsRequired: boolean;
   readonly eventPayloadsWithheld: boolean;
-  /** The operator-set global live-session ceiling (see {@link ManagerOptions.maxSessions}). */
-  readonly maxSessions?: number;
+  /** The global live-session ceiling in force. A settings write publishes here once it is saved. */
+  maxSessions: number;
+  /** The ceiling this start named (see {@link ManagerOptions.maxSessions}), which a saved change keeps beside it. */
+  readonly startMaxSessions?: number;
   /** Shared with live admission and status; settings writes publish only after persistence. */
   maxAgents: number;
   maxAgentsWarning?: string;
   /** The names whose agents this Manager starts by itself once the name is free, each with its owner. */
   waitingStarts?: ReadonlyMap<string, string | undefined>;
   readonly maxAgentsReady?: () => boolean;
-  /** The operator-set per-owner seat ceiling (see {@link ManagerOptions.seatCap}). */
+  /** The operator-set per-owner seat ceiling (see {@link ManagerOptions.seatCap}). A settings write publishes here once it is saved. */
   seatCap: SeatCap;
   /** The ONE secret store for every kind this manager touches (daemon-cred remint + agent kinds).
    *  See {@link ManagerOptions.secretStore}. */

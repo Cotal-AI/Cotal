@@ -102,6 +102,7 @@ function makeRecovery(workspaceRoot: string): SessionRecovery {
     eventsRequired: false,
     eventPayloadsWithheld: false,
     maxAgents: 8,
+    maxSessions: 8,
     seatCap: DEFAULT_SEAT_CAP,
     secrets: {} as SecretStore,
     expectedConnectorGeneration: "0.206.0",

@@ -23,6 +23,7 @@
  *   • BOTH DOORS refuse with the same code and refuse BEFORE the target's PTY is attached: the ep
  *     door throws `EpEnvelopeError`, and the console's HTTP face answers 429 with a stable
  *     `{error, code}` body rather than the 500 it gives an internal fault
+ *   • a CHANGED ceiling applies to the next session: a raise admits it, a lower one ends none
  *
  * The cap is proven to be the cause rather than a coincidence by running the same N+1th establish
  * against a manager configured with a higher cap and watching it succeed.
@@ -39,8 +40,9 @@ import {
   epAuthBucket, epcredFamilyPrefix,
   type AgentHandle, type Connector, type LaunchSpec, type Presence,
 } from "@cotal-ai/core";
-import { authDir, saveSpaceAuth } from "@cotal-ai/workspace";
+import { authDir, readManagerMaxSessions, saveSpaceAuth } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
+import { setManagerLimits } from "../src/manager-limits.js";
 import { MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -105,6 +107,7 @@ try {
 
   const mgr = await bootManager(CAP);
   const M = mgr as unknown as {
+    config: Parameters<typeof setManagerLimits>[0];
     managerInstanceId: string;
     establishConsoleSession(name: string): Promise<{ grant: { sessionId: string }; creds: string }>;
     agents: Map<string, unknown>;
@@ -286,6 +289,26 @@ try {
       (body.error ?? "").includes(String(CAP)) && (body.error ?? "").includes("--max-sessions"), body.error);
     check("the response is JSON", (over.headers.get("content-type") ?? "").includes("application/json"), over.headers.get("content-type"));
     check("the refused POST did NOT attach the target's PTY", attaches === attachesAtCap, { attachesAtCap, now: attaches });
+  }
+
+  console.log("H. a running Manager's ceiling changes: a raise admits the next session, a lower one ends none");
+  {
+    const context = { root: workspaceRoot, space }, plane = M.servePlane.sessionPlane, live = plane.liveSessions;
+    const refusedNow = async () => { try { await M.establishConsoleSession("worker"); return undefined; } catch (e) { return (e as { code?: string }).code; } };
+    check("fixture: the plane is full", live === CAP && await refusedNow() === "resource-exhausted", live);
+    const raised = setManagerLimits(M.config, { maxSessions: CAP + 1 }, 1);
+    check("the change is saved with the ceiling the start named, and returned", raised.maxSessions === CAP + 1
+      && JSON.stringify(readManagerMaxSessions(context)) === JSON.stringify({ maxSessions: CAP + 1, start: CAP }), { raised, saved: readManagerMaxSessions(context) });
+    const next = await M.establishConsoleSession("worker");
+    check("the next session establishes and the earlier ones stay", typeof next.grant.sessionId === "string" && plane.liveSessions === CAP + 1, plane.liveSessions);
+    setManagerLimits(M.config, { maxSessions: 1 }, 1);
+    check("lowering it ends no session and refuses the next one", plane.liveSessions === CAP + 1 && await refusedNow() === "resource-exhausted" && plane.liveSessions === CAP + 1, plane.liveSessions);
+    check("a second change still keeps the ceiling the start named", readManagerMaxSessions(context)?.start === CAP && plane.maxSessions === 1, readManagerMaxSessions(context));
+    for (const change of [{ maxSessions: 0 }, { maxSessions: 2, maxAgents: 9 }, {}]) {
+      let code: string | undefined;
+      try { setManagerLimits(M.config, change, 1); } catch (e) { code = (e as { code?: string }).code; }
+      check(`${JSON.stringify(change)} is refused and changes nothing`, code === "bad-request" && plane.maxSessions === 1 && readManagerMaxSessions(context)?.maxSessions === 1, code);
+    }
   }
 
   console.log(`\nsession-cap smoke: ${pass} passed, ${fail} failed`);
