@@ -200,6 +200,13 @@ Nothing else moved. `node dist/mcp.cjs` is still a working seat launch for a con
 this entry existed, and it pays the compile on every start. It needs no compile cache, so it is also
 the way to serve from a Node older than the floor.
 
+Claude Code records what a server writes to stderr only while that server starts. The seat therefore keeps why it
+ended in `server-end.json`, beside its launch material in the agent's private folder, and the next server of the same
+agent prints it as it starts, in a line that begins with `the connector before this one`.
+A server that was killed, for example because memory ran out, leaves no cause, and the line says that. The file holds the
+process ID, the two times, a fixed cause and at most a signal, an error's code or class, or an exit code. An error's text
+is not kept. The folder goes when the agent ends.
+
 ## Personal sessions
 
 A Claude Code session you start yourself, where the `cotal` plugin is installed, gets the tools the
