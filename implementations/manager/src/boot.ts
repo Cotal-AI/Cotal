@@ -1,5 +1,5 @@
 import { CotalEndpoint, credsClaims, DEFAULT_SERVER, drainAndClose, ensureAuthorityStores, epgateKey, listGoalIndex, MANAGER_LEASE_RENEW_MS, mintCreds, mintLifecycleUid, newIdentity, parseEndpointGate, recordsBucket, rejectionText, standaloneConnectOpts, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
-import type { SpaceAuth } from "@cotal-ai/core";
+import type { SpaceAuth, TransportState } from "@cotal-ai/core";
 import { authDir, claimIdentityRecord, createManagerInstanceIdentity, getSpaceAuth, hasUserAuthState, loadManagerInstanceIdentity, loadMeshes, localTrustOfSpace, userAuthStateDir } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -302,6 +302,16 @@ export class ManagerBoot {
       this.state.readCurrentGrant = this.remoteAuthority.readCurrentGrant;
   }
 
+  /** Connect the supervisor endpoint. Its first write needs the presence store, which the broker may have lost in a restart.
+   *  The broker can also restart while this Manager runs, so every reconnect looks again. */
+  private async connectSupervisor(): Promise<void> {
+    await this.parts.brokerTransport.restoreMemoryBuckets();
+    this.ep.on("transport", ({ connected }: TransportState) => {
+      if (connected) void this.parts.brokerTransport.restoreMemoryBuckets([1_000, 5_000, 15_000]);
+    });
+    await this.ep.start();
+  }
+
   async runStart(): Promise<void> {
     await this.admitExecutionState();
     this.staticLifecycle.start();
@@ -396,7 +406,7 @@ export class ManagerBoot {
     console.error("manager startup: connecting the supervisor endpoint");
     // Before connecting: the first roster record carries it, so no second write can time out and end the start.
     await this.ep.setActivity(`supervisor (${this.runtimeKind})`);
-    await this.ep.start();
+    await this.connectSupervisor();
     // Per-instance liveness lease (the old per-space singleton is DEMOTED). Acquire
     // THIS logical instance's own key (atomic CAS create). A DIFFERENT instance (a second manager in a
     // second workspace root) has a distinct id ⇒ a distinct key ⇒ it coexists; the create THROWS only

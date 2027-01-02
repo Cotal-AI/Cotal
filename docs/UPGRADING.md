@@ -680,10 +680,11 @@ manager lease buckets remain File-backed. A missing File lease bucket refuses ra
 treated as empty state. The membership display remains stale until its writer completes a full
 authoritative rebuild and stamps a fresh heartbeat.
 
-A broker restart drops both Memory presence and membership stores. No background component restores
-them after a broker-only systemd/Docker restart or reboot. From the deployment's project root, run
-`cotal up --space <space>` to recreate them with provisioner authority. A reconnect alone does not
-recreate either stream. If the membership store is missing at startup, the delivery daemon names
+A broker restart drops both Memory presence and membership stores. A Manager that holds the space's
+signing material recreates them when it starts and when it reconnects. Managers of earlier versions
+do not, and a space can run without one. Then run `cotal up --space <space>` from the deployment's
+project root after a broker-only systemd/Docker restart or reboot, to recreate them with provisioner
+authority. The reconnect of an agent or of the delivery daemon does not recreate either stream. If the membership store is missing at startup, the delivery daemon names
 that command and retries the feed without interrupting delivery. An already-running feed logs the
 same repair and its view stays stale until it rebuilds. Embedded platforms must invoke
 `reconcileSpaceMemoryBuckets` after their broker restart or wake before treating these views as
