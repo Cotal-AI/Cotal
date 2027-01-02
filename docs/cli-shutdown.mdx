@@ -85,7 +85,8 @@ attempts in the selected space's workstation store. Saved records are not attrib
 states do not prove live process or supervisor status. A submitted native attempt may have
 changed state; the preview neither reconciles nor retries it. For each saved service instance it
 also shows whether it blocks bare `down`: one that still runs or cannot be verified blocks it, with
-the reason, and one already stopped is skipped. When one blocks, the preview warns with the refusal
+the reason, and one already stopped is skipped. One whose start was never confirmed is skipped too
+once its process is gone. When one blocks, the preview warns with the refusal
 the real stop would give. That check observes processes on this host and changes nothing. Other local registrations with
 the exact recorded broker address appear as possible sharing. No match does not exclude
 address aliases, remote tenants or live attachments. The preview does not establish process

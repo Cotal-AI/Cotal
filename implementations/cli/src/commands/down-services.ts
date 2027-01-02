@@ -6,7 +6,7 @@ import { CommandFailure, isCommandFailure, type Report } from "@cotal-ai/workspa
 import { localDiagnostic } from "../telemetry.js";
 import { readLocalServiceCensus } from "../lib/service-census.js";
 import { observeServiceProcess, serviceInstances, type ServiceProcessState } from "../lib/service-instances.js";
-import { assertNoServiceUnitAttempts } from "../lib/service-process.js";
+import { assertNoServiceUnitAttempts, endedWithoutStop } from "../lib/service-process.js";
 import { processGone } from "../lib/stack-journal.js";
 
 export interface BareDownService {
@@ -24,6 +24,7 @@ export interface BareDownService {
 }
 
 const statusCommand = (space: string, definition: string, instanceId: string) => `cotal service status ${definition} --instance ${instanceId} --space ${space}`;
+const stopCommand = (space: string, definition: string, instanceId: string) => `cotal service stop ${definition} --instance ${instanceId} --space ${space} --yes`;
 
 /** Whether each saved instance in `space` blocks bare down. Reads local records and observes this
  *  host's processes; nothing is reserved, signalled or written. */
@@ -49,7 +50,7 @@ export function planBareDownServices(space: string): BareDownService[] {
     let observed: ServiceProcessState;
     try { observed = observeServiceProcess(value); }
     catch { blocked("not-observed", "this host's machine and boot identity could not be established, so its process was not observed"); continue; }
-    if (observed === "foreign-host") { blocked(observed, `it is recorded on host ${value.host.name}, which this down does not control`, `on ${value.host.name}, run \`cotal service stop ${value.definition} --instance ${row.name} --space ${space} --yes\``); continue; }
+    if (observed === "foreign-host") { blocked(observed, `it is recorded on host ${value.host.name}, which this down does not control`, `on ${value.host.name}, run \`${stopCommand(space, value.definition, row.name)}\``); continue; }
     if (!definitions.has(value.definition)) {
       if (processGone(observed) && !receipts.has(row.name)) rows.push({ ...base, process: observed, action: "already-stopped", reason: null, remedy: null });
       else blocked(observed, "its saved definition is missing, so the service controller cannot stop it", `inspect the space's services with \`cotal service list --space ${space}\``);
@@ -57,7 +58,11 @@ export function planBareDownServices(space: string): BareDownService[] {
     }
     try { assertNoServiceUnitAttempts(space, value.definition); }
     catch (error) { blocked(observed, isCommandFailure(error) ? error.message : "its retained native attempts could not be read"); continue; }
-    if (["starting", "stopping", "unknown"].includes(value.state)) { blocked(observed, "it retains an unsettled start or stop request"); continue; }
+    if (["starting", "stopping", "unknown"].includes(value.state) && !endedWithoutStop(value)) {
+      // A stop of a gone process settles the request from its receipt, or names the command that gives it up.
+      blocked(observed, "it retains an unsettled start or stop request", processGone(observed) ? `settle it with \`${stopCommand(space, value.definition, row.name)}\`` : undefined);
+      continue;
+    }
     if (observed === "unreadable" || observed === "unresolved-launch") { blocked(observed, "its recorded process could not be verified"); continue; }
     // A native supervisor can restart a gone process, so its unit always has to be stopped first.
     rows.push({ ...base, process: observed, action: observed === "running" || receipts.has(row.name) ? "stop-first" : "already-stopped", reason: null, remedy: null });
@@ -77,7 +82,7 @@ export function liveServicesRefusal(space: string, rows: readonly BareDownServic
   if (!live.length) return undefined;
   return localDiagnostic(new CommandFailure("refused", "LIFECYCLE_BLOCKED", `saved services in this space still run or could not be verified and depend on its broker (${live.map((row) => `${row.definition} instance ${row.instanceId}: ${row.action === "stop-first" ? row.process : row.reason}`).join("; ")}); ${command === "down" ? "bare down" : command} stopped nothing`, {
     target: { space, services: live.map((row) => ({ definition: row.definition, instanceId: row.instanceId, process: row.process, reason: row.reason })) },
-    remedy: `${live.map((row) => row.action === "stop-first" ? `stop ${row.definition} with \`cotal service stop ${row.definition} --instance ${row.instanceId} --space ${space} --yes\`` : row.remedy).join("; ")}, then repeat your original shutdown command from this project folder with the same options`,
+    remedy: `${live.map((row) => row.action === "stop-first" ? `stop ${row.definition} with \`${stopCommand(space, row.definition, row.instanceId)}\`` : row.remedy).join("; ")}, then repeat your original shutdown command from this project folder with the same options`,
   }));
 }
 

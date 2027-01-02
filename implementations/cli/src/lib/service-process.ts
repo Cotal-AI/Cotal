@@ -87,6 +87,10 @@ export function retainedStopRequest(value: ServiceInstance): NativeStopEvidence 
   return publishedNativeStop(value);
 }
 
+/** Whether this record's process ended without a stop of ours, also while a start that was never
+ *  confirmed still has it `starting` or `unknown`. The next start or stop settles such a record. */
+export const endedWithoutStop = (value: ServiceInstance): boolean => goneWithoutStop(value) && retainedStopRequest(value) === undefined;
+
 /** Settle the native stop this record retains from its adapter's own evidence. The caller holds the
  *  definition's writer lock. When the adapter confirms that request's `completed` receipt and the
  *  exact process exit, it has released its reservation, and the record is recorded `stopped` with
