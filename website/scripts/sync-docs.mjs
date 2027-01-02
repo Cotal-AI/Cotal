@@ -39,6 +39,7 @@ const navigation = [
       'chats-and-channels',
       'agents',
       'templates',
+      'own-skills',
       'workflows',
     ].map(name => page(`docs/${name}.mdx`))),
     group('Connect your AI apps', [

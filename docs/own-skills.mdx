@@ -1,0 +1,100 @@
+---
+title: "Your own skills"
+description: "Write skills for your team, publish them in Cotal Cloud and give them to your agents."
+kind: "Guide"
+audience: "everyone"
+---
+
+A skill is a written instruction that an agent opens when a task needs it, such as how your team answers a refund request. Put your skills in a package, publish it in your space, and choose which of your agents get it. Running agents can take most changes without a restart.
+
+## Write a package
+
+A package is a folder with a `plugin.json` file and one folder per skill:
+
+```text
+support-skills/
+  plugin.json
+  skills/
+    refund-reply/
+      SKILL.md
+      references/
+        refund-policy.md
+```
+
+`plugin.json` names the package and its version:
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "support-skills",
+  "version": "1.0.0",
+  "description": "How our support team answers customers."
+}
+```
+
+`SKILL.md` starts with a name and a description. The name must match its folder. The agent reads the description to decide when to open the skill, so say what the skill does and when to use it:
+
+```markdown
+---
+name: refund-reply
+description: Draft a reply to a refund request. Use when a customer asks for money back.
+---
+
+1. Read the order date and the reason in the request.
+2. Compare them with `references/refund-policy.md`.
+3. Draft a short reply that names the rule you used. Do not promise a payment date.
+4. If the policy does not cover the case, say so and ask the support lead.
+```
+
+| A package can contain | It can't contain |
+| --- | --- |
+| Skills, an Operating Model, or both | Scripts and programs |
+| Text files: `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.csv` | Hooks and MCP server settings |
+| Up to 200 files, 128 KiB each and 512 KiB together | Links to other files, or settings that grant tools |
+
+A package gives an agent instructions, never permissions. Everyone in the space can read a published package, so leave out passwords and keys.
+
+With the [`cotal` command](installation.mdx), `cotal library check <folder>` shows problems before you publish.
+
+## Publish it in your space
+
+Only the space owner can publish.
+
+1. Open **Settings** → **Space** → **Library** and choose **Publish package**.
+2. Choose the **Package folder**, or a **ZIP archive** with `plugin.json` at its top level. Cotal checks the package and lists any problems.
+3. Choose **Publish package**.
+
+A published version can't be edited. For a change, raise `version` in `plugin.json` and publish again.
+
+## Give it to your agents
+
+You can choose skills for agents you own, on a computer you registered. A space owner can't change another person's agents.
+
+1. Open the package in the **Library** and choose **Give to agents**.
+2. Choose the skills and up to 32 of your agents.
+3. Check the preview, then choose **Confirm changes**.
+
+To see or change one agent, open its details and choose **Skills and way of working**. **What you chose** is your request. **What the agent has now** is the last report from its computer.
+
+New agents start without these skills unless their [agent file](agent-files.mdx#skill-stacks) names them. The launch composer and Cloud templates can't choose skills yet, so give them to the agent after it starts.
+
+## Change the skills later
+
+- **Update:** publish the new version, then give that version to your agents. They keep the old one until you do.
+- **Remove:** choose **Remove from agents** on the package page, or remove it on the agent's own page.
+- **Withdraw:** the space owner can stop anyone from choosing a version. Agents that already have it keep it.
+
+An agent takes a change between two turns. Some applications and versions need a restart first: see [which changes work while an agent runs](skills-and-operating-models.mdx#running-agents). Text the agent has already read stays in its current conversation.
+
+## If a change doesn't arrive
+
+| What you see | What to do |
+| --- | --- |
+| The computer is off or can't be reached | The change waits. When the computer is back, make the same change again to send it. |
+| **Needs a restart** | Restart the agent. It keeps its old skills until then. |
+| **Not confirmed** | The computer hasn't reported the new list. Choose **Refresh** before you try again. |
+| **Personal copy still available** | The agent's application also has its own copy of that skill. Cotal doesn't change personal copies. |
+| The computer's Manager is too old | Update Cotal on that computer to 0.241.0 or later, in the [Desktop app](computers.mdx) or [from the terminal](upgrade-cotal.mdx). |
+| Changes are switched off on the computer | Its owner can allow them with [`cotal host skills allow`](cli-agents-reference.mdx#host-skills). |
+
+Cloud can only change agents that Cotal runs on your computer. For a chat you connected yourself, open the package, choose **Export ZIP**, and add the skills in that application.
