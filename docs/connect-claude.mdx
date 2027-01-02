@@ -432,8 +432,9 @@ your user, project, local and `--settings` sources. Managed policy settings are 
 Code 2.1.333 or later it also shows the permission mode, each MCP server's name, scope and connection
 state, and each loaded plugin. Claude Code does not report an MCP server's transport to a mod, so the
 panel leaves it unlabeled. These rows are read-only. To enable, disable or reconnect a server, or to
-install or reload a plugin, use Claude Code's `/mcp` and `/plugin` panels at the seat: the mods API
-does not offer those changes to a plugin.
+install or reload a plugin, use Claude Code's `/mcp` and `/plugin` panels at the seat. The one server
+that Cotal reconnects by itself is its own,
+[when its process ended](claude-connector-reference.mdx#agent-commands).
 
 From Cotal Cloud the owner can add an MCP server to a Claude Code seat that Cotal launched, and
 remove one Cotal added there. On a computer you registered for yourself this works from the start for

@@ -2,6 +2,7 @@
 // socket or write to a running child's stdin, so a reader relays the seat server's requests on its
 // stdout and a one-shot helper carries each answer back.
 
+import { keepServer } from './server-back.js';
 import { stopStream, streamTo } from './stream.js';
 
 const ALLOW = 'allow';
@@ -621,6 +622,7 @@ export function register(on) {
   on('session.start', { isInteractive: true }, async ($, e, next) => {
     const started = await next(e);
     startCommandReader($);
+    void keepServer($, { cwd: e.cwd, main: () => ({ running: turnId !== undefined, turns }), reader: { up: () => listening, start: () => startCommandReader($) } }).catch(() => {});
     return started;
   });
   on('command.describe', async ($, e, next) => {

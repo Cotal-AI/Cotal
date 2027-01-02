@@ -4,7 +4,8 @@
  * A once task is handed to the harness at most once per seat process. An adapter claims it at its
  * dispatch site, confirms it on the harness's acceptance, or releases it when the dispatch fails;
  * a claim that outlives the handoff bound is sealed by its timer. A sealed task is reported to the
- * manager (`turn-unconfirmed`), and a report that never lands ends the seat's own process. Run
+ * manager (`turn-unconfirmed`), and a report that never lands ends the seat's own process. A later
+ * process of the same seat finds the mark the claim left, and reports the task the same way. Run
  * turns keep today's offer-again behavior. Timers are driven by intercepting `setTimeout`, so the
  * bounds run without waiting them out, except in the last cell: a seat in a process of its own
  * whose report never lands, which must exit with its shutdown stalled, in real time.
@@ -12,7 +13,9 @@
  * Run: pnpm smoke:once-handoff
  */
 import { spawn } from "node:child_process";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { mintLifecycleUid } from "@cotal-ai/core";
@@ -240,6 +243,45 @@ console.log("\n6. the state is the process's: a rebuilt MeshAgent and a second m
   check("...and still yields it at the boundary, because the session has it", rebuilt.state.yields.length === 1 && rebuilt.state.yields[0]!.goalId === "o6");
   const copy = await import(`../src/once.js?copy=${Date.now()}`) as typeof import("../src/once.js");
   check("a second copy of the module reads the same registry", copy.onceHandoffState !== onceHandoffState && copy.onceHandoffState(uid, "o6") === "confirmed");
+}
+
+console.log("\n6b. a later process of the same seat knows the handoff by the mark in the seat's private folder");
+{
+  const folder = mkdtempSync(join(tmpdir(), "cotal-once-"));
+  const uid = mintLifecycleUid();
+  const first = rig(uid, { onceMarks: folder });
+  first.state.pending = [onceRow("o6b", "handed over")];
+  await first.poll();
+  check("a task that waits has no mark", readdirSync(folder).length === 0);
+  const sent = first.a.claimTurns(["o6b"]);
+  const marks = readdirSync(folder);
+  check("the claim leaves one private mark that does not name the task", sent && marks.length === 1 && !marks[0]!.includes("o6b")
+    && (process.platform === "win32" || (statSync(join(folder, marks[0]!)).mode & 0o777) === 0o600), marks);
+  // A process starts without a registry.
+  const processes = globalThis as { [key: symbol]: unknown };
+  const key = Symbol.for("cotal.once-handoff");
+  const own = processes[key];
+  delete processes[key];
+  const later = rig(uid, { onceMarks: folder, onceClaimBound: true });
+  later.state.pending = [onceRow("o6b", "handed over")];
+  await later.poll();
+  check("a later process offers the marked task to no one, and it wakes nothing", later.a.peekPendingTurns() === undefined && later.a.pendingWake() === 0);
+  await tick();
+  await later.poll();
+  await tick();
+  check("...and reports it to the manager once", later.state.reports.length === 1 && later.state.reports[0]!.goalId === "o6b" && onceHandoffState(uid, "o6b") === "sealed", later.state.reports);
+  processes[key] = own;
+  const unmarked = rig(mintLifecycleUid(), { onceMarks: join(folder, "absent") });
+  unmarked.state.pending = [onceRow("o6c", "cannot be marked")];
+  await unmarked.poll();
+  const refused = unmarked.a.claimTurns(unmarked.a.peekPendingTurns()!.goalIds) === false;
+  await tick();
+  check("a task that cannot be marked is not sent, and is reported", refused && unmarked.a.peekPendingTurns() === undefined && unmarked.state.reports.length === 1, unmarked.state.reports);
+  const run = rig(mintLifecycleUid(), { onceMarks: folder });
+  run.state.pending = [runRow("r6b")];
+  await run.poll();
+  check("a run turn is not marked, and is offered again as before", run.a.claimTurns(["r6b"]) && run.a.claimTurns(["r6b"]) && readdirSync(folder).length === 1 && run.a.peekPendingTurns()?.goalIds.join() === "r6b");
+  rmSync(folder, { recursive: true, force: true });
 }
 
 console.log("\n7. the report: retried while the manager is unreachable, and a report that never lands ends the seat");
@@ -474,7 +516,7 @@ console.log("\n8. a seat whose report cannot land exits its own process, even wh
     exit?.code === 1 && Number.isFinite(graceful) && lapse !== undefined && lapse >= ONCE_EXIT_GRACE_MS - 500 && lapse < ONCE_EXIT_GRACE_MS + 5_000,
     { exit, lapse, out, err: err.slice(-800) });
 }
-const EXPECTED_CELLS = 37;
+const EXPECTED_CELLS = 43;
 console.log(`\n${fail === 0 && pass === EXPECTED_CELLS ? "ONCE HANDOFF SMOKE OK ✅" : "ONCE HANDOFF SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

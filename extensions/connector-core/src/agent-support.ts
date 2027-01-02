@@ -106,6 +106,10 @@ export interface MeshAgentOptions {
    *  reported. For a connector whose wake for the task is a push it cannot confirm, so a dead push
    *  cannot hold a served task. */
   onceClaimBound?: boolean;
+  /** A private folder of this seat that outlives the connector's process, for a connector whose harness
+   *  can start that process again while the seat runs. A once task is marked there before it is handed
+   *  over, so a later process reports it as unconfirmed instead of handing it over again. */
+  onceMarks?: string;
   /** Lists and starts the harness commands and skills this agent's `agent` endpoint offers. Without
    *  one, `commands` answers `supported: false` and `command` is refused. */
   commands?: CommandDispatcher;

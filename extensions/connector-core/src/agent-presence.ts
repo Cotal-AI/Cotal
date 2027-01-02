@@ -53,6 +53,8 @@ export class AgentPresence {
   private turnStatus: PresenceStatus | undefined;
   private activity?: string;
   private activityNote?: string;
+  /** The condition a reporter relayed last, so that it can take back its own and nobody else's. */
+  private condition?: PresenceCondition;
 
   /** Run one presence write through the chain (#636): the write starts only after every earlier
    *  admitted write has settled, and a rejection is swallowed at the TAIL only, so it propagates
@@ -202,7 +204,18 @@ export class AgentPresence {
     if (this.quiesced) return;
     await this.inOrder(async () => {
       if (this.quiesced) return;
+      this.condition = condition ?? undefined;
       await this.ep.setCondition(condition);
+    });
+  }
+
+  /** Clear the condition that `source` reported, unless another one has taken its place. */
+  async clearCondition(source: string): Promise<void> {
+    if (this.quiesced) return;
+    await this.inOrder(async () => {
+      if (this.quiesced || this.condition?.source !== source) return;
+      this.condition = undefined;
+      await this.ep.setCondition(null);
     });
   }
 

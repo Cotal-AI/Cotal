@@ -245,7 +245,10 @@ mesh while its slot is held
 (`seat offline on the mesh: <name> - last heartbeat <time>; process <state>`), including one its
 watch first sees offline after a reconnect, and each one that comes back
 (`seat back on the mesh: <name>`), so a watchdog that only checks process liveness has a line to
-act on. The manager does not reap or re-key such a seat. The mesh fact is only a verdict while the
+act on. The manager does not reap or re-key such a seat. When only the process that keeps an agent on the
+mesh ended, a Claude Code agent in a terminal [comes back by itself](claude-connector-reference.mdx#agent-commands).
+Where that does not happen, `cotal sleep <name> --now` and then `cotal wake <name>` start the agent
+again. The mesh fact is only a verdict while the
 manager's own presence watch is fresh: when that watch has been silent past the liveness window, or
 has not replayed the bucket yet, every row prints `mesh unknown` with the reason instead (`--json`
 carries it as `meshView: stale | unpopulated`), because `offline` and `not in roster` would then

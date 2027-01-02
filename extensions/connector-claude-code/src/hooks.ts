@@ -786,11 +786,9 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           }
           // Reset to fail-open on every (re)start — a crashed/restarted agent must not stay silently
           // deaf. Advisory: the local default is already "open", so a failed write changes nothing.
-          try {
-            await agent.setAttention("open");
-          } catch {
-            /* best-effort */
-          }
+          try { await agent.setAttention("open"); } catch { /* best-effort */ }
+          // A connector that came back is told the session by the command mod, and nobody reads that reply.
+          if (ev.cotal_returned === true) return {};
           // Boot push: the orientation card and a one-line note per subscribed channel (if the registry has loaded). A
           // session start begins no turn: work shown here outside one would be taken and acked with nobody to act on it, so
           // it waits for the turn its wake starts, or the next prompt. A linked chat's own reader makes input of this context.

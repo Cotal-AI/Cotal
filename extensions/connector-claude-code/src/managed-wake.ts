@@ -4,6 +4,7 @@ import type { WakePolicy } from "./hooks.js";
 import type { ClaudeWorkerHandle } from "./seat-surface.js";
 
 const CLAUDE_WAKE_META_KEY = "ai.cotal.claude.idle-wake";
+const WAKE_CONDITION = "claude-idle-wake";
 
 type WakeStatus = ReturnType<ClaudeWorkerHandle["wakeStatus"]>;
 
@@ -20,7 +21,6 @@ export function managedWake(
   status(): WakeStatus;
 } {
   let failureSince: number | undefined;
-  let conditionSet = false;
   const commandWake = (): ((text: string) => Promise<void>) | undefined => {
     const current = feed();
     if (!current || current.unsupported() !== undefined) return undefined;
@@ -50,18 +50,12 @@ export function managedWake(
       } }).catch(() => {});
       if (reader?.attached || channel) {
         failureSince = undefined;
-        if (conditionSet && agent.connected && agent.status !== "working") {
-          conditionSet = false;
-          void agent.setCondition(null).catch(() => {});
-        }
+        void agent.clearCondition(WAKE_CONDITION).catch(() => {});
         return;
       }
       const reason = reader?.reason ?? "the command reader did not attach and Claude channel admission is off";
       failureSince ??= Date.now();
-      if (agent.connected) {
-        conditionSet = true;
-        void agent.setCondition({ code: "failed", source: "claude-idle-wake", message: reason, since: failureSince }).catch(() => {});
-      }
+      if (agent.connected) void agent.setCondition({ code: "failed", source: WAKE_CONDITION, message: reason, since: failureSince }).catch(() => {});
     },
   };
 }

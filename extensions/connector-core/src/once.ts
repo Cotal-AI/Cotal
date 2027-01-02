@@ -12,8 +12,14 @@
  *
  * The state lives in one registry per process, reached through a `Symbol.for` key, so every copy
  * of this module loaded in the process and every `MeshAgent` built again for the same seat read
- * the same entries. A once seat is never restarted, so no second process runs under its uid.
+ * the same entries. A once seat is never restarted, but its harness can outlive the connector's
+ * process and start another one, as Claude Code does for an MCP server. An adapter for such a harness
+ * names a private folder of the seat (`MeshAgentOptions.onceMarks`): the claim leaves a mark there
+ * before the task is sent, and a later process reports a marked task and never sends it.
  */
+import { createHash } from "node:crypto";
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 /** The bound on one dispatch attempt, from the claim to the harness's acceptance. It is above every
  *  adapter's own dispatch timeout and never measures the model's response. */
@@ -57,6 +63,26 @@ export function claimOnceHandoff(uid: string, goalIds: readonly string[]): boole
     p.handoffs.set(keyOf(uid, id), { state: "claimed", timer });
   }
   return true;
+}
+
+const markOf = (folder: string, uid: string, goalId: string): string =>
+  join(folder, `once-handed-${createHash("sha256").update(keyOf(uid, goalId)).digest("hex")}`);
+
+/** Whether a process of this seat took the task before, as its mark in `folder` says. */
+export function onceMarked(folder: string | undefined, uid: string, goalId: string): boolean {
+  return folder !== undefined && existsSync(markOf(folder, uid, goalId));
+}
+
+/** Mark claimed tasks in `folder`, right before they are sent. False when one has a mark already or
+ *  cannot be marked: the caller then sends none of them. Without a folder there is nothing to mark. */
+export function markOnceHandoff(folder: string | undefined, uid: string, goalIds: readonly string[]): boolean {
+  if (folder === undefined) return true;
+  try {
+    for (const id of goalIds) writeFileSync(markOf(folder, uid, id), "", { flag: "wx", mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The harness accepted the task. False when the handoff was already sealed: that task is not

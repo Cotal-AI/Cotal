@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { processRuntime } from "@cotal-ai/core";
 import {
   connectorVersion,
@@ -27,6 +27,12 @@ import { terminalSkills } from "./terminal-skills.js";
 import type { ClaudeHandoffState, ClaudeSupervisorSurface, ClaudeWorkerHandle } from "./seat-surface.js";
 
 export const WORKER_API_VERSION = 1;
+
+/** Claude Code can start this server again while the seat runs, so a once task is marked in the private
+ *  folder of the seat's control socket, which the launcher removes after the seat. */
+const onceMarks = (env: NodeJS.ProcessEnv): string | undefined =>
+  process.platform !== "win32" && env.COTAL_CONTROL_SOCKET ? dirname(env.COTAL_CONTROL_SOCKET) : undefined;
+
 export { connectorVersion };
 
 function buildWorkerFork(
@@ -152,8 +158,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   });
 
   const agent = new MeshAgent(config, env, {
-    withholdProcessCwd: true,
-    onceClaimBound: true,
+    withholdProcessCwd: true, onceClaimBound: true, onceMarks: onceMarks(env),
     commands: dispatcher,
     // Only Cotal's own launch of this seat reads the consent; a link or a hand configuration is off.
     mcpConsent: interactiveSeatConsent(env),
