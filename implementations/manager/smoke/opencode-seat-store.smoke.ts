@@ -19,7 +19,7 @@ import { opencodeConnector } from "@cotal-ai/connector-opencode";
 import { discardLaunchArtifacts, mintLifecycleUid, newIdentity, type AgentHandle, type AttachSession } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { Manager, type FreeSlotCause } from "../src/manager.js";
-import { retireFencedSleepingSeat } from "../src/sleep-relaunch.js";
+import { retireRecordedSeat } from "../src/sleep-relaunch.js";
 
 if (process.platform === "win32") skipSuite("opencode-seat-store drives a POSIX stub opencode");
 
@@ -173,8 +173,8 @@ try {
   const record = {
     version: "cotal-seat-record/v2", state: "asleep",
     agent: { name: "sleeper", identity: { mode: "open", id: seatId(asleep), lifecycleUid: asleep }, launch: { allowSubscribe: [], source: { kind: "persona" } } },
-  } as unknown as Parameters<typeof retireFencedSleepingSeat>[4];
-  await quiet(() => retireFencedSleepingSeat(sleeping as unknown as Manager, sleeping.config as never, sleeping.startState as never, "sleeper", record));
+  } as unknown as Parameters<typeof retireRecordedSeat>[4];
+  await quiet(() => retireRecordedSeat(sleeping as unknown as Manager, sleeping.config as never, sleeping.startState as never, "sleeper", record));
   check("retiring a sleeping seat removes its database folder", !existsSync(dirname(dbAsleep)), { dir: dirname(dbAsleep) });
 } finally {
   rmSync(root, { recursive: true, force: true });

@@ -281,6 +281,8 @@ agents:
   await wait(500);
   const worker2Tok = incFile("worker2", "actor-token"); // the exact incarnation path the teardown will look for
   check("worker2 secrets still standing after the second crash", existsSync(worker2Tok));
+  // With its seat record the next Manager would retire worker2 and remove these files itself. The older release left none.
+  rmSync(seatRecordPath(root, SPACE, "worker2"), { force: true });
   // TAMPER: swap the token materialization for a symlink — the suspect gate's boundary input. The
   // symlink must sit at the SAME lifecycle-keyed path the teardown derives from the ledger uid.
   writeFileSync(join(root, "decoy"), "not-a-secret");

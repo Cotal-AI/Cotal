@@ -94,8 +94,12 @@ class TestManager extends Manager {
 
   restartDrop() { return this.sleepComponent.confirmedRestartDrop(name); }
 
-  // The fixture starts no auth service to finish a terminal rail request.
-  protected override trackDeprovision(): void {}
+  /** The lifecycles that this Manager asked the sign-in service to retire. The fixture starts none, so each is confirmed at once. */
+  readonly retired: string[] = [];
+  protected override trackDeprovision(target: Parameters<Manager["trackDeprovision"]>[0]): void {
+    this.retired.push(target.lifecycleUid);
+    this.retirement.confirmRetirement(target);
+  }
 }
 
 function saveManagedCaller(dir: string, actor: string, scope: string[]) {
@@ -248,8 +252,8 @@ async function checkFailedWrite(issuer: { auth: SpaceAuth; servers: string }): P
   try {
     const started = await startReplacement(manager, workspace, issuer.auth);
     const running = manager.hostedAgents().find((row) => row.name === name && row.state === "running");
-    check("a failed wake reason write drops the record and frees the same name for a new start",
-      removed && started.ok && running !== undefined && running.lifecycleUid !== lifecycleUid, started);
+    check("a failed wake reason write drops the record, retires the lifecycle and frees the same name for a new start",
+      removed && manager.retired.includes(lifecycleUid) && started.ok && running !== undefined && running.lifecycleUid !== lifecycleUid, started);
   } finally { await manager.stop({ local: true }); }
 }
 

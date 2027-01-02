@@ -60,7 +60,7 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagedAgent, Manager, ManagerResumeAgent } from "./manager.js";
-import { removeAsleepSeatRecord, removeReleasedSeatReference, writeAsleepSeatRecord, type AsleepSeatRecord, type StoppedSeat } from "./resume.js";
+import { removeAsleepSeatRecord, removeReleasedSeatReference, removeSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord, type SeatRecord, type StoppedSeat } from "./resume.js";
 import type { TeardownTarget } from "./retirement.js";
 import { removeOwned } from "./runtime/index.js";
 import { originalProcessGroup, processHost } from "./runtime/stopped-processes.js";
@@ -120,15 +120,15 @@ function sha256File(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-export function seatOwnerOf(record: AsleepSeatRecord): string {
+export function seatOwnerOf(record: SeatRecord): string {
   return record.agent.identity.mode === "user" ? record.agent.identity.owner : DEV_OWNER;
 }
 
-export function seatActorOf(record: AsleepSeatRecord): string {
+export function seatActorOf(record: SeatRecord): string {
   return record.agent.identity.mode === "user" ? record.agent.identity.actor : record.agent.identity.id;
 }
 
-export function seatIdOf(record: AsleepSeatRecord): string {
+export function seatIdOf(record: SeatRecord): string {
   return record.agent.identity.mode === "user"
     ? principalKey(record.agent.identity.owner, record.agent.identity.actor).key
     : record.agent.identity.id;
@@ -232,13 +232,13 @@ export function buildAsleepPsRow(
   };
 }
 
-/** Retire a sleeping seat's auth/broker footprint and remove its seat record after its keepers are fenced. */
-export async function retireFencedSleepingSeat(
+/** Retire the auth/broker footprint of a seat whose program has ended, and remove its seat record. A sleeping seat's keepers are fenced before. */
+export async function retireRecordedSeat(
   m: Manager,
   config: Readonly<ManagerConfig>,
   state: ManagerStartState,
   name: string,
-  record: AsleepSeatRecord,
+  record: SeatRecord,
 ): Promise<void> {
   const idObj = record.agent.identity;
   const uid = idObj.lifecycleUid;
@@ -263,7 +263,8 @@ export async function retireFencedSleepingSeat(
   if (m["retirement"].pending.record(target, true)) {
     // An agent that ended after its release still has the reference to its process, which names no record from here on.
     removeReleasedSeatReference(config.workspaceRoot, config.space, name, uid);
-    removeAsleepSeatRecord(config.workspaceRoot, config.space, name, state.managerInstanceId!, uid);
+    if (record.state === "live") removeSeatRecord(config.workspaceRoot, config.space, name, uid);
+    else removeAsleepSeatRecord(config.workspaceRoot, config.space, name, state.managerInstanceId!, uid);
   }
   if (state.userMode || state.auth) {
     m["retirement"].hold(name, { opId: `retire-managed-${uid}`, owner: seatOwnerOf(record), actor: seatActorOf(record), target, startedAt: Date.now() });

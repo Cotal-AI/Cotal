@@ -108,7 +108,7 @@ export class SessionRecovery {
       parsed = JSON.parse(readFileSync(path, "utf8"));
     } catch (error) {
       if (error instanceof SyntaxError) throw new Error("the connector session state is malformed");
-      throw new Error(`cannot read connector session state ${path}: ${rejectionText(error)}`);
+      throw new Error(`cannot read connector session state ${path}: ${rejectionText(error)}`, { cause: error });
     }
     const state = parsed as { version?: unknown; sessionId?: unknown; status?: unknown; connector?: unknown; prompt?: unknown; cwd?: unknown };
     if (state.version === 1 && typeof state.sessionId === "string" && state.sessionId.trim() && state.sessionId.length <= 4096 &&

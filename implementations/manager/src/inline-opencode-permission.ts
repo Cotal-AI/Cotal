@@ -49,15 +49,22 @@ export function usesInlineOpenCodePermission(entry: ManagerResumeAgent): boolean
     unresolvedLaunchOptionKeys?.length === 1 && unresolvedLaunchOptionKeys[0] === "permission";
 }
 
+/** The snapshot can't be read or isn't a private file now. Nothing follows from that about what it held. */
+export class UnreadSnapshotError extends Error {}
+
 export function readInlineOpenCodePermission(root: string, entry: ManagerResumeAgent): {
   def: AgentDef; permission: InlineOpenCodePermission; text: string;
 } {
   const { source } = entry.launch;
   const path = inlineSnapshotPath(root, entry.identity.lifecycleUid);
-  if (resolve(source.configPath) !== resolve(path) || !hasInlineSnapshotDir(root))
-    throw new Error("the original inline OpenCode snapshot path could not be verified");
-  const bytes = readOwnedPrivateFileBytes(path);
-  if (!bytes) throw new Error("the original private inline OpenCode snapshot could not be read");
+  const verified = "the original inline OpenCode snapshot path could not be verified", unread = "the original private inline OpenCode snapshot could not be read";
+  let dir: string | null, bytes: Buffer | undefined;
+  try { dir = realDirNoSymlink(root, ".cotal", "run", "inline"); }
+  catch { throw new UnreadSnapshotError(verified); }
+  if (resolve(source.configPath) !== resolve(path) || dir === null) throw new Error(verified);
+  try { bytes = readOwnedPrivateFileBytes(path, true); }
+  catch (error) { throw (error as NodeJS.ErrnoException).code === "ENOENT" ? new Error(unread) : new UnreadSnapshotError(unread); }
+  if (!bytes) throw new UnreadSnapshotError(unread);
   if (createHash("sha256").update(bytes).digest("hex") !== source.configSha256)
     throw new Error("the inline OpenCode snapshot changed since launch");
   let def: AgentDef;
@@ -66,9 +73,4 @@ export function readInlineOpenCodePermission(root: string, entry: ManagerResumeA
   const permission = inlineOpenCodePermissionForLaunch(entry.launch.connector, def.launchOptions);
   if (!permission) throw new Error(INLINE_OPENCODE_PERMISSION_MISSING);
   return { def, permission, text: bytes.toString("utf8") };
-}
-
-function hasInlineSnapshotDir(root: string): boolean {
-  try { return realDirNoSymlink(root, ".cotal", "run", "inline") !== null; }
-  catch { return false; }
 }

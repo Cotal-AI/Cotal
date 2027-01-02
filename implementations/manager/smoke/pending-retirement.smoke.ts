@@ -17,7 +17,9 @@ import { ensureCalloutAuth } from "../../auth/src/store.js";
 import { Manager, type ManagedAgent, type ManagerOptions } from "../src/manager.js";
 import { preservationOf } from "../src/preservation.js";
 import { checkSeatRecordLaunch, HeldSeatRecordError, readReleasedSeatReference, readSeatRecord, writeAsleepSeatRecord, writeEndedSeatRecord, writeReleasedSeatReference, writeSeatRecord, type AsleepSeatRecord, type SeatRecord } from "../src/resume.js";
-import { retireFencedSleepingSeat } from "../src/sleep-relaunch.js";
+import { launchEvidence } from "../src/runtime/stopped-processes.js";
+import { beginSeatEnding, bindSeatEnding, requestStop } from "../src/seat-ending.js";
+import { retireRecordedSeat } from "../src/sleep-relaunch.js";
 
 const { check, finish } = createSuite();
 const space = "pending-retirement", owner = `u_${"a".repeat(26)}`;
@@ -335,7 +337,7 @@ try {
     const live = readSeatRecord(computer.root, space, "sleeper")!;
     const asleep = { ...live, version: "cotal-seat-record/v2", state: "asleep", sleep: { at: Date.now(), sessionId: "session", reopen: true } } as AsleepSeatRecord;
     writeAsleepSeatRecord(computer.root, asleep);
-    await retireFencedSleepingSeat(manager, manager["config"], manager["startState"], "sleeper", asleep);
+    await retireRecordedSeat(manager, manager["config"], manager["startState"], "sleeper", asleep);
     await pass(1);
     check("a sleeping agent that is ended leaves its retirement on disk too", computer.files().join() === `${uid}.retirement` && computer.asked.length === 1, computer.files());
     manager["retirement"].pending.stop();
@@ -354,7 +356,7 @@ try {
       recovered = manager["sleepComponent"]["asleep"].has("sleeper");
     } else {
       mkdirSync(join(computer.records, `${uid}.retirement`, "taken"), { recursive: true });
-      await retireFencedSleepingSeat(manager, manager["config"], manager["startState"], "sleeper", asleep);
+      await retireRecordedSeat(manager, manager["config"], manager["startState"], "sleeper", asleep);
     }
     await pass(1);
     const left = readSeatRecord(computer.root, space, "sleeper")?.state;
@@ -364,6 +366,70 @@ try {
     check(crashed ? "a sleeping agent whose retirement is pending is not taken up again, and its record goes with the retirement" : "the record of a sleeping agent goes with its retirement, also when that could not be written down",
       left === "asleep" && !recovered && readSeatRecord(computer.root, space, "sleeper") === undefined && !manager["retirement"].hasHold("sleeper"), { left, recovered, files: computer.files() });
     manager["retirement"].pending.stop();
+  }
+  {
+    // The program of an agent ended with its Manager, and nothing can start that agent again. The next Manager reads its record.
+    const computer = new Computer(), uid = await computer.seed("builder"), live = readSeatRecord(computer.root, space, "builder")!;
+    writeSeatRecord(computer.root, { version: "cotal-seat-record/v1", instanceId: computer.instanceId, crashes: [], ...launchEvidence({ pid: undefined }),
+      launchProcess: { pid: process.pid, start: "1" }, agent: live.agent });
+    const manager = computer.manager().loadPending().startPending();
+    await manager["sleepComponent"].recoverBootSleepers();
+    await pass(1);
+    check("an agent that ended with its Manager and can't be kept is retired: the service is asked, and the name waits for it", computer.asked.length > 0 && computer.asked.every((one) => one.uid === uid)
+      && computer.files().join() === `${uid}.retirement` && computer.pending(uid)?.exited === true && manager["retirement"].hasHold("builder"), { asked: computer.asked, files: computer.files(), logs: logs.slice(-3) });
+    computer.answer = "retired";
+    await pass(60);
+    check("then the name is free", computer.files().length === 0 && !manager["retirement"].hasHold("builder"), computer.files());
+    manager["retirement"].pending.stop();
+  }
+  for (const [cause, forGood] of [["stopped-requested", true], ["preservation", false]] as const) {
+    // A Manager ended after it noted a stop and before it wrote the retirement down. The next one finds the note and the record.
+    const computer = new Computer(), uid = await computer.seed("builder"), live = readSeatRecord(computer.root, space, "builder")!;
+    writeSeatRecord(computer.root, { version: "cotal-seat-record/v1", instanceId: computer.instanceId, crashes: [], ...launchEvidence({ pid: undefined }),
+      launchProcess: { pid: process.pid, start: "1" }, agent: live.agent });
+    const ending = beginSeatEnding(computer.root, space, computer.instanceId, uid, false);
+    bindSeatEnding(ending, computer.root, space, "builder", uid);
+    const noted = requestStop(ending, cause).confirmed;
+    computer.answer = "retired";
+    const manager = computer.manager().loadPending().startPending();
+    await manager["sleepComponent"].recoverBootSleepers();
+    await pass(60);
+    check(forGood ? "an agent whose stop for good was only noted when its Manager ended is retired by the next one, and the name is free"
+      : "control: the noted stop before an update asks for no retirement",
+      noted && computer.asked.some((one) => one.uid === uid) === forGood && computer.files().length === 0 && !manager["retirement"].hasHold("builder"),
+      { noted, asked: computer.asked, files: computer.files(), logs: logs.slice(-3) });
+    manager["retirement"].pending.stop();
+  }
+  {
+    // A signal ends the Manager. An agent that can be started again waits for the next one.
+    const computer = new Computer(), manager = computer.manager(), [kept, other] = [await computer.run(manager, "kept"), await computer.run(manager, "other")];
+    for (const { agent } of [kept, other]) Object.assign(agent.handle, { kind: "pty" });
+    kept.agent.keepAfterHostRestart = true;
+    await manager["stopForUnaskedExit"]("signal", [kept.agent, other.agent]);
+    check("a Manager that a signal ends leaves the retirement of an agent that can't be started again, and the record of one that can",
+      computer.files().join() === ["kept.json", `${other.uid}.retirement`].sort().join() && computer.pending(other.uid)?.exited === true, computer.files());
+  }
+  {
+    // A killed Manager leaves only what is on disk. This agent's program ends with it, and nothing can start the agent again.
+    const computer = new Computer(), manager = computer.manager(), { agent, uid } = await computer.run(manager, "builder"), [actorToken, sentinelCreds] = computer.secrets("builder", uid);
+    Object.assign(agent, { launch: readSeatRecord(computer.root, space, "builder")!.agent.launch, secretPaths: { actorToken, sentinelCreds, health: `${actorToken}.health` } });
+    Object.assign(agent.handle, { kind: "pty", pid: process.pid });
+    const recorded = (delegated?: true) => {
+      rmSync(computer.records, { recursive: true, force: true });
+      agent.delegated = delegated;
+      manager["refreshSeatRecord"](agent);
+      return readSeatRecord(computer.root, space, "builder");
+    };
+    check("control: a Manager of the background service writes no such record", recorded() === undefined, computer.files());
+    Object.assign(manager["config"], { remoteAuthority: undefined });
+    check("control: an agent that only its user's intent retires gets no record", recorded(true) === undefined, computer.files());
+    const record = recorded();
+    check("an agent that can't be started again has a record too, with its program", record?.agent.identity.lifecycleUid === uid && record.launchProcess?.pid === process.pid, { record, logs: logs.slice(-2) });
+    const next = computer.manager().loadPending().startPending();
+    await next["sleepComponent"].recoverBootSleepers();
+    await pass(1);
+    check("while that program runs, the next Manager retires nothing and keeps the record", computer.asked.length === 0 && computer.files().join() === "builder.json", { asked: computer.asked, files: computer.files() });
+    next["retirement"].pending.stop();
   }
   {
     const computer = new Computer(), first = computer.manager();
