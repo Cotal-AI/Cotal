@@ -297,6 +297,7 @@ export class ManagerSleep {
         const entry = live ? this.m["resumeEntryOf"](live, undefined, current.agent.launch.sessionId) : current.agent;
         // An adopted handle need not have an armed in-process restart record.
         if (live) entry.launch.sessionStatePath = current.agent.launch.sessionStatePath;
+        await this.m["awaitHandleExit"](handle); // Also closes the connection that keeps the seat's custodian running.
         const agent = await this.stoppedLaunchEntry(entry);
         const group = originalProcessGroup(handle);
         const kept = await this.stoppedRecord(agent, observedStop(handle), {

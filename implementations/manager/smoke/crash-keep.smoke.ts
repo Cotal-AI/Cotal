@@ -1006,8 +1006,10 @@ async function checkClaudePermissionMode(manager: TestManager, root: string, spa
     const adopted = await begin("mode-adopted", "auto");
     manager = await restart(undefined, hosted);
     assert.equal(manager.row("mode-adopted")?.pid, adopted.pid, "the next Manager did not take the running agent over");
+    const { custodianPid } = readRecord(custodyRecordPath(process.env.COTAL_SEAT_ROOT!, manager.agent("mode-adopted").handle.reference!.id));
     process.kill(agentPid(adopted.statePath), "SIGKILL");
     assert.equal(await settled("mode-adopted"), "asleep", "the next Manager does not keep it after a crash");
+    await until(() => probeLiveness(custodianPid) === "dead" ? true : undefined); // The Manager holds nothing of the ended run.
     assert.equal(await wakesIn("mode-adopted", adopted.session), "auto", "under the next Manager it starts in another mode");
     return manager;
   } finally {
