@@ -48,6 +48,11 @@ export function readWindowsUpdate(): WindowsUpdateReceipt | undefined {
   if (!validHandoffLimit(r.limitMs, r.deadline)) throw new Error("invalid Windows automatic update time limit");
   return r;
 }
+/** Whether the update itself is over. Its helper can still run: it waits for the service to end and starts the next one. */
+export function windowsUpdateFinished(): boolean {
+  const r = readWindowsUpdate();
+  return r?.done === true && r.drained === true;
+}
 function gate(r: WindowsUpdateReceipt): number {
   const path = join(homeCotalDir(), `${r.name}.gate`);
   // LockFileEx needs GENERIC_READ or GENERIC_WRITE. Append-only handles have neither.

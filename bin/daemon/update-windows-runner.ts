@@ -1,7 +1,7 @@
 /** The scheduled helper owns its job until native accounting proves it empty. */
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { UPDATE_HANDOFF_TIMEOUT, WINDOWS_HELPER_DRAIN_MS, windowsHelperEnd, windowsHelperLeft } from "./update-handoff-limit.js";
 import { handoffAttemptResult, windowsUpdaterExitResult } from "./update-handoff-attempt.js";
@@ -66,6 +66,9 @@ try {
     done = true;
     custody.complete(true);
     await activation.activate();
+    // The update is over and recorded. Whatever goes wrong from here only leaves the start to the service's own timer.
+    try { await activation.startNext(custody.receipt.deadline); }
+    catch (error) { appendFileSync(logPath, `The background service was not started at once: ${error instanceof Error ? error.message : String(error)}\n`); }
   }
 } catch (error) {
   if (!launched) drained = true;

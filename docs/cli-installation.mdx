@@ -660,6 +660,8 @@ run in separate systemd user services on Linux, LaunchAgents on macOS, and per-u
 tasks on Windows. They keep their agents and mesh connections when the background service updates
 or recovers from a crash. Status marks these Managers as retained
 and reports the version they started with. Managers launched after activation use the new version.
+On Windows, an automatic update starts the background service again as soon as the old one has ended.
+If it can't, the service's task starts it within a minute.
 
 A retained Manager on an older version moves to the installed version by itself, on Linux, macOS and
 Windows alike. This applies to the installed background service, the one the system's service manager
