@@ -561,6 +561,23 @@ export const MANAGER_PROCESS = {
   isOwnCommand: commandIsCotalSupervisor,
 } satisfies LocalProcess;
 
+/** Refuse to signal the process of a root-scoped record unless it reads as this folder's manager. That
+ *  record names no space and holds no process identity, so its pid may belong to another manager by now.
+ *  Its command must not name another space, and on Linux it must run in this folder. Elsewhere the
+ *  folder of a process cannot be read, so its command has to name this space. */
+function assertOldRecordIsOurs(pid: number, pidPath: string, space: string, root: string): void {
+  const read = readProcessCommand(pid);
+  const named = read.kind === "command" ? /(?:^|\s)--space(?:=|\s+)(\S+)/.exec(read.command)?.[1] : undefined;
+  let ours = named === space;
+  if (process.platform === "linux") {
+    let folder: string | undefined;
+    try { folder = readlinkSync(`/proc/${pid}/cwd`); } catch { /* not readable, so not proven */ }
+    ours = folder === realpathSync(root) && (named === undefined || ours);
+  }
+  if (!ours)
+    throw new Error(`pid ${pid} in ${pidPath} is not proven to be the manager of space "${space}" in this folder, so no signal was sent. Inspect it with \`ps\`; if it is that manager, stop it by hand, then run the command again.`);
+}
+
 /** Stop the space's manager. This is the one manager stop: `cotal down`, every `cotal up` teardown and
  *  the delivery cutover preflight run it, so each holds the stop reservation, refuses a concurrent stop,
  *  and escalates a wedged manager to SIGKILL. A default stop signals only a manager that published the
@@ -594,6 +611,8 @@ export async function stopManager(
         // the newer spare capability. Destructive down uses the helper's reduced-guarantee
         // pid + reservation-inode handoff. A present pin still takes the fully identity-bound
         // paths below, and a mismatching pin was already refused before this hook.
+        const pidPath = PID_PATH(space, root);
+        if (pidPath !== canonicalLocalProcessPath(MANAGER_PIDFILE, context)) assertOldRecordIsOurs(attempt.target.pid, pidPath, space, root);
         if (!withAgents)
           console.error(c.dim("could not verify that this legacy manager can spare its managed agents; signalling it for upgrade compatibility"));
       }

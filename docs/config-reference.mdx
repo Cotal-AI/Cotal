@@ -599,6 +599,8 @@ reader retains the live record. Stop-time checks separately verify process-start
 refuse a mismatched pin. Legacy records without a pin retain the documented warning behavior.
 
 Pre-segmentation `manager.pid` and `delivery.pid` remain readable when only that spelling exists.
+`cotal down` stops the manager such a record names only while it is proven to serve this folder and
+space: by its working folder on Linux, elsewhere by the `--space` in its command.
 A new start removes the old record while writing the per-space record. If an exiting owner or
 concurrent start already removed it, startup continues. Both spellings present cause an ambiguity
 error. A refusal names the record that was read, even if another process moves it before the error

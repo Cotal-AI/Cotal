@@ -21,7 +21,7 @@ import { resolveRuntimeSpace } from "../dist/lib/status.js";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
-const fakeManager = () => spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)", "supervise"], { stdio: "ignore" });
+const fakeManager = () => spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)", "supervise", "--space", resolveRuntimeSpace(root)], { stdio: "ignore", cwd: root });
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean) => { if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`); } };
 

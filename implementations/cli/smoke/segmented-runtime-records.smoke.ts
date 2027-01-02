@@ -42,8 +42,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const children: ChildProcess[] = [];
 /** A real, signalable process whose argv carries the `supervise` token the manager attributes on.
  *  Its argv is empty until it has run exec, so a cell waits before it reads who the process is. */
-function daemon(): ChildProcess {
-  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)", "supervise"], { stdio: "ignore" });
+function daemon(args: string[] = [], cwd?: string): ChildProcess {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)", "supervise", ...args], { stdio: "ignore", cwd });
   children.push(child);
   return child;
 }
@@ -122,7 +122,7 @@ try {
   console.log("\n5) a pre-segmentation root still upgrades without orphaning its daemon");
   // Exactly the state an existing single-space mesh is in when the new build first runs: the record
   // is at the ROOT of `.cotal/` under the old name, and nothing has been written per-space yet.
-  const legacy = daemon();
+  const legacy = daemon(["--space", ALPHA], root);
   await sleep(300);
   const legacyPid = legacy.pid!;
   writeFileSync(join(root, ".cotal", "manager.pid"), String(legacyPid));
@@ -131,6 +131,18 @@ try {
   await waitDead(legacyPid);
   check("...and still STOPS it, rather than leaving it orphaned", legacyStop && !alive(legacyPid), legacyStop);
   check("...and removes the pre-upgrade record it acted on", !existsSync(join(root, ".cotal", "manager.pid")));
+
+  // The old record holds no process identity, so its pid may have gone to another manager since.
+  const strangers: [string, ChildProcess][] = [["another space", daemon(["--space", BETA], root)]];
+  if (process.platform === "linux") strangers.push(["another folder", daemon(["--space", ALPHA], tmpdir())]);
+  await sleep(300);
+  for (const [whose, stranger] of strangers) {
+    writeFileSync(join(root, ".cotal", "manager.pid"), String(stranger.pid!));
+    let refusal = "";
+    try { await stopManager(ALPHA); } catch (e) { refusal = (e as Error).message; }
+    check(`a pre-upgrade record whose pid is now a manager of ${whose} signals nothing`, refusal.includes("no signal was sent") && alive(stranger.pid!), refusal);
+  }
+  rmSync(join(root, ".cotal", "manager.pid"));
 
   console.log("\n6) canonical AND pre-upgrade both present is refused, not guessed");
   const twin = daemon();
