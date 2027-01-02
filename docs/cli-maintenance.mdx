@@ -548,6 +548,30 @@ closed. The Manager saves the new number in its root, and it holds across restar
 another one: `cotal up --max-sessions <n>` after `cotal down`, or a changed `max-sessions` in a saved
 Manager service.
 
+### Change a start option without losing agents [#manager-start-option]
+
+These three limits are the only options of `cotal up` and of a Manager that change while it runs. Every
+other one is read at the start: the Manager's name, runtime and console address, the idle limit, and the
+broker's address, certificates, limits and log files. Channel settings are not start options. `cotal channel`
+changes them on a running space.
+
+Agents that sleep during the restart keep their names and their conversations:
+
+1. Run `cotal ps` to see which agents run.
+2. Run `cotal sleep <name>` for each of them. If it refuses an agent, it says why, and the agent keeps
+   running. Let that agent finish or stop it before you go on.
+3. In the project folder of the stack, run `cotal down`, then `cotal up` with the new option. For a Manager
+   that `cotal manager start` started, run `cotal manager stop`, then `cotal manager start` with the new
+   option. The broker keeps running.
+4. Run `cotal wake <name>` for each agent. It goes on in its conversation, in a new process.
+
+Leave out `--with-agents` in step 3, because it ends the sleeping agents too. Without it, `cotal down`,
+`cotal manager stop` and `cotal manager restart` still end an agent in the manager's own terminal (`pty`) that
+is not asleep.
+
+[Some agents can't sleep](cli-agents.mdx#sleep-and-wake): agents on an open mesh, in a runtime other than
+`pty` or started for one task (`once`), and Claude Code agents on Windows. Let those finish first.
+
 ```bash
 cotal manager start [--runtime <name>] [--roster <file>] [--name <name>] [--launch <file> --launch-sha256 <digest>] [--idle-exit <seconds>] [--foreground] [--dry-run] [--space <s>]
 cotal manager stop [--with-agents] [--yes|--dry-run] [--space <s>]
