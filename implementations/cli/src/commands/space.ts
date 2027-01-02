@@ -40,6 +40,7 @@ import {
   stackElsewhereRemedy,
   stackJournalPath,
   stackJournalRoot,
+  startedMaxSessions,
   stoppedStack,
   writeResult,
   type Cell,
@@ -357,6 +358,12 @@ function stackRecordsPermissionWarning(m: MeshEntry): OutputWarning | undefined 
   return undefined;
 }
 
+/** The ceiling the manager serves. One changed on the running manager is kept in its root, not in the registration. */
+function sessionLimit(m: MeshEntry): number | null {
+  try { return startedMaxSessions({ root: m.root, space: m.space }, m.maxSessions) ?? null; }
+  catch { return m.maxSessions ?? null; }
+}
+
 /** One registration in full, as `space show` reports it. */
 export function detail(m: MeshEntry, current: string | null, check: Check, rootSearchDenied = false): SpaceDetail {
   const base = row(m, current, check);
@@ -366,7 +373,7 @@ export function detail(m: MeshEntry, current: string | null, check: Check, rootS
     rootGone: !rootSearchDenied && ((m.origin === "up" && projectRootProblem(m.root) === "not-directory") || stackRootGone(m.space, m.root)),
     recordedAt: m.ts,
     attachHost: m.attachHost ?? null,
-    maxSessions: m.maxSessions ?? null,
+    maxSessions: sessionLimit(m),
     storeDir: m.storeDir ?? null,
     unencryptedOverlay: m.unencryptedOverlay === true,
     userAuth: m.userAuth ? { provider: m.userAuth.provider, idp: { ...m.userAuth.idp }, remote: m.userAuth.remote === true } : null,

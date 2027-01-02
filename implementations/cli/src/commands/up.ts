@@ -33,7 +33,7 @@ import {
   readManagerName,
   readManagerSeatCap, DEFAULT_SEAT_CAP, recordServeChoice,
   parseSeatCapFlag,
-  seatCapText, managerMaxAgentsFlag,
+  seatCapText, managerMaxAgentsFlag, forgetManagerMaxSessions,
   CommandFailure,
   codeSpan,
   failureEnvelope,
@@ -378,6 +378,7 @@ async function holdStack(root: string, space: string, start?: () => Promise<void
     handOverStartupNotice();
     let failure: { error: unknown } | undefined;
     try { held = await start(); } catch (error) { failure = { error }; }
+    if (!requested && !failure) await wakeLeftAsleep(root, () => requested !== undefined).catch((error: unknown) => console.error((error as Error).message));
     releaseStart = () => { process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); process.off("SIGHUP", hangup); };
     if (requested || failure) releaseStart();
     if (requested === "SIGHUP") hangupForegroundStack(root, space, outsideCmd);
@@ -386,6 +387,12 @@ async function holdStack(root: string, space: string, start?: () => Promise<void
     if (requested) return;
   }
   return holdAfterStart(root, space, outsideCmd, held, releaseStart, releaseRestoreNotice);
+}
+
+/** Wake the agents that an update or `cotal down --keep-agents` left asleep in this stack, until `stopped`. */
+async function wakeLeftAsleep(root: string, stopped?: () => boolean): Promise<void> {
+  if (recordedLocalProcessPaths(REST_RECORD, root).length > 0)
+    await (await import("./update-legacy-cutover-live.js")).wakeAfterUp(root, cliVersion(), (line) => console.error(line), stopped);
 }
 
 /** The registered `up` command. When a background run is the main process of a systemd unit, it
@@ -400,9 +407,8 @@ export async function upCommand(args: ParsedArgs): Promise<void> {
   } catch (error) {
     throw seedMovedFailure(error);
   }
-  const root = args.values.root === undefined ? cotalRoot() : preparedUpRoot(String(args.values.root));
-  if (args.values.foreground !== true && recordedLocalProcessPaths(REST_RECORD, root).length > 0)
-    await (await import("./update-legacy-cutover-live.js")).wakeAfterUp(root, cliVersion(), (line) => console.error(line));
+  // A foreground run wakes them before it holds the terminal.
+  if (args.values.foreground !== true) await wakeLeftAsleep(args.values.root === undefined ? cotalRoot() : preparedUpRoot(String(args.values.root)));
   const warning = upSystemdSupervisionWarning(args.values);
   if (warning) console.error(c.yellow(warning));
 }
@@ -1036,13 +1042,13 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     if (readManagerName(named) !== managerName && managerRecordState(named.space, named.root).state === "alive")
       throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `a manager already runs for space ${named.space}, and it keeps the name it started with`, { target: { root: named.root, space: named.space }, remedy: `run ${codeSpan(`${values.json ? "cotal" : displayCmd()} down`)} from ${codeSpan(shellWord(named.root))}, then retry the original startup command unchanged from its original folder` });
   }
-  // The manager records this cap once it serves. A running manager keeps the cap it started with.
+  // The manager records this cap once it serves. `manager set` changes the cap of a running one.
   const managerSeatCap = parseSeatCapFlag("--seat-cap", values["seat-cap"]);
   const managerMaxAgents = resolveUpMaxAgents(values["max-agents"], cotalRoot(), values.space ?? folderSpace(), noManager || Boolean(values.file));
   if (managerSeatCap !== undefined) {
     const capped = { root: cotalRoot(), space: values.space ?? folderSpace() };
     if ((readManagerSeatCap(capped) ?? DEFAULT_SEAT_CAP) !== managerSeatCap && managerRecordState(capped.space, capped.root).state === "alive")
-      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `a manager already runs for space ${capped.space}, and it keeps the seat cap it started with`, { target: { root: capped.root, space: capped.space }, remedy: `stop it with \`cotal down\`, then run \`cotal up --seat-cap ${seatCapText(managerSeatCap)}\`` });
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `a manager already runs for space ${capped.space}, and \`cotal up\` does not change its seat cap`, { target: { root: capped.root, space: capped.space }, remedy: `use \`cotal manager set --seat-cap ${seatCapText(managerSeatCap)}\` on an authenticated space, or stop it with \`cotal down\`, then run \`cotal up --seat-cap ${seatCapText(managerSeatCap)}\`` });
   }
 
   // THE TRANSPORT IS DECIDED HERE, ABOVE EVERY BRANCH, AND THIS POSITION IS THE FIX.
@@ -1534,20 +1540,18 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         );
         exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its store directory");
       }
-      // `--max-sessions` is fixed when the manager starts. A refresh reuses a live manager as-is
-      // (`ensureManager` returns immediately), then used to persist the requested ceiling anyway.
-      // That printed `✓ already running` over an unchanged plane and left MeshEntry lying about it.
-      // Refuse rather than warn: the flag either applies or the command fails. Matching the live
-      // argv is a no-op and may proceed. An unreadable command line cannot prove a match.
+      // A refresh reuses a live manager as it is, and `cotal manager set` changes its ceiling. So the flag
+      // either names the ceiling in force or the command fails: recording another one would leave MeshEntry
+      // lying about the plane. An unreadable command line cannot prove a match.
       if (maxSessions !== undefined) {
         const live = managerRecordState(held.space);
-        if (live.state === "alive" && !liveManagerWouldApplyMaxSessions(live.command, maxSessions)) {
+        if (live.state === "alive" && !liveManagerWouldApplyMaxSessions(live.command, maxSessions, { root, space: held.space })) {
           console.error(
             c.red(
-              `✗ mesh "${held.space}" is already running at ${server} - a running manager can't change --max-sessions (it is fixed at start); \`cotal down\` it first, then \`cotal up --max-sessions ${maxSessions}\``,
+              `✗ mesh "${held.space}" is already running at ${server} with another --max-sessions; ${held.mode === "open" ? "" : `\`cotal manager set --max-sessions ${maxSessions}\` changes it on the running manager, or `}\`cotal down\` it first, then \`cotal up --max-sessions ${maxSessions}\``,
             ),
           );
-          exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running manager cannot change its session limit");
+          exitRecorded("refused", "LIFECYCLE_BLOCKED", "the running manager keeps its session limit");
         }
       }
       // A running delivery daemon keeps the endpoints it was launched with, so it can neither add nor drop one here.
@@ -1715,6 +1719,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       // `wantTls` above is this branch's transport decision — the registry record reconciled
       // against the live listener's INFO (a disagreement already exited). It is what the daemon
       // must be launched with; #836 was this call dropping it.
+      if (maxSessions !== undefined && managerRecordState(held.space).state !== "alive") forgetManagerMaxSessions({ root, space: held.space });
       const controlPlane = await startDeliveryWithBroker(held.space, server, wantTls, {
         open: held.mode === "open",
         runtime: values.runtime,
@@ -2040,6 +2045,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     throw error;
   }
   releaseStartupLock();
+  await wakeLeftAsleep(cotalRoot(), foreground.isStopping).catch((error: unknown) => console.error((error as Error).message));
   await new Promise<void>(() => {});
   } finally {
     releaseStartupLock();

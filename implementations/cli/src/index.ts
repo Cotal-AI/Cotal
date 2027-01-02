@@ -308,6 +308,7 @@ const baseCommands: Command[] = [
       { name: "yes", short: "y", type: "boolean", description: "acknowledge only the reviewed named-service or recorded whole-stack stop scope" },
       { name: "dry-run", type: "boolean", description: "bare: inspect local records only. For a running legacy stack, this is partial (exit 4), not a stop plan. Named: preview an owned stop. Neither form changes anything" },
       { name: "with-agents", type: "boolean", description: "bare whole stack: also stop and deprovision every managed agent" },
+      { name: "keep-agents", type: "boolean", description: "bare whole stack: put every running agent to sleep first; the next `cotal up` wakes them in their conversations" },
       { name: "abandon-stop", type: "string", value: "<request-id>", description: "bare whole stack, with --yes: abandon a member's stop that no receipt settles, once its process and the down that sent it have exited" },
       { name: "abandon-launch", type: "string", value: "<instance-id>", description: "bare whole stack, with --yes: record failed a member launch whose record names no process, once the up that launched it has exited" },
       { name: "preserve-state", type: "boolean", description: "bare whole stack: stop without logical teardown and publish an offline backup cut" },

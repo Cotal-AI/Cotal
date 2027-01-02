@@ -707,6 +707,7 @@ export class ServePlane {
         (error) => console.error(`! manager session signing key renewal did not publish its anchor, so the current key keeps signing until its window ends: ${rejectionText(error)}`),
       );
     };
+    const { config } = this;
     this.sessionPlane = new ManagerSessionPlane({
       space: this.config.space,
       // The session's serving identity is the persisted REGISTRATION instanceId, not the
@@ -724,7 +725,7 @@ export class ServePlane {
       get ledgerKv() { return sw.kv; },
       ttlMs: SESSION_GRANT_MAX_TTL_MS,
       servingCredential: this.sessionServingCredentials(),
-      ...(this.config.maxSessions !== undefined ? { maxSessions: this.config.maxSessions } : {}),
+      get maxSessions() { return config.maxSessions; },
     });
     this.sessionLedgerConn = sw;
     // The belt to the signing path's braces: renew on a timer as well, so a plane that sits idle

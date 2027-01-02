@@ -38,6 +38,7 @@ import {
   ConfirmationRequired, findMesh, folderSpace, folderSpaceHeld, getCurrent, targetErrorCode, targetErrorSpace, workspaceErrorParts, type MeshEntry, type MeshTargetError, type SeatCap,
   deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
   managerMaxAgentsFlag, parseManagerMaxAgentsFlag, inspectManagerMaxAgents, recordManagerMaxAgents,
+  readManagerMaxSessions, recordManagerMaxSessions, startedMaxSessions,
   brokerRevocationForDaemonEndpoint, DAEMON_ENDPOINT_BOOTSTRAPS, keepRunningVersion,
 } from "@cotal-ai/workspace";
 import { Manager, type ManagerStopOptions } from "./manager.js";
@@ -446,6 +447,23 @@ function recordManagerStartSettings(context: { root: string; space: string }, fl
   }
 }
 
+/** The session ceiling this start named, and the one this root's Manager serves for it. */
+function managerStartSessions(context: { root: string; space: string }, raw: string | undefined): { maxSessions?: number; savedMaxSessions?: number } {
+  const maxSessions = parsePositiveIntegerFlag("--max-sessions", raw);
+  try { return { maxSessions, savedMaxSessions: startedMaxSessions(context, maxSessions) }; }
+  catch (e) {
+    console.error(c.yellow(`! the saved session limit does not apply: ${rejectionText(e)}`));
+    return { maxSessions };
+  }
+}
+
+/** Keep the ceiling this start named, for a later start that names none. */
+function recordStartSessions(context: { root: string; space: string }, start: number | undefined): void {
+  if (start === undefined) return;
+  try { if (readManagerMaxSessions(context)?.start !== start) recordManagerMaxSessions(context, { maxSessions: start, start }); }
+  catch (e) { console.error(c.yellow(`! the session limit was not recorded, so a start that names none does not keep it: ${rejectionText(e)}`)); }
+}
+
 function managerStartLimit(context: { root: string; space: string }, raw: string | undefined) {
   const record = inspectManagerMaxAgents(context);
   const requested = parseManagerMaxAgentsFlag(raw);
@@ -840,9 +858,9 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // machine-local console. `cotal up` passes the address it bound the broker to when the operator
   // asked for an exposed console; the terminal itself rides the mesh either way.
   const attachHost = v["console-host"];
-  let maxSessions: number | undefined;
+  let sessions: ReturnType<typeof managerStartSessions>;
   try {
-    maxSessions = parsePositiveIntegerFlag("--max-sessions", v["max-sessions"]);
+    sessions = managerStartSessions({ root: managerRoot, space }, v["max-sessions"]);
   } catch (e) {
     if (service) throw unconfirmedStart(e);
     console.error(c.red(`✗ ${rejectionText(e)}`));
@@ -892,7 +910,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       consolePort,
       wsPort,
       attachHost,
-      maxSessions,
+      ...sessions,
       ...(seatCap !== undefined ? { seatCap } : {}),
       maxAgents: managerLimit.maxAgents, maxAgentsWarning: managerLimit.maxAgentsWarning, maxAgentsReady: () => maxAgentsReady,
       waitingStarts,
@@ -997,6 +1015,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // A stop that arrived during start owns the exit; this process never announces itself ready.
   if (shuttingDown) return;
   saveManagerStartLimit(mgr, managerContext, managerLimit);
+  recordStartSessions(managerContext, sessions.maxSessions);
   maxAgentsReady = true;
   // The control capability precedes the settled record. A managed child already owns the
   // starting PID slot; this records the same process now that its endpoint is ready.

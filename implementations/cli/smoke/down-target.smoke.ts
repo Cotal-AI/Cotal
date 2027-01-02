@@ -411,6 +411,12 @@ try {
   check("--with-agents with --run is refused", true);
   await assert.rejects(run([], { "with-agents": true, space: "teamA" }), /--with-agents is bare-whole-stack only/);
   check("--with-agents with --space is refused", true);
+  for (const [flag, value] of [["with-agents", true], ["preserve-state", true], ["dry-run", true], ["file", "cotal.yaml"], ["run", "abc"], ["abandon-stop", "abc"]] as const) {
+    const both = await rejection(run([], { "keep-agents": true, yes: true, [flag]: value }));
+    check(`--keep-agents with --${flag} is refused before anything stops`, both?.code === "USAGE_INVALID" && both.message?.includes(`it takes no --${flag}; nothing was stopped`) === true, both);
+  }
+  const keptNamed = await rejection(run(["web"], { "keep-agents": true }));
+  check("--keep-agents with a service name is refused", keptNamed?.code === "USAGE_INVALID" && keptNamed.message?.includes("it takes no service name; nothing was stopped") === true, keptNamed);
 
   // Pre-pin managers remain common on upgraded operator boxes. The shared identity seam already
   // emits its reduced-guarantee warning. Both policy branches must still reach SIGTERM and remove
@@ -438,7 +444,7 @@ try {
     "bare down never reports a historical destructive manager's reaped agent as spared",
     !historicalBare.managerAlive && !historicalBare.agentAlive && !historicalBare.pidfilePreserved &&
       /manager version could not be verified; an older destructive SIGTERM handler may have reaped managed agents/.test(historicalBare.output) &&
-      !/left \d+ managed agents? running/.test(historicalBare.output) &&
+      !/left \d+ managed agents?/.test(historicalBare.output) &&
       !/agents will still be spared/.test(`${historicalBare.warning}\n${historicalBare.output}`),
     historicalBare,
   );
@@ -477,6 +483,9 @@ try {
   const huskPidPath = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: huskRoot, space: "main" });
   writeFileSync(huskPidPath, "", { mode: 0o600 });
   recordMesh({ space: "main", server: "nats://127.0.0.1:1", root: huskRoot, mode: "open", origin: "up", ts: "2026-07-27T00:00:00.000Z" });
+  const keptAlone = (await bareDownIn(huskRoot, { "keep-agents": true, yes: true })).error;
+  check("--keep-agents without a running agent host refuses and stops nothing",
+    keptAlone?.code === "LIFECYCLE_BLOCKED" && /needs the stack's running agent host, and none was found; nothing was stopped/.test(keptAlone.message ?? "") && existsSync(huskPidPath), keptAlone);
   const husk = await bareDownIn(huskRoot);
   check(
     "bare down over an empty manager pidfile clears it without the legacy spare warning",

@@ -215,6 +215,7 @@ try {
     eventsRequired: false,
     eventPayloadsWithheld: false,
     maxAgents: 4,
+    maxSessions: 4,
     seatCap: DEFAULT_SEAT_CAP,
     secrets: {} as SecretStore,
     expectedConnectorGeneration: "0.206.0",

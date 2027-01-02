@@ -1131,7 +1131,7 @@ if (process.argv.includes('--no-session-persistence')) {
     ok("the report names the seat as stopped with the manager and claims no spared agent",
       /stopped 1 managed agent that ran inside the manager process:/.test(plain(fgOutText)) &&
       /bard/.test(plain(fgOutText)) &&
-      !/left \d+ managed agents? running/.test(plain(fgOutText)),
+      !/left \d+ managed agents?/.test(plain(fgOutText)),
       fgOutText);
   } finally {
     if (fgUp && alive(fgUp.pid ?? 0)) { try { fgUp.kill("SIGKILL"); } catch { /* gone */ } }

@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CotalEndpoint, accountFromCreds, DEFAULT_SERVER, DEV_OWNER, injectedSecretStoreIdentity, type DeprovisionResourceAccounting, type IssuedStore, mintLifecycleUid, parsePrincipalKey, principalKey, probeConnect, resolveAuthProvider } from "@cotal-ai/core";
+import { MAX_LIVE_SESSIONS_DEFAULT } from "./session/index.js";
 import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, spaceKey, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
 import type { RunAdmission, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import { createRuntime, isCustodialRuntime, materializeSeatRuntime, requireRuntimeAdopt, type AgentHandle, type ExecutionRuntime, type Runtime, type RuntimeMode } from "./runtime/index.js";
@@ -183,6 +184,8 @@ export interface ManagerOptions {
    *  `cotal up --max-sessions` (recorded on the mesh so a repair does not silently drop to 64).
    *  {@link ManagerSessionPlaneDeps.maxSessions} carries the per-caller-scoping residual. */
   maxSessions?: number;
+  /** The ceiling this root's Manager saved for a start like this one. It comes before `maxSessions`. */
+  savedMaxSessions?: number;
   /** Total managed, reserved and cooling slots. Defaults to 50. */
   maxAgents?: number; maxAgentsWarning?: string; maxAgentsReady?: () => boolean; waitingStarts?: ManagerConfig["waitingStarts"];
   /** Live seats for one owner, independent of the host ceiling. Defaults to unlimited. */
@@ -764,7 +767,7 @@ export class Manager {
     config.onServiceIdentity = opts.onServiceIdentity; config.liveManagerAuthority = opts.liveManagerAuthority;
     config.eventsRequired = opts.eventsRequired === true;
     config.eventPayloadsWithheld = opts.eventPayloadsWithheld === true;
-    config.maxSessions = opts.maxSessions;
+    config.startMaxSessions = opts.maxSessions; config.maxSessions = opts.savedMaxSessions ?? opts.maxSessions ?? MAX_LIVE_SESSIONS_DEFAULT;
     config.seatCap = opts.seatCap ?? DEFAULT_SEAT_CAP;
     config.maxAgents = normalizeManagerMaxAgents(opts.maxAgents); config.maxAgentsWarning = opts.maxAgentsWarning; config.maxAgentsReady = opts.maxAgentsReady; config.waitingStarts = opts.waitingStarts;
     this.idleExit = opts.idleExit && new IdleExit(opts.idleExit, () => this.agents.size === 0 && !this.sleepComponent.hasAny() && Object.values(this.pendingWork()).every((n) => n === 0) &&
