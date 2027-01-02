@@ -295,7 +295,9 @@ try {
     const fixture = (name: string, body: string): void => writeFileSync(join(fakeBin, name), `#!${process.execPath}\n${body}\n`, { mode: 0o755 });
     const childErrors = ["invalid provider key", "run auth login to reauthenticate"];
     const errorLines = childErrors.map(line => `console.error(${JSON.stringify(line)});`).join("") + "process.exit(1);";
-    for (const name of ["codex", "opencode", "jcode", "hermes"]) fixture(name, errorLines);
+    for (const name of ["codex", "opencode", "jcode"]) fixture(name, errorLines);
+    // A failed start is reported with the terminal's last line. A real gateway takes longer to fail than the bridge takes to open its socket and say so.
+    fixture("hermes", `setTimeout(()=>{${errorLines}},500);`);
     fixture("uv", "if(process.argv.includes('python')){console.log('0.19.0');process.exit(0)}const {spawnSync}=await import('node:child_process');const r=spawnSync('hermes',[],{stdio:'inherit'});process.exit(r.status??1);");
     process.env.PATH = `${fakeBin}:${previousPath ?? ""}`;
     process.env.COTAL_HERMES_UV_BIN = join(fakeBin, "uv");
