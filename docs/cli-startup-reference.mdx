@@ -985,6 +985,10 @@ The wait never writes the lease. A row that is written again while `up` waits ha
 the start is refused and `up` exits nonzero. A row held by any other process is refused at once,
 as before.
 
+A manager started with `cotal manager start` while this folder's delivery daemon is down waits for
+the daemon before it gives up. `cotal up` in that folder starts the daemon and leaves the waiting
+manager running, which then finishes its start.
+
 A delivery daemon that `up` launched and that exits before it is ready fails the start. The error
 quotes the failure the daemon logged during this launch and names its log,
 `.cotal/delivery.<spaceKey>.log`. It describes a lease held elsewhere only when the daemon logged

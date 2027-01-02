@@ -92,6 +92,29 @@ function resumeCommitToken(v: Values, allowArgv: boolean): string | undefined {
   return readResumeCommitFile(v["resume-commit-file"], v["resume-commit-sha256"]);
 }
 
+/** Mark this process as a build that leaves delivery to its own daemon, and return the removal. Only
+ *  the marker of this same process is removed: a successor may have written its own meanwhile. */
+function markDeliveryAware(ctx: { root: string; space: string }): () => void {
+  const path = canonicalLocalProcessPath(MANAGER_DELIVERY_AWARE_MARKER, ctx);
+  const mine = String(process.pid);
+  // A symlink at the marker is refused.
+  writePrivateRecord(path, mine);
+  return () => {
+    try { if (readFileSync(path, "utf8").trim() === mine) rmSync(path, { force: true }); }
+    catch { /* already gone, or unreadable: leaving a record we cannot prove is ours is the safe error */ }
+  };
+}
+
+/** Take the starting slot of a managed child, with the marker beside it. A start can wait minutes for
+ *  the delivery daemon, and `cotal up` starts that daemon only beside a marked manager. */
+export function claimStartingManager(ctx: { root: string; space: string }): () => void {
+  const release = claimServicePid(ctx, MANAGER_PIDFILE);
+  let unmark: () => void;
+  try { unmark = markDeliveryAware(ctx); }
+  catch (error) { release(); throw error; }
+  return () => { unmark(); release(); };
+}
+
 /**
  * RECORD THIS PROCESS as the running manager, and un-record it on a clean exit.
  *
@@ -124,23 +147,17 @@ export function recordManagerPid(root: string, space: string): () => void {
   reclaimDeadPreUpgradeRecord(MANAGER_PIDFILE, ctx);
   reclaimDeadPreUpgradeRecord(MANAGER_DELIVERY_AWARE_MARKER, ctx);
   const pidPath = canonicalLocalProcessPath(MANAGER_PIDFILE, ctx);
-  const markerPath = canonicalLocalProcessPath(MANAGER_DELIVERY_AWARE_MARKER, ctx);
   const mine = String(process.pid);
   // #969/#1238: publish the pair by rename so a later teardown never sees a torn pairing.
   // Both records are created 0o600 under fresh names and renamed into place (writePidPair).
   writePidPair(pidPath, process.pid);
   // Written together and removed together: the marker proves the LIVE pid is a non-hosting build,
-  // and it is only meaningful while it names that same pid. A symlink at the marker is refused.
-  writePrivateRecord(markerPath, mine);
+  // and it is only meaningful while it names that same pid.
+  const unmark = markDeliveryAware(ctx);
   return () => {
-    for (const p of [markerPath, pidPath]) {
-      try {
-        if (p === pidPath) removePidPair(pidPath, mine);
-        else if (readFileSync(p, "utf8").trim() === mine) rmSync(p, { force: true });
-      } catch {
-        /* already gone, or unreadable: leaving a record we cannot prove is ours is the safe error */
-      }
-    }
+    unmark();
+    try { removePidPair(pidPath, mine); }
+    catch { /* already gone, or unreadable: leaving a record we cannot prove is ours is the safe error */ }
   };
 }
 
@@ -492,7 +509,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // The machine daemon's child has no native service receipt, but must take the same local
   // custody before it can register over a live instance. Retain it through serving and teardown.
   const releaseStartingCustody = service || (control && target.remoteUser)
-    ? claimServicePid(managerContext, MANAGER_PIDFILE) : undefined;
+    ? claimStartingManager(managerContext) : undefined;
   let remoteAuthority: NonNullable<ConstructorParameters<typeof Manager>[0]["remoteAuthority"]> | undefined;
   if (target.remoteUser) {
     try {
