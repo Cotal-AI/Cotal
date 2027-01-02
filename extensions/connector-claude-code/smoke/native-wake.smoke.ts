@@ -51,7 +51,7 @@ interface UiNode { type: string; props: Record<string, unknown>; children?: unkn
 interface Api {
   plugin: { root: string; name: string };
   env: { get(name: string): Promise<string | undefined> };
-  clock: { sleep(ms: number): Promise<void> };
+  clock: { sleep(ms: number): Promise<void>; after(ms: number, fn: () => void): void };
   state: {
     get(ref: { plugin: string; key: string }): Promise<{ value: unknown; version: number }>;
     set(ref: { plugin: string; key: string }, value: unknown): Promise<{ isSet: boolean; version: number }>;
@@ -59,7 +59,7 @@ interface Api {
   fs: { read(path: string): Promise<string> };
   process: { spawn(request: { argv: string[] }): Feed; run(argv: string[], options?: { stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number; stdout: string }> };
   prompt: { submit(input: { text: string; asUser?: boolean }): Promise<{ drop?: string }> };
-  session: { id(): Promise<string>; append(input: { message: { type: string; content: Array<{ type: string; text: string }> } }): Promise<{ uuid?: string; deny?: string; message?: { content: Array<{ type: string; text: string }> } }> };
+  session: { id(): Promise<string>; version?(): Promise<{ version: string }>; append(input: { message: { type: string; content: Array<{ type: string; text: string }> } }): Promise<{ uuid?: string; deny?: string; message?: { content: Array<{ type: string; text: string }> } }> };
   ui: {
     log(text: string): void;
     invalidate(event: string): void;
@@ -80,10 +80,13 @@ async function until(predicate: () => boolean): Promise<void> {
   for (let n = 0; n < 50 && !predicate(); n++) await tick();
   assert.ok(predicate());
 }
-async function fixture(managed = false, chatNode = false) {
+async function fixture(managed = false, chatNode = false, commandReader = false) {
   const hooks = new Map<string, Handler>();
   const matchers = new Map<string, Record<string, string | RegExp>>();
-  const feed = new Feed();
+  let feed = new Feed();
+  let commandFeed = new Feed();
+  const timers: Array<() => void> = [];
+  let sessionId = "native-session", freeReads = 0, readGate: Promise<void> | undefined;
   const submitted: Array<{ text: string; asUser?: boolean }> = [];
   const appended: Array<{ message: { type: string; content: Array<{ type: string; text: string }> } }> = [];
   const commands: string[][] = [];
@@ -96,6 +99,7 @@ async function fixture(managed = false, chatNode = false) {
   let claimGate: Promise<void> | undefined;
   let releaseClaim: (() => void) | undefined;
   const logs: string[] = [];
+  let logFails = false;
   let binding: Record<string, string> | undefined;
   let dropped = false;
   let denied = false;
@@ -104,7 +108,7 @@ async function fixture(managed = false, chatNode = false) {
   const saved = new Map<string, unknown>();
   const api: Api = {
     plugin: { root: "/cotal-plugin", name: "cotal" },
-    clock: { async sleep() {} },
+    clock: { async sleep() {}, after(_ms, fn) { timers.push(fn); } },
     state: {
       async get(ref) {
         const key = `${ref.plugin}:${ref.key}`;
@@ -117,11 +121,18 @@ async function fixture(managed = false, chatNode = false) {
     },
     env: { async get(name) { return managed && name === "COTAL_NAME" ? "managed-seat" : undefined; } },
     fs: { async read(path) {
+      if (path === "/cotal-plugin/.mcp.json") return JSON.stringify({ mcpServers: { cotal: { command: "/node" } } });
+      if (freeReads > 0) freeReads--; else await readGate;
       reads++;
       assert.equal(path, "/cotal-plugin/dist/cli.json");
       return JSON.stringify({ argv: ["/node", "/cotal"], ...(chatNode ? { node: "/chat-node" } : {}) });
     } },
-    process: { spawn({ argv }) { commands.push(argv); programs.add(argv[0]!); return feed; }, async run(argv, options) {
+    process: { spawn({ argv }) {
+      commands.push(argv);
+      programs.add(argv[0]!);
+      if (argv.includes("read")) return commandFeed = new Feed();
+      return feed = feed.ended ? new Feed() : feed;
+    }, async run(argv, options) {
       programs.add(argv[0]!);
       if (argv.includes("--native-delivery")) {
         const value = JSON.parse(options?.stdin ?? "null");
@@ -142,12 +153,15 @@ async function fixture(managed = false, chatNode = false) {
         origin: { kind: "plugin", name: "cotal" }, message: { content: [{ type: "text", text: `The cotal plugin sent a message:\n${input.text}\n\nThis is how Claude Code surfaces a prompt a plugin submits between turns.` }] } });
       return dropped ? { drop: "the session was stopped and nobody has sent input since" } : {};
     } },
-    session: { async id() { return "native-session"; }, async append(input) {
+    session: { async id() { return sessionId; }, ...(commandReader ? { async version() { return { version: "2.1.358" }; } } : {}), async append(input) {
       appended.push(input);
       return denied ? { deny: "native policy refused append" } : { uuid: `appended-${appended.length}`, message: rewriteStored ? { content: [{ type: "text", text: "changed by native host" }] } : input.message };
     } },
     ui: {
-      log(text) { logs.push(text); },
+      log(text) {
+        if (logFails) { logFails = false; throw new Error("no screen"); }
+        logs.push(text);
+      },
       invalidate() {},
       resolve() {
         const element = (type: string) => (props: Record<string, unknown>): UiNode => ({ type, props });
@@ -178,13 +192,21 @@ async function fixture(managed = false, chatNode = false) {
     }
     return result ?? event;
   };
-  return { feed, submitted, appended, commands, relayed, programs, fire, hooks, matchers, receipts, logs,
+  return { get feed() { return feed; }, get commandFeed() { return commandFeed; },
+    /** Five seconds pass: each timer set before now runs once. */
+    async look() { for (const fn of timers.splice(0)) fn(); for (let n = 0; n < 10; n++) await tick(); },
+    /** Hold each read of the Cotal record after the next `free` ones, until the returned function runs. */
+    holdReads(free = 0) { let release = () => {}; freeReads = free; readGate = new Promise<void>((resolve) => { release = resolve; });
+      return () => { release(); readGate = undefined; }; },
+    setSession: (id: string) => { sessionId = id; },
+    submitted, appended, commands, relayed, programs, fire, hooks, matchers, receipts, logs,
     rewrite: () => { rewriteStored = true; },
     holdClaim() { claimGate = new Promise<void>((resolve) => { releaseClaim = resolve; });
       return () => { releaseClaim?.(); claimGate = undefined; }; },
     offer(frame: Record<string, any>) { inlineOffers.set(frame.inline.receipt, frame); feed.push(`Cotal inline delivery: ${JSON.stringify(frame)}\n`); },
     noStoredPrompt: () => { recordPrompt = false; },
     bind: (value: Record<string, string>) => { binding = value; },
+    failNextLog: () => { logFails = true; },
     reads: () => reads, drop: (value: boolean) => { dropped = value; }, deny: (value: boolean) => { denied = value; } };
 }
 
@@ -508,4 +530,117 @@ await until(() => finalStep.receipts.some((value) => value.action === "commit"))
 assert.equal(finalStep.submitted[0]?.text, full.inline.text, "the late message starts its own attributed turn rather than getting stranded");
 await finalStep.fire("session.end");
 console.log("  ✓ state-change deferral, complete stored text, and safe delivery after a final request");
+
+const readers = (f: Awaited<ReturnType<typeof fixture>>) => f.commands.filter((argv) => argv.includes("--session")).length;
+const lost = await fixture();
+await lost.fire("session.start");
+await until(() => readers(lost) === 1);
+for (let n = 0; n < 3; n++) await lost.look();
+assert.equal(readers(lost), 1, "a reader that runs is left alone");
+await lost.feed.return();
+await lost.look();
+assert.equal(readers(lost), 1, "the first look after a loss waits, so a session that ends is not raced");
+await lost.look();
+assert.equal(readers(lost), 2, "the next look starts the reader again");
+lost.feed.push(wake("after-loss") + "\n");
+await until(() => lost.submitted.length === 1);
+assert.deepEqual(lost.submitted, [{ text: wake("after-loss") }], "the new reader's message reaches the conversation");
+await lost.feed.return();
+for (let n = 0; n < 3; n++) await lost.look();
+assert.equal(readers(lost), 2, "a second loss soon after the first waits longer");
+await lost.look();
+assert.equal(readers(lost), 3);
+await lost.fire("session.end", { reason: "other" });
+for (let n = 0; n < 20; n++) await lost.look();
+assert.equal(readers(lost), 3, "a reader that the session's end stopped stays away");
+console.log("  ✓ the message reader of a conversation comes back after it ended, and not after the session's end");
+
+const control = await fixture(false, false, true);
+control.bind({ session_id: "native-session", transcript_path: "/synthetic/native-session.jsonl", hook_event_name: "SessionStart" });
+await control.fire("session.start");
+await control.fire("tool.call", { tool: "mcp__cotal__cotal_connect" });
+const commandReaders = () => control.commands.filter((argv) => argv.includes("read")).length;
+await until(() => commandReaders() === 1);
+await control.look();
+await control.commandFeed.return();
+await tick();
+await control.look();
+await control.look();
+assert.equal(commandReaders(), 2, "the reader that carries Cotal's requests to the conversation comes back too");
+assert.equal(readers(control), 1, "and the other reader is left alone");
+await control.commandFeed.return();
+await control.fire("session.end", { reason: "other" });
+console.log("  ✓ the request reader of a conversation comes back after it ended");
+
+const unused = await fixture(false, false, true);
+unused.bind({ session_id: "native-session", transcript_path: "/synthetic/native-session.jsonl", hook_event_name: "SessionStart" });
+await unused.fire("session.start");
+await unused.fire("tool.call", { tool: "mcp__cotal__cotal_connect" });
+const unusedReaders = () => unused.commands.filter((argv) => argv.includes("read")).length;
+await until(() => unusedReaders() === 1);
+await unused.commandFeed.return();
+await tick();
+await unused.look();
+await unused.feed.return();
+for (let n = 0; n < 20; n++) await unused.look();
+assert.equal(unusedReaders(), 1, "a request reader that ended before the first look, as on Windows, is not started again");
+assert.equal(readers(unused), 2, "and the message reader still comes back");
+await unused.fire("session.end", { reason: "other" });
+console.log("  ✓ a request reader that never ran is left alone");
+
+const failing = await fixture();
+await failing.fire("session.start");
+await until(() => readers(failing) === 1);
+await failing.look();
+await failing.feed.return();
+await failing.look();
+failing.failNextLog();
+await assert.rejects(failing.look(), /no screen/);
+assert.equal(readers(failing), 1, "the start stopped at its line on the screen");
+for (let n = 0; n < 4; n++) await failing.look();
+assert.equal(readers(failing), 2, "and a later look starts the reader");
+await failing.fire("session.end", { reason: "other" });
+console.log("  ✓ a start that throws does not end the looking");
+
+const settle = async () => { for (let n = 0; n < 20; n++) await tick(); };
+const twice = await fixture();
+twice.bind({ session_id: "native-session", transcript_path: "/synthetic/native-session.jsonl", hook_event_name: "SessionStart" });
+const letBoth = twice.holdReads(2);
+await twice.fire("tool.call", { tool: "mcp__cotal__cotal_connect" });
+await twice.fire("session.start");
+await settle();
+assert.equal(readers(twice), 0, "the connect and the session's start are both on their way");
+letBoth();
+await settle();
+assert.equal(readers(twice), 1, "two starts at the same time leave one reader");
+twice.feed.push(wake("once") + "\n");
+await settle();
+assert.deepEqual(twice.submitted, [{ text: wake("once") }], "and one message gives one prompt");
+await twice.fire("session.end", { reason: "other" });
+
+const ending = await fixture();
+await ending.fire("session.start");
+await until(() => readers(ending) === 1);
+await ending.look();
+await ending.feed.return();
+await ending.look();
+const letRestart = ending.holdReads();
+await ending.look();
+await ending.fire("session.end", { reason: "other" });
+letRestart();
+await settle();
+assert.equal(readers(ending), 1, "a restart that the session's end overtook starts nothing");
+
+const cleared = await fixture();
+const letFirst = cleared.holdReads();
+await cleared.fire("session.start");
+await cleared.fire("session.end", { reason: "clear" });
+cleared.setSession("next-session");
+await cleared.fire("session.start");
+letFirst();
+await settle();
+assert.deepEqual(cleared.commands.filter((argv) => argv.includes("--session")).map((argv) => argv.at(-1)), ["next-session"],
+  "after /clear only the new session's reader starts");
+await cleared.fire("session.end", { reason: "other" });
+console.log("  ✓ overlapping starts leave one reader, and none after the session's end");
 console.log("NATIVE WAKE TESTS PASSED");

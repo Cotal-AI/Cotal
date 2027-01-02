@@ -21,7 +21,7 @@ import {
 } from "@cotal-ai/core";
 import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
 import { checkEventStartup, EventStateConflictError } from "./event-startup.js";
-import { claimOnceHandoff } from "./once.js";
+import { claimOnceHandoff, markOnceHandoff } from "./once.js";
 import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
 import { invokeCheckedEndpoint } from "./checked-endpoint-call.js";
 import { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
@@ -1204,12 +1204,17 @@ export class MeshAgent extends EventEmitter {
   /** Take the permit to hand these turns to the harness, at the dispatch site, after every gate
    *  that can return without sending and right before the native send, with no await between. All
    *  or nothing for the once task among them: false means another caller holds it or its handoff
-   *  already ended, and the caller sends no once task. Run turns need no permit and are offered
+   *  already ended, and the caller sends no once task. One that an earlier process of this seat took,
+   *  or that cannot be marked, ends here and is reported. Run turns need no permit and are offered
    *  again as before. */
   claimTurns(goalIds: readonly string[]): boolean {
     // A once task settled since the caller's peek is still a once task: its handoff has ended, and
     // it takes no permit.
-    return claimOnceHandoff(this.onceUid(), goalIds.filter((id) => (this.activeTurns.get(id) ?? this.settledTurns.get(id))?.once !== undefined && !this.activeTurns.get(id)?.outlived));
+    const once = goalIds.filter((id) => (this.activeTurns.get(id) ?? this.settledTurns.get(id))?.once !== undefined && !this.activeTurns.get(id)?.outlived);
+    if (!claimOnceHandoff(this.onceUid(), once)) return false;
+    if (markOnceHandoff(this.options.onceMarks, this.onceUid(), once)) return true;
+    this.releaseTurns(once);
+    return false;
   }
 
   // ---- presence ------------------------------------------------------------
@@ -1480,6 +1485,7 @@ export class MeshAgent extends EventEmitter {
   endRunTurns(goalIds: readonly string[], failure?: string): void { return this.presence.endRunTurns(goalIds, failure); }
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }
   async setCondition(condition: PresenceCondition | null): Promise<void> { return this.presence.setCondition(condition); }
+  async clearCondition(source: string): Promise<void> { return this.presence.clearCondition(source); }
   async setCardMeta(changes: Readonly<Record<string, string | Readonly<Record<string, string>> | undefined>>): Promise<void> { return this.presence.setCardMeta(changes); }
   noteActivity(at?: number): void { return this.presence.noteActivity(at); }
   async setModel(model: string, variant?: string, provider?: string): Promise<void> { return this.presence.setModel(model, variant, provider); }

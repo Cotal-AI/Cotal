@@ -61,6 +61,8 @@ interface Options {
   version?: string
   /** The engine's own values `$.state.get({ plugin: 'engine', key })` answers. */
   engine?: Record<string, unknown>
+  /** What the event relay prints: the connector's reply, or nothing when none came. */
+  relayed?: () => string
   /** A hook keeps the conversation on a rewind, with this reason. */
   loadSkip?: string
 }
@@ -68,10 +70,11 @@ interface Options {
 // Stands in for Claude Code under the mod and for the seat server beyond its reader and helper.
 function seat(on: On, options: Options = {}) {
   const record = { reader: [] as string[][], helper: [] as string[][], runs: [] as string[][], aborts: [] as string[], stops: [] as string[], prompts: [] as unknown[], steps: [] as unknown[][],
-    rows: [] as unknown[], uuids: [] as unknown[], ends: 0, logs: [] as string[], loads: [] as unknown[] }
+    rows: [] as unknown[], uuids: [] as unknown[], ends: 0, logs: [] as string[], loads: [] as unknown[], told: [] as Frame[] }
   const lines: string[] = []
   const answers = new Map<string, (frame: Frame) => void>()
   let wake = () => {}
+  let readerEnds = false
   mock.env(on, options.env ?? { COTAL_NAME: 'seat-a' })
   on('fs.read', (_, e) => e.path.endsWith('/.mcp.json')
     ? { value: JSON.stringify({ mcpServers: { cotal: { command: options.node ?? 'node' } } }) }
@@ -113,14 +116,22 @@ function seat(on: On, options: Options = {}) {
     record.reader.push([...e.argv])
     if (options.readerFails) throw new Error('node is not on PATH')
     for (;;) {
+      if (readerEnds) {
+        readerEnds = false
+        throw new Error('the reader was killed')
+      }
       while (lines.length) yield { stream: 'stdout' as const, text: lines.shift()! }
       await new Promise<void>((resolve) => { wake = resolve })
     }
   })
   on('process.run', ($, e) => {
     if (e.argv.includes('--native')) return { value: { exitCode: 0, stdout: JSON.stringify({ session_id: options.nativeBinding }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-    record.helper.push([...e.argv])
     const frame = JSON.parse(e.init?.stdin ?? '{}') as Frame
+    if (e.argv[1]?.endsWith('/dist/hook.cjs')) {
+      record.told.push(frame)
+      return { value: { exitCode: 0, stdout: options.relayed?.() ?? '{}\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    record.helper.push([...e.argv])
     answers.get(String(frame.id))?.(frame)
     return { value: { exitCode: 0, stdout: 'ok\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -186,7 +197,11 @@ function seat(on: On, options: Options = {}) {
     lines.push(`${JSON.stringify({ ...request, id, route: ROUTE })}\n`)
     wake()
   })
-  return { ask, record }
+  const endReader = () => {
+    readerEnds = true
+    wake()
+  }
+  return { ask, record, endReader }
 }
 
 const start = ($: Engine) => $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
@@ -1288,4 +1303,201 @@ describe('reader and helper', () => {
       expect(record.helper).toEqual([['node', script, 'answer', ROUTE]])
     })
   }
+})
+
+describe('a lost command reader', () => {
+  const looks = async (clock: ReturnType<typeof mock.clock>, count: number) => {
+    for (let i = 0; i < count; i++) {
+      await clock.advance(5_000)
+      await clock.settle()
+    }
+  }
+  test('is started again at the second look that finds it gone, and serves', async ($, on) => {
+    const clock = mock.clock(on)
+    const { record, ask, endReader } = seat(on)
+    await start($)
+    await looks(clock, 3)
+    expect(record.reader).toHaveLength(1)
+    endReader()
+    await looks(clock, 1)
+    expect(record.reader).toHaveLength(1)
+    await looks(clock, 1)
+    expect(record.reader).toHaveLength(2)
+    expect(record.reader[1]).toEqual(record.reader[0])
+    expect(record.logs).toHaveLength(1)
+    expect((await ask({ op: 'list' })).op).toBe('list')
+    await looks(clock, 20)
+    expect(record.reader).toHaveLength(2)
+    expect(record.runs).toEqual([])
+  })
+  test('that cannot start is tried again after 20 s, 65 s and 5 min', async ($, on) => {
+    const clock = mock.clock(on)
+    const { record } = seat(on, { readerFails: true })
+    await start($)
+    await looks(clock, 2)
+    expect(record.reader).toHaveLength(2)
+    for (const [wait, starts] of [[4, 3], [13, 4], [61, 5]] as const) {
+      await looks(clock, wait - 1)
+      expect(record.reader).toHaveLength(starts - 1)
+      await looks(clock, 1)
+      expect(record.reader).toHaveLength(starts)
+    }
+  })
+})
+
+describe('a lost Cotal server', () => {
+  const engine = (state: string) => ({ servers: [{ name: 'docs', scope: 'user', state: 'failed' }, { name: 'cotal', scope: 'dynamic', state }] })
+  const RECONNECT = ['mcp', 'reconnect cotal']
+  // One look at the server every five seconds.
+  const looks = async (clock: ReturnType<typeof mock.clock>, count: number) => {
+    for (let i = 0; i < count; i++) {
+      await clock.advance(5_000)
+      await clock.settle()
+    }
+  }
+  const watched = async ($: Engine, on: On, first: string, more: Options = {}) => {
+    const clock = mock.clock(on)
+    const options: Options = { engine: engine(first), ...more }
+    const { record } = seat(on, options)
+    await start($)
+    await clock.settle()
+    await looks(clock, 1)
+    return { record, look: (count: number) => looks(clock, count), becomes: (state: string) => { options.engine!.servers = engine(state).servers }, lists: (servers: unknown) => { options.engine!.servers = servers } }
+  }
+  test('is connected again at the second look that finds it failed', async ($, on) => {
+    const { record, look, becomes } = await watched($, on, 'connected')
+    becomes('failed')
+    await look(1)
+    expect(record.runs).toEqual([])
+    await look(1)
+    expect(record.runs).toEqual([RECONNECT])
+    expect(record.logs).toHaveLength(1)
+    becomes('connected')
+    await look(20)
+    expect(record.runs).toEqual([RECONNECT])
+  })
+  test('that stays lost is tried again after 20 s, 65 s and 5 min', async ($, on) => {
+    const { record, look, becomes } = await watched($, on, 'connected')
+    becomes('failed')
+    await look(2)
+    for (const [wait, tries] of [[4, 2], [13, 3], [61, 4]] as const) {
+      await look(wait - 1)
+      expect(record.runs).toHaveLength(tries - 1)
+      await look(1)
+      expect(record.runs).toHaveLength(tries)
+    }
+  })
+  test('that ends again soon waits longer, and after five steady minutes it does not', async ($, on) => {
+    const { record, look, becomes } = await watched($, on, 'connected')
+    becomes('failed')
+    await look(2)
+    becomes('connected')
+    await look(59)
+    becomes('failed')
+    await look(3)
+    expect(record.runs).toHaveLength(1)
+    await look(1)
+    expect(record.runs).toHaveLength(2)
+    becomes('connected')
+    await look(60)
+    becomes('failed')
+    await look(2)
+    expect(record.runs).toHaveLength(3)
+  })
+  for (const state of ['disabled', 'needs-auth', 'pending']) {
+    test(`that reads ${state} is left as it is`, async ($, on) => {
+      const { record, look, becomes } = await watched($, on, 'connected')
+      becomes(state)
+      await look(20)
+      expect(record.runs).toEqual([])
+    })
+  }
+  test('that never connected is left as it is', async ($, on) => {
+    const { record, look } = await watched($, on, 'failed')
+    await look(20)
+    expect(record.runs).toEqual([])
+  })
+  const RETURNED = {
+    hook_event_name: 'SessionStart', source: 'resume', session_id: 'sdk-session', transcript_path: '/work/session.jsonl',
+    cwd: '/work', model: 'claude-opus-5-5', cotal_returned: true,
+  }
+  test('that comes back is told the session once', async ($, on) => {
+    const { record, look, becomes } = await watched($, on, 'connected', { messages: TRANSCRIPT })
+    await look(3)
+    expect(record.told).toEqual([])
+    becomes('failed')
+    await look(2)
+    becomes('connected')
+    await look(1)
+    expect(record.told).toEqual([RETURNED])
+    await look(20)
+    expect(record.told).toHaveLength(1)
+  })
+  test('that took no event is told again, and a session with no message yet starts new', async ($, on) => {
+    let reply = ''
+    const { record, look, becomes } = await watched($, on, 'connected', { relayed: () => reply })
+    becomes('failed')
+    await look(1)
+    becomes('connected')
+    await look(1)
+    expect(record.told).toHaveLength(1)
+    for (const [wait, told] of [[2, 2], [4, 3], [13, 4]] as const) {
+      await look(wait - 1)
+      expect(record.told).toHaveLength(told - 1)
+      if (told === 4) reply = '{}\n'
+      await look(1)
+      expect(record.told).toHaveLength(told)
+    }
+    await look(70)
+    expect(record.told).toHaveLength(4)
+    expect(record.told[0]).toEqual({ ...RETURNED, source: 'startup' })
+  })
+  test('that the list does not name for a while is neither told again nor connected again', async ($, on) => {
+    const { record, look, lists } = await watched($, on, 'connected', { messages: TRANSCRIPT })
+    for (const servers of [undefined, [], [{ name: 'docs', scope: 'user', state: 'connected' }]]) {
+      lists(servers)
+      await look(3)
+      lists(engine('connected').servers)
+      await look(3)
+    }
+    expect(record.told).toEqual([])
+    expect(record.runs).toEqual([])
+  })
+  test('that comes back during a turn is told after it, or in the next one', async ($, on) => {
+    const { record, look, becomes } = await watched($, on, 'connected', { messages: TRANSCRIPT })
+    const ends = (turnId: string) => $.turn.complete({ turnId, answer: 'done', durationMs: 5, isAborted: false, reason: 'answer' })
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    becomes('failed')
+    await look(2)
+    becomes('connected')
+    await look(3)
+    expect(record.told).toEqual([])
+    await ends('t1')
+    await look(1)
+    expect(record.told).toHaveLength(1)
+    await $.turn.start({ text: 'hi', turnId: 't2' })
+    becomes('failed')
+    await look(1)
+    becomes('connected')
+    await look(1)
+    await ends('t2')
+    await $.turn.start({ text: 'hi', turnId: 't3' })
+    expect(record.told).toHaveLength(1)
+    await look(1)
+    expect(record.told).toHaveLength(2)
+    await ends('t3')
+  })
+  test('of a session Cotal did not launch is left as it is', async ($, on) => {
+    // Nothing is on the clock here, and each step of it then takes a real second: two steps, not one per look.
+    const clock = mock.clock(on)
+    const options: Options = { env: {}, engine: engine('connected') }
+    const { record, endReader } = seat(on, options)
+    await start($)
+    await clock.advance(10_000)
+    options.engine!.servers = engine('failed').servers
+    endReader()
+    await clock.advance(100_000)
+    expect(record.runs).toEqual([])
+    expect(record.reader).toHaveLength(1)
+  })
 })

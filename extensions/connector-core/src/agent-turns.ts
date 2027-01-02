@@ -17,6 +17,7 @@ import {
   exitOnceSeat,
   onOnceHandoffTimeout,
   onceHandoffState,
+  onceMarked,
   sealOnceHandoff,
   stopOnceHandoffTimer,
 } from "./once.js";
@@ -439,6 +440,8 @@ export class AgentTurns {
         const once = t.once ? { spawner: onceSpawner(t.payload) } : undefined;
         const surfaced = once !== undefined && onceHandoffState(this.onceUid(), t.goalId) === "confirmed";
         this.activeTurns.set(t.goalId, { goalId: t.goalId, payload: t.payload, acceptedAt: t.acceptedAt, ...(t.deadlineAt !== undefined ? { deadlineAt: t.deadlineAt } : {}), ...(once ? { once } : {}), surfaced });
+        // An earlier process of this seat took it: the claim finds that mark, ends the handoff and reports it.
+        if (once !== undefined && !surfaced && onceMarked(this.options.onceMarks, this.onceUid(), t.goalId)) { this.claimTurns([t.goalId]); continue; }
         if (!surfaced) fresh += 1;
         if (once !== undefined && !surfaced && this.options.onceClaimBound) this.boundOnceClaim(t.goalId);
       }

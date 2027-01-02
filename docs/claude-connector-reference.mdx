@@ -1089,6 +1089,33 @@ server serves a command socket for its Claude Code process, in a private directo
 system temp directory. The mod starts a reader that connects to it and says hello with its
 connector version and Claude Code's version, and each answer goes back through a one-shot helper. Interactive sessions start the reader at startup. A noninteractive SDK conversation starts it when `cotal_connect` binds that native session. An unconnected one-shot run does not start it.
 
+In an interactive session that Cotal launched, the mod also keeps two processes running: this reader
+and the seat's own Cotal server. It looks every five seconds and starts one that ended again about ten
+seconds after the loss. While it stays away, the next tries come after 20 seconds, 1 minute and 5
+minutes, then every 30 minutes. Structured sessions have no command mod, so Windows seats don't have
+this. In a [session you start yourself](#personal-sessions) the plugin keeps its readers running the
+same way. On Windows only the one that brings messages runs there.
+
+The reader wakes an idle agent where Claude Code's channels are off. While it is gone such an agent
+shows the `claude-idle-wake` condition, which goes when the reader is back.
+
+Claude Code starts an MCP server whose process ended again only when one of its tools is called or
+someone uses `/mcp` at the seat, so an idle agent would stay off the mesh. On Claude Code 2.1.333 or
+later the mod runs its `/mcp reconnect cotal`. During a turn, Claude Code keeps that command until the
+turn ends. The conversation goes on, and the seat shows the command. A server that someone turned off
+in `/mcp` stays off.
+
+Claude Code names the session to its servers only when the session starts. The mod therefore tells a
+connector that came back which session it serves, so that the seat can sleep again and its turns are
+published again. A call of a Cotal tool can bring the connector back during a turn; that turn then
+ends first. This also holds after someone reconnected a failed server at the seat.
+
+A helper that was started for one task (`once`) gets that task at most once. The connector leaves a mark
+in the agent's private folder before it hands the task over. A connector that came back and finds the mark
+reports the task to the manager as not confirmed: the task ends as failed and the manager stops the
+agent, also when the work was done while the connector was away. A workflow's ordinary turn that was
+running when the connector ended can be given to the agent again, as after a restart.
+
 The list is Claude Code's own `/` list, without the entries it hides and the commands that do not
 run remotely. Claude does not say which entries are skills, and it runs a skill the same way as a
 command, so every entry has the target `command`. An entry carries Claude's argument hint as its

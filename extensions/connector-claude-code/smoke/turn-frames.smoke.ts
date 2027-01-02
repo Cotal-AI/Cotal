@@ -15,6 +15,8 @@
  *   5. A `Stop` that leaves work claude comes back for keeps the run turn open, and the agent is asked once whether
  *      the turn waits for it. Where that work ended during a turn about something else, the run turn stays open for
  *      one more, because claude brings the result back only after it.
+ *   6. The seat's own notice that nothing wakes it goes when its command reader is back, also during a turn, and
+ *      takes no condition away that another source reported since.
  *
  * No broker and no relay process: the shipped handle + onReply are driven directly with
  * synthesized frames over a scripted endpoint. Run: pnpm smoke:claude-turn-frames
@@ -26,6 +28,7 @@ import { join } from "node:path";
 import { MeshAgent } from "@cotal-ai/connector-core";
 import type { AgentConfig, HookEvent } from "@cotal-ai/connector-core";
 import { createClaudeHandle } from "../src/hooks.js";
+import { managedWake } from "../src/managed-wake.js";
 
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -290,7 +293,25 @@ console.log("5 — work that goes on after a Stop keeps the run turn open");
   rmSync(dir, { recursive: true, force: true });
 }
 
-const EXPECTED_CELLS = 42;
+console.log("6 — the notice that nothing wakes the seat goes with its command reader");
+{
+  let attached = false;
+  const feed = { readerStatus: () => ({ attached, awaiting: false }) } as NonNullable<ReturnType<Parameters<typeof managedWake>[3]>>;
+  const wake = managedWake(agent, process.pid, () => false, () => feed);
+  const report = async (there: boolean) => { attached = there; wake.report(); await tick(); };
+  await agent.setStatus("working", "a long command");
+  await report(false);
+  const shown = conditions.at(-1) as { source?: string } | null;
+  await report(true);
+  check("a reader that comes back during the turn takes the notice away at once", shown?.source === "claude-idle-wake" && conditions.at(-1) === null, { shown, now: conditions.at(-1) });
+  await report(false);
+  await agent.setCondition({ code: "approval", source: "permission_prompt" });
+  await report(true);
+  check("...and leaves a condition that came after the notice", (conditions.at(-1) as { code?: string } | null)?.code === "approval", conditions.slice(-3));
+  await agent.setCondition(null);
+}
+
+const EXPECTED_CELLS = 44;
 const ran = pass + fail;
 console.log(`\nturn-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
