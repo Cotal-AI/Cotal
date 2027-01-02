@@ -254,10 +254,11 @@ try {
   // The spawner: an issued agent credential holding `spawn`, the worker role and `list`, on the
   // class rail and pinned to PINNED, as an operator persona naming both entries would mint it.
   const sid = newIdentity(), suid = mintLifecycleUid();
+  // A credential must end by its generation's horizon. Its time starts only after a connection is made, so it is ten minutes shorter.
   const sIssued = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 3600), acceptedToken: mintAcceptedToken() };
   const spawnerEndpoints = lowerPersonaEndpoints([{ endpoint: ORDERS, commands: ["list"] }, { endpoint: ORDERS, commands: ["list"], instanceId: PINNED }]);
   const spawnerCreds = await withIssuerSession({ servers, space, auth, tls: false }, (s) =>
-    mintCreds(auth, sid, "agent", { lifecycleUid: suid, capabilities: ["spawn", "role:worker"], endpointCapabilities: spawnerEndpoints, expiresInSeconds: 3600, issued: sIssued, issuance: { mode: "issue", store: s.store, accepted: s.accepted, sources: [] } }));
+    mintCreds(auth, sid, "agent", { lifecycleUid: suid, capabilities: ["spawn", "role:worker"], endpointCapabilities: spawnerEndpoints, expiresInSeconds: 3000, issued: sIssued, issuance: { mode: "issue", store: s.store, accepted: s.accepted, sources: [] } }));
   const spawner = { owner: DEV_OWNER, actor: sid.id, uid: suid, generation: sIssued.generation } as IssuedCaller;
   const spawnerNc = await connectWith(spawnerCreds);
   const own = await call(spawnerNc, spawner, "list");
@@ -312,7 +313,7 @@ try {
   // the handler. The helper's renewal below reads the helper's record, never the spawner's grant.
   const sWider = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 3600), acceptedToken: mintAcceptedToken() };
   const widerSpawnerNc = await connectWith(await withIssuerSession({ servers, space, auth, tls: false }, (s) =>
-    mintCreds(auth, sid, "agent", { lifecycleUid: suid, capabilities: ["spawn", "role:worker"], endpointCapabilities: [{ endpoint: ORDERS, command: "list" }, { endpoint: ORDERS, command: "create" }], expiresInSeconds: 3600, issued: sWider, issuance: { mode: "issue", store: s.store, accepted: s.accepted, sources: [] } })));
+    mintCreds(auth, sid, "agent", { lifecycleUid: suid, capabilities: ["spawn", "role:worker"], endpointCapabilities: [{ endpoint: ORDERS, command: "list" }, { endpoint: ORDERS, command: "create" }], expiresInSeconds: 3000, issued: sWider, issuance: { mode: "issue", store: s.store, accepted: s.accepted, sources: [] } })));
   const gainedCreate = await call(widerSpawnerNc, { ...spawner, generation: sWider.generation } as IssuedCaller, "create");
   check("the spawner is issued again with create, and its own create call reaches the handler",
     gainedCreate.ok === true && received.some((r) => r.command === "create" && r.actor === sid.id), gainedCreate);
