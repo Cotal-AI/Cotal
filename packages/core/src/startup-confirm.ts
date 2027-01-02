@@ -69,7 +69,7 @@ export class StartupConfirmSequence {
       if (!normalized) throw new Error("invalid startup ready text");
       return normalized;
     });
-    if (!Array.isArray(blockers) || blockers.length > 8) throw new Error("invalid startup blockers");
+    if (!Array.isArray(blockers) || blockers.length > 16) throw new Error("invalid startup blockers");
     this.#blockers = blockers.map((blocker) => {
       if (!blocker || typeof blocker.prompt !== "string" || blocker.prompt.length > 1024
         || typeof blocker.reason !== "string" || !blocker.reason.trim() || blocker.reason.length > 1024) throw new Error("invalid startup blocker");
