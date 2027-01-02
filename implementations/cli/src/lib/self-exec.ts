@@ -75,7 +75,10 @@ export function selfArgv(): string[] {
 export const DAEMON_NODE_FLAGS: readonly string[] = ["--max-semi-space-size=1"];
 
 /** Choose an alias that can follow an upgrade without binding persistent launchers to a shell's PATH. */
-function durableNode(node: string, installedAliases: boolean): string {
+function durableNode(running: string, installedAliases: boolean): string {
+  let node = running;
+  // A macOS service on Homebrew's Node runs under its fixed path, where the aliases below are found by the file behind it.
+  if (installedAliases && process.platform === "darwin") try { node = realpathSync(running); } catch { /* A Node that is gone has no alias. */ }
   const matches = (path: string): boolean => {
     try { return resolveOnPath(path) !== undefined && realpathSync(path) === node; }
     catch { return false; }

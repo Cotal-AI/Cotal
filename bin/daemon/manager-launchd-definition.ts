@@ -32,10 +32,10 @@ export function managerLaunchdArgv(node: string, args: string[], root: string, l
       !flags.every(flag => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(flag))) {
     throw new Error("The hosted Manager LaunchAgent needs an absolute, durable Node execution vector");
   }
-  // A retained runtime pins Node beside its runtime directory. Only the verified checkout entry this
+  // A retained launcher stands beside its runtime directory. Only the verified checkout entry this
   // process runs from takes the bootstrap its own package built beside it.
   const checkout = linkedCheckoutEntry() === entry;
-  const bootstrap = checkout ? checkoutBootstrap(entry) : join(dirname(node), "runtime", "dist", "daemon", "manager-launchd-entry.js");
+  const bootstrap = checkout ? checkoutBootstrap(entry) : join(dirname(entry), "runtime", "dist", "daemon", "manager-launchd-entry.js");
   if (!lstatSync(bootstrap, { throwIfNoEntry: false })?.isFile()) throw new Error("The retained hosted Manager LaunchAgent entry is missing");
   return [node, ...flags, bootstrap, root, entry, ...args.slice(command), "--supervised-launchd-manager", label];
 }
@@ -90,12 +90,14 @@ export async function managerLaunchctl(args: string[], timeout = 8000): Promise<
 const readLaunchctl = promisify(execFile);
 
 /** Require a completed run as well as an idle state: a job with no PID may still be starting. */
-function didExit(print: string): boolean {
+export function didExit(print: string): boolean {
   // launchctl print is diagnostic output: an unrecognized format must leave the job in place.
   return /^\tstate = not running\r?$/m.test(print)
     && /^\truns = [1-9]\d*\r?$/m.test(print)
     && !/^\tpid = /m.test(print)
-    && (/^\tlast exit code = -?\d+\r?$/m.test(print) || /^\tlast terminating signal = (?:[^\r\n]+: )?[1-9]\d*\r?$/m.test(print));
+    && (/^\tlast exit code = -?\d+\r?$/m.test(print) || /^\tlast terminating signal = (?:[^\r\n]+: )?[1-9]\d*\r?$/m.test(print)
+      // A program that the system refuses to load, for example because a library is missing, has neither an exit code nor a signal.
+      || /^\tlast exit reason = OS_REASON_[A-Z]+\r?$/m.test(print));
 }
 
 /** The dictionary and protected source authenticate the job before its print output is used. */

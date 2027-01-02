@@ -1,7 +1,9 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { CommandFailure } from "@cotal-ai/workspace/local-observation";
+import { startLineNode } from "./homebrew-node.js";
 import type { ServiceMechanism, UnitReceipt } from "./install.js";
+export { startLineNode };
 
 const decode = (value: string) => value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
 
@@ -38,7 +40,9 @@ export function recordedSourceIdentity(receipt: UnitReceipt, mechanism: ServiceM
     }
   }
   const canonical = (path: string) => { try { return realpathSync(path); } catch { return path; } };
-  return { same: canonical(installed.executable) === canonical(current.executable!) && canonical(installed.entry) === canonical(current.entry), installed: `${installed.executable} ${installed.entry}`, installedEntry: installed.entry, current: `${current.executable} ${current.entry}` };
+  // Every version that Homebrew puts behind one fixed path is the same Node.js installation.
+  const program = (path: string) => startLineNode(canonical(path));
+  return { same: program(installed.executable) === program(current.executable!) && canonical(installed.entry) === canonical(current.entry), installed: `${installed.executable} ${installed.entry}`, installedEntry: installed.entry, current: `${current.executable} ${current.entry}` };
 }
 
 /** Read the program coordinates from the already-verified snapshot of a native service source. */

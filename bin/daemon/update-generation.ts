@@ -5,8 +5,9 @@ import { CommandFailure, findMesh, homeCotalDir } from "@cotal-ai/workspace";
 import { BROKER_PROBE_MS, brokerUnavailable } from "./broker-reachability.js";
 import { openVerified, queryDaemon } from "./client.js";
 import { daemonPaths, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
-import { installedDaemonIdentity, linuxMissingProgram, reconcileMissingShellRuntime, requestInstalledDaemon, unitReceiptFile } from "./install.js";
+import { installedDaemonIdentity, linuxMissingProgram, reconcileMissingShellRuntime, requestInstalledDaemon, restartInstalled, unitReceiptFile } from "./install.js";
 import { daemonManagerIntentFile } from "./manager.js";
+import { findManagerUnit } from "./manager-unit.js";
 import { foreignDaemonUpdateReport } from "./guidance.js";
 import type { DaemonStatus, HostedManager } from "./protocol.js";
 
@@ -43,6 +44,15 @@ export function isDaemonStatusInterrupted(error: unknown): boolean {
     ["daemon closed the connection without a reply", "timed out waiting for the daemon's reply"].includes(error.message) ||
     ["ECONNRESET", "EPIPE"].includes((error as NodeJS.ErrnoException).code ?? "") || error.message.startsWith("timed out connecting to ")
   );
+}
+
+/** Whether the running service waits only for agent hosts that ended before they reported. Then no agent host runs at all. A host has ended when launchd
+ *  confirms it, or when there is no record of a launch: the record is written before launchd is asked to start anything. */
+export async function onlyUnstartedHosts(managers: readonly HostedManager[], ended: (space: string) => Promise<boolean>): Promise<boolean> {
+  const unconfirmed = managers.filter(row => row.unitUnconfirmedSince !== undefined);
+  if (!unconfirmed.length || managers.some(row => row.pid !== undefined || row.unitUnconfirmedSince === undefined && row.state !== "stopped" && row.state !== "refused")) return false;
+  for (const { space } of unconfirmed) if (!await ended(space).catch(() => false)) return false;
+  return true;
 }
 
 function needsBrokerConfirmation(manager: HostedManager): boolean {
@@ -217,6 +227,13 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
           throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `daemon worker ${version} ${generation.waiting}; last reported Cotal version ${reply.result.version}; recovery is unconfirmed`);
         }
         waiting = `daemon PID ${reply.result.pid} still runs Cotal ${reply.result.version}${reply.result.generation ? ` (${reply.result.generation.waiting})` : ""}`;
+        // An older version can't tell on a Mac that such a host has ended, and never lets the new version take over.
+        if (process.platform === "darwin" && !restartRequested && generation?.installed === version &&
+            await onlyUnstartedHosts(reply.result.managers ?? [], async space => await findManagerUnit(homeCotalDir(), space, paths, false) === undefined)) {
+          restartRequested = true;
+          await restartInstalled(paths, undefined, false, version);
+          continue;
+        }
         const evidence = reply.result.update?.restartEvidence;
         if (probe.restartPrepared && !restartRequested && evidence?.prepared && evidence.managers.every(row => row.fenced && row.seats === 0)) {
           // The updater already verified this installed entry. Do not wait for the old daemon

@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { homedir } from "node:os";
-import { installationRoot, recordedSourceIdentity, recordedSourceMarked } from "./install-identity.js";
+import { installationRoot, recordedSourceIdentity, recordedSourceMarked, startLineNode } from "./install-identity.js";
 import { nativeRun } from "./install-native-run.js";
 import { assertLinuxRecordedUnit, enableLingerCommand, invokingUser, lingerEnabled, lingerRepair, linuxAutostartUnverified, loginctl, readLinger } from "./install-linux-autostart.js";
 export { linuxAutostartUnverified, linuxAutostartWarning } from "./install-linux-autostart.js";
@@ -120,11 +120,11 @@ export function renderDaemonUnit(unitDirectory: string, daemonHome: string | und
   return { unit, unitPath: join(unitDirectory, unit), bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
-/** The command every mechanism runs: `daemonArgv()` (the durable Node binary, the daemon heap flags
+/** The command every mechanism runs: `daemonArgv()` (the durable Node binary or Homebrew's fixed path to it, the daemon heap flags
  *  and this CLI's own entry), then `daemon serve` and the explicit daemon home. */
 export function daemonServeArgv(daemonHome: string | undefined, serviceNode?: string): string[] {
   const cli = daemonArgv();
-  if (serviceNode) cli[0] = serviceNode;
+  cli[0] = serviceNode ?? startLineNode(cli[0]!);
   const entry = cli.at(-1);
   if (cli.length < 2 || entry === undefined) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs this CLI's durable Node and entry paths; a transient loader was not pinned");
   if (!isAbsolute(cli[0]!) || !isAbsolute(entry)) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs absolute Node and entry paths");
