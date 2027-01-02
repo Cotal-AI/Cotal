@@ -119,7 +119,10 @@ try {
   const again = await run(["up", "--detach", "--no-manager", "--space", space, "--server", server]);
   ok("a plain up with no flag exits 0", again.status === 0, again.out.slice(-1500));
   ok("…and renders the full resolver again", resolverLine() === fullLine, resolverLine());
-  ok("…and the restarted broker stores the space account's claim again", await storedClaim(account!.account.pub) === account!.account.jwt);
+  // The start signs the account again, because it lists the credentials of the run before as ended.
+  const signedAgain = loadSpaceAccountAuth(authDir(root), space);
+  ok("…for the same space account", signedAgain?.account.pub === account!.account.pub);
+  ok("…and the restarted broker stores the space account's claim again", await storedClaim(account!.account.pub) === signedAgain!.account.jwt);
   ok("…and the record is unchanged", recordedResolver() === "full", recordedResolver());
 
   console.log("\n4) down, then up --account-resolver memory takes the root back to MEMORY");

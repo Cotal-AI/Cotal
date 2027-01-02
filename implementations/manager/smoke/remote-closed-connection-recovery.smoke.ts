@@ -166,7 +166,7 @@ try {
   // Only session-ledger recovery is native here. Serve replacement is a transport seam,
   // not an authorization or dispatch test. Native serve continuity has its own live suite.
   m.servePlane.syncClassSpawn = () => {};
-  m.servePlane.serviceServe = { nc: { flush: async () => {}, close: async () => {} } as never, identity: held.serve, grant: { epoch: 7 }, creds: initial.serve };
+  m.servePlane.serviceServe = { nc: { flush: async () => {}, close: async () => {}, isClosed: () => false } as never, identity: held.serve, grant: { epoch: 7 }, creds: initial.serve };
   Object.assign(m.servePlane.serviceServe, { handle: { stop: async () => {} } });
   m.dialServeConnection = async (_state, readCreds) => {
     const nc = await m.dial({ authenticator: (nonce?: string) => credsAuthenticator(new TextEncoder().encode(readCreds()))(nonce), maxReconnectAttempts: -1 });

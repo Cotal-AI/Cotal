@@ -188,6 +188,7 @@ function seat(eventsOn = false, replacement?: FakeClient) {
     releaseTurns: () => {},
     commitSurfacedTurns: () => {},
     unsurfaceTurns: () => {},
+    shownTurns: () => [],
     setStatus: async (...write: unknown[]) => { statuses.push(write); },
     noteActivity: () => {},
   } as unknown as MeshAgent;
@@ -988,7 +989,7 @@ for (const finishes of [true, false]) {
   await tick(50);
   if (finishes) {
     check("a turn that finishes while the seat stops has answered its message", s.waiting().length === 0, s.waiting());
-    check("and ends as done", JSON.stringify(s.statuses.at(-1)) === JSON.stringify(["idle"]), s.statuses);
+    check("and ends as done, with no turn kept open", JSON.stringify(s.statuses.at(-1)) === JSON.stringify(["idle", undefined, undefined, undefined]), s.statuses);
   } else {
     check("a turn whose connection closes while the seat stops leaves its message", s.waiting().join() === "runs while the seat stops", s.waiting());
     check("and says that it failed", JSON.stringify(s.statuses.at(-1)) === JSON.stringify(["waiting", undefined, "The turn failed."]), s.statuses);
