@@ -23,9 +23,12 @@ serves at a time: a whole number from 1. One call carries one limit, and the sam
 each of them. The reply is `{maxAgents, occupied, seatCap, maxSessions}`. An earlier contract rejects
 both fields.
 
-A lower `maxSessions` ends no session. The Manager saves the ceiling together with the number its start
-named. A later start that names no number, or the same one, serves the saved ceiling. A start that
-names another number serves that and saves it.
+Applying a lower limit ends no seat and no session, with or without a viewer. How a full Manager ends a
+session that has lost its viewer is unchanged.
+
+The Manager saves the session ceiling together with the number its start named. A later start that
+names no number, or the same one, serves the saved ceiling. A start that names another number serves
+that and saves it.
 
 ## Inspecting a managed name [#inspecting-a-managed-name]
 
