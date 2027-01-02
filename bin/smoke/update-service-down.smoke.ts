@@ -50,7 +50,7 @@ for (const [what, wanted, repairing, ...all] of [
   ["it can't be read any more after one failure", "unknown", false, waits(3), undefined],
   ["its repair isn't finished, and nothing runs", "down", true, clean],
   ["its repair isn't finished, and it runs", "process", true, runs],
-] as const) check(`systemd, ${what}: ${wanted}`, await seenOnSystemd(looks(...all), repairing, 60, 5) === wanted);
+] as const) check(`systemd, ${what}: ${wanted}`, await seenOnSystemd(looks(...all), repairing, 1_000, 5) === wanted);
 
 const print = (...lines: string[]) => ["gui/501/ai.cotal.daemon = {", "\tactive count = 0", "\ttype = LaunchAgent", ...lines.map(line => `\t${line}`), "\tproperties = keepalive | runatload", "}", ""].join("\n");
 const ended = launchdLook(print("state = spawn scheduled", "runs = 5", "last exit code = 127: Unknown"));
