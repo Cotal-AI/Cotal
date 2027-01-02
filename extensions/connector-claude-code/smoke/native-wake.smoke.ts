@@ -86,6 +86,7 @@ async function fixture(managed = false, chatNode = false, commandReader = false)
   let feed = new Feed();
   let commandFeed = new Feed();
   const timers: Array<() => void> = [];
+  let sessionId = "native-session", freeReads = 0, readGate: Promise<void> | undefined;
   const submitted: Array<{ text: string; asUser?: boolean }> = [];
   const appended: Array<{ message: { type: string; content: Array<{ type: string; text: string }> } }> = [];
   const commands: string[][] = [];
@@ -121,6 +122,7 @@ async function fixture(managed = false, chatNode = false, commandReader = false)
     env: { async get(name) { return managed && name === "COTAL_NAME" ? "managed-seat" : undefined; } },
     fs: { async read(path) {
       if (path === "/cotal-plugin/.mcp.json") return JSON.stringify({ mcpServers: { cotal: { command: "/node" } } });
+      if (freeReads > 0) freeReads--; else await readGate;
       reads++;
       assert.equal(path, "/cotal-plugin/dist/cli.json");
       return JSON.stringify({ argv: ["/node", "/cotal"], ...(chatNode ? { node: "/chat-node" } : {}) });
@@ -151,7 +153,7 @@ async function fixture(managed = false, chatNode = false, commandReader = false)
         origin: { kind: "plugin", name: "cotal" }, message: { content: [{ type: "text", text: `The cotal plugin sent a message:\n${input.text}\n\nThis is how Claude Code surfaces a prompt a plugin submits between turns.` }] } });
       return dropped ? { drop: "the session was stopped and nobody has sent input since" } : {};
     } },
-    session: { async id() { return "native-session"; }, ...(commandReader ? { async version() { return { version: "2.1.358" }; } } : {}), async append(input) {
+    session: { async id() { return sessionId; }, ...(commandReader ? { async version() { return { version: "2.1.358" }; } } : {}), async append(input) {
       appended.push(input);
       return denied ? { deny: "native policy refused append" } : { uuid: `appended-${appended.length}`, message: rewriteStored ? { content: [{ type: "text", text: "changed by native host" }] } : input.message };
     } },
@@ -193,6 +195,10 @@ async function fixture(managed = false, chatNode = false, commandReader = false)
   return { get feed() { return feed; }, get commandFeed() { return commandFeed; },
     /** Five seconds pass: each timer set before now runs once. */
     async look() { for (const fn of timers.splice(0)) fn(); for (let n = 0; n < 10; n++) await tick(); },
+    /** Hold each read of the Cotal record after the next `free` ones, until the returned function runs. */
+    holdReads(free = 0) { let release = () => {}; freeReads = free; readGate = new Promise<void>((resolve) => { release = resolve; });
+      return () => { release(); readGate = undefined; }; },
+    setSession: (id: string) => { sessionId = id; },
     submitted, appended, commands, relayed, programs, fire, hooks, matchers, receipts, logs,
     rewrite: () => { rewriteStored = true; },
     holdClaim() { claimGate = new Promise<void>((resolve) => { releaseClaim = resolve; });
@@ -595,4 +601,46 @@ for (let n = 0; n < 4; n++) await failing.look();
 assert.equal(readers(failing), 2, "and a later look starts the reader");
 await failing.fire("session.end", { reason: "other" });
 console.log("  ✓ a start that throws does not end the looking");
+
+const settle = async () => { for (let n = 0; n < 20; n++) await tick(); };
+const twice = await fixture();
+twice.bind({ session_id: "native-session", transcript_path: "/synthetic/native-session.jsonl", hook_event_name: "SessionStart" });
+const letBoth = twice.holdReads(2);
+await twice.fire("tool.call", { tool: "mcp__cotal__cotal_connect" });
+await twice.fire("session.start");
+await settle();
+assert.equal(readers(twice), 0, "the connect and the session's start are both on their way");
+letBoth();
+await settle();
+assert.equal(readers(twice), 1, "two starts at the same time leave one reader");
+twice.feed.push(wake("once") + "\n");
+await settle();
+assert.deepEqual(twice.submitted, [{ text: wake("once") }], "and one message gives one prompt");
+await twice.fire("session.end", { reason: "other" });
+
+const ending = await fixture();
+await ending.fire("session.start");
+await until(() => readers(ending) === 1);
+await ending.look();
+await ending.feed.return();
+await ending.look();
+const letRestart = ending.holdReads();
+await ending.look();
+await ending.fire("session.end", { reason: "other" });
+letRestart();
+await settle();
+assert.equal(readers(ending), 1, "a restart that the session's end overtook starts nothing");
+
+const cleared = await fixture();
+const letFirst = cleared.holdReads();
+await cleared.fire("session.start");
+await cleared.fire("session.end", { reason: "clear" });
+cleared.setSession("next-session");
+await cleared.fire("session.start");
+letFirst();
+await settle();
+assert.deepEqual(cleared.commands.filter((argv) => argv.includes("--session")).map((argv) => argv.at(-1)), ["next-session"],
+  "after /clear only the new session's reader starts");
+await cleared.fire("session.end", { reason: "other" });
+console.log("  ✓ overlapping starts leave one reader, and none after the session's end");
 console.log("NATIVE WAKE TESTS PASSED");

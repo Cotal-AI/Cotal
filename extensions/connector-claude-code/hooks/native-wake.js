@@ -29,6 +29,9 @@ let reader;
 let readerSession;
 // The reader ended and nothing here ended it, so this conversation still needs one.
 let readerLost = false;
+// Raised by each start and each stop of the reader. A start that waited finds out by it that a later
+// start or stop has decided since, and leaves the reader to that one.
+let readerTurn = 0;
 let keeping = false;
 let nativeBinding;
 
@@ -189,11 +192,16 @@ async function submit($, inTurn = false) {
 }
 
 // The reader is forgotten before it is ended, so that `listen` does not take its end for a loss.
-async function stopReader() {
+async function endReader() {
   const last = reader;
   reader = undefined;
   readerSession = undefined;
   await last?.return();
+}
+
+function stopReader() {
+  readerTurn += 1;
+  return endReader();
 }
 
 // Without its readers the conversation is not told about a message, and its person cannot send it
@@ -212,6 +220,7 @@ function keepReaders($) {
 }
 
 async function listen($) {
+  const turn = ++readerTurn;
   let mine;
   try {
     // Managed sessions already own a native channel and do not carry this CLI record.
@@ -222,8 +231,9 @@ async function listen($) {
       throw new Error('missing Cotal CLI record');
     }
     const session = await $.session.id();
-    if (reader && readerSession === session) return;
-    await stopReader();
+    if (turn !== readerTurn || (reader && readerSession === session)) return;
+    await endReader();
+    if (turn !== readerTurn) return;
     readerSession = session;
     mine = reader = $.process.spawn({ argv: [record.node ?? record.argv[0], root + '/dist/monitor.cjs', '--native', '--session', session] });
     readerLost = false;
