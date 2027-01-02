@@ -379,8 +379,8 @@ export interface WakeOutcome {
   readonly asleep: readonly { readonly name: string; readonly reason: string }[];
   /** Agents the Manager does not list any more. */
   readonly gone: readonly string[];
-  /** Agents that stay in the record because a stop came before they were asked. */
-  readonly unasked?: readonly string[];
+  /** Agents that stay in the record because a stop came before they were awake. */
+  readonly kept?: readonly string[];
 }
 
 /** Wake the agents an update put to sleep, and no other. One that does not wake holds up none of the others and
@@ -390,8 +390,8 @@ export async function wakeRested(host: RestHost, deps: WakeDeps): Promise<WakeOu
   const awake: string[] = [], gone: string[] = [], asleep: { name: string; reason: string }[] = [];
   if (!left) return { awake, asleep, gone };
   const outcome = (): WakeOutcome => {
-    const unasked = deps.stopped?.() ? left!.agents.flatMap(({ name }) => asleep.some((refused) => refused.name === name) ? [] : [name]) : [];
-    return { awake, asleep, gone, ...(unasked.length > 0 ? { unasked } : {}) };
+    const kept = deps.stopped?.() ? left!.agents.flatMap(({ name }) => asleep.some((refused) => refused.name === name) ? [] : [name]) : [];
+    return { awake, asleep, gone, ...(kept.length > 0 ? { kept } : {}) };
   };
   const drop = (agent: RestingAgent): void => { left = { ...left!, agents: left!.agents.filter((other) => other !== agent) }; saveRestRecord(host, left); };
   const rows = async (): Promise<Map<string, unknown> | undefined> => {
@@ -417,7 +417,8 @@ export async function wakeRested(host: RestHost, deps: WakeDeps): Promise<WakeOu
     if (deps.stopped?.()) return;
     const reply = await asked(deps, "wake", { name }, WAKE_MS);
     if (reply.ok || (await rows())?.get(lifecycleUid) === "running") { awake.push(name); return drop(agent); }
-    asleep.push({ name, reason: refusal(name, reply) });
+    // A stop ends the host, and with it the answer to a wake that was already sent.
+    if (!deps.stopped?.()) asleep.push({ name, reason: refusal(name, reply) });
   };
   for (const round of [...new Set(agents.map((agent) => agent.round))].sort((a, b) => b - a)) {
     const waiting = agents.filter((agent) => agent.round === round);
@@ -427,11 +428,11 @@ export async function wakeRested(host: RestHost, deps: WakeDeps): Promise<WakeOu
 }
 
 /** What a person reads once the agents were woken. */
-export function wokenLines(space: string, { awake, asleep, gone, unasked = [] }: WakeOutcome, by?: RestRecord["by"]): string[] {
+export function wokenLines(space: string, { awake, asleep, gone, kept = [] }: WakeOutcome, by?: RestRecord["by"]): string[] {
   return [
     ...(awake.length > 0 ? [`Awake again in the space ${space}, each in its conversation: ${named(awake)}.`] : []),
     ...(gone.length > 0 ? [`The agent host for ${space} no longer lists ${named(gone)}, which the ${by ?? "update"} had put to sleep.`] : []),
-    ...(unasked.length > 0 ? [`Not woken, because a stop was requested: ${named(unasked)}. The next \`cotal up\` wakes ${unasked.length > 1 ? "them" : "it"}.`] : []),
+    ...(kept.length > 0 ? [`Not woken, because a stop was requested: ${named(kept)}. The next \`cotal up\` wakes ${kept.length > 1 ? "them" : "it"}.`] : []),
     ...asleep.flatMap(({ name, reason }) => [`Still asleep: ${reason}`, `    cotal wake ${shellPath(name)} --space ${shellPath(space)}`]),
   ];
 }
