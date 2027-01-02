@@ -89,6 +89,39 @@ You can also set `agent: codex`, `model:` and `variant:` in an [agent file](agen
 Each launch is checked against the catalog: a reasoning effort or mode that the model's row does not list is refused before launch.
 See [Launch agents from the CLI](launch-agents.mdx) for persona selection and terminal controls.
 
+## Use your own model provider
+
+A managed agent doesn't read your `~/.codex/config.toml`, so a model provider you set there has no effect on it. Set the provider in the agent file:
+
+```markdown
+---
+name: reviewer
+role: review
+agent: codex
+launchOptions:
+  model: '"my-model"'
+  model_provider: '"mine"'
+  model_providers: '{ mine = { name = "Mine", base_url = "https://models.example.com/v1", wire_api = "responses", env_key = "MY_PROVIDER_KEY" } }'
+---
+You review changes and report findings.
+```
+
+Each value is the text you would write after the `=` in `config.toml`, so a string keeps its own double quotes. Put the model under `launchOptions`. The `model:` field and `--model` take only models that `cotal models --harness codex` lists.
+
+An agent gets the variable that `env_key` names only when `spawn.env` lists it. Add the name to your [config file](config-reference.mdx), `~/.config/cotal/config.json` on Linux and macOS. Keep the file's other entries and add this one beside them:
+
+```json
+"spawn": { "env": ["MY_PROVIDER_KEY"] }
+```
+
+Then set the variable in the shell that runs `cotal up`. On a computer that runs Cotal's background service, set it [where that service gets its environment](config-reference.mdx#launcher-variables).
+
+If you saved the provider's key with `codex login --with-api-key`, write `requires_openai_auth = true` instead of `env_key`. The agent then uses the saved key, and you need no `spawn.env` entry.
+
+In a folder that came with its own `.cotal`, such as a cloned repository, run [`cotal trust`](config-reference.mdx#trusted-project-folders) first. Without it the launch refuses these options.
+
+An agent can join the space and still have a wrong provider. Send it a message and check that it answers.
+
 ## Set sandbox limits
 
 The sandbox limits what commands can do without extra approval. Approval settings tell Codex when to ask. Review both before you launch an agent that will take messages from peers.
