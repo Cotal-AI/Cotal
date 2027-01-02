@@ -755,12 +755,35 @@ function guardExecutionStart(root: string, selected: { root: string; entry: stri
   }
 }
 
-/** The owner has answered: this generation starts, and its record never counts again. */
+/** Another process already serves this home, which says nothing about this generation. The start is recorded like a clean
+ *  exit, because the installed start file can be of an older release, and every one of them leaves a clean exit uncounted. */
+export function dismissExecutionStart(root: string): void {
+  const path = startRecordPath(realpathSync.native(root)), record = readStartRecord(path);
+  if (record && record.pid === process.pid && record.state === "started") writeJsonPrivately(path, { ...record, state: "exited", code: 0 });
+}
+
+/** The retained generation whose files this process runs, told by where they lie. */
+function ownGeneration(installed: string): { id: string; version: string } | undefined {
+  const root = realpathSync.native(resolve(dirname(fileURLToPath(import.meta.url)), "..")), container = dirname(root), id = basename(container);
+  if (dirname(container) !== executionStore(installed) || !ID.test(id)) return undefined;
+  return { id, version: object(JSON.parse(readFileSync(join(root, "package.json"), "utf8"))).version as string };
+}
+
+/** The owner has answered: this generation starts, and its record never counts again. Two Windows accounts can share one
+ *  npm folder and with it one record. When the other account's start has written over it, this process still confirms the
+ *  generation it runs, and leaves that record alone. */
 export function confirmExecutionStart(root: string): void {
   if (COUNTED_PLATFORMS.indexOf(process.platform) < 0) return;
   const installed = realpathSync.native(root), path = startRecordPath(installed), record = readStartRecord(path);
-  if (!record || record.pid !== process.pid || record.state === "confirmed") return;
-  writeJsonPrivately(confirmedPath(installed, record.generation), { v: 1, generation: record.generation, version: record.version, at: new Date().toISOString() });
+  if (!record) return;
+  const confirm = (id: string, version: string): void => writeJsonPrivately(confirmedPath(installed, id), { v: 1, generation: id, version, at: new Date().toISOString() });
+  if (record.pid !== process.pid) {
+    const own = nativeOwnerStart() ? ownGeneration(installed) : undefined;
+    if (own && !generationConfirmed(installed, own.id)) confirm(own.id, own.version);
+    return;
+  }
+  if (record.state === "confirmed") return;
+  confirm(record.generation, record.version);
   writeJsonPrivately(path, { ...record, state: "confirmed", failed: 0 });
 }
 

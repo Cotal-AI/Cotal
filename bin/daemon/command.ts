@@ -36,7 +36,7 @@ import { serveDaemon } from "./server.js";
 import { waitForLockHolder } from "./lock-wait.js";
 import { CHOOSE_ACCOUNT, loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
-import { confirmStart, watchStartExit } from "./start-confirmation.js";
+import { confirmStart, dismissStart, watchStartExit } from "./start-confirmation.js";
 import { holdStopRequests } from "./stop-requests.js";
 import { holdUpdateForRetainStop } from "./retain-admission.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation, runningHeldSentence } from "./held-display.js";
@@ -935,6 +935,7 @@ async function serveWorkerOwner(running: Awaited<ReturnType<typeof serveDaemon>>
 
 /** What a refused serve ends with. A native service also says it in its log. */
 async function refusedStart(e: unknown, paths: DaemonPaths, home: string | undefined, nativeLinux: boolean): Promise<unknown> {
+  if (e instanceof EndpointRefusal && (e.code === "LOCK_HELD" || e.code === "ALREADY_RUNNING")) dismissStart();
   if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") {
     process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
     if (e instanceof EndpointRefusal && e.startupReason) process.stderr.write(`daemon startup refusal code: ${e.startupReason}\n`);

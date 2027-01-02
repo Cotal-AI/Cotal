@@ -1078,8 +1078,10 @@ started, told the service manager it is ready, and answered one status request. 
 unconfirmed release exits with an error three times in a row, the next start runs the version it
 replaced, once. Windows starts the service again once a minute, so there it takes about four minutes. The daemon records the update as failed, with the version that did not start and the
 reason, in `cotal daemon status` under Updates. A start that the service manager, the system or a person
-stopped is not counted, and a release that has answered once is never left. Another daemon home on the
-same installation counts its own starts, and a release that any home has confirmed is not left.
+stopped is not counted. Neither is one that is refused because another background service already runs for
+the same daemon home, such as a `cotal daemon serve` in a terminal. A release that has answered once is
+never left. Another daemon home on the same installation counts its own starts, and a release that any
+home has confirmed is not left.
 
 After that, the automatic update does not install the version that did not start again by itself, and
 takes a newer version when there is one. The record says so: `Cotal 0.152.0 did not start, so Cotal went back to 0.151.2`.

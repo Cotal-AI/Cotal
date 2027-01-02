@@ -24,13 +24,17 @@ const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "execution-start-
 let checks = 0;
 const check = (label: string, run: () => void): void => { run(); checks++; console.log(`✓ ${label}`); };
 
-/** What the retained program does at a start: exit with an error, exit cleanly, answer, be stopped from outside, or keep running. */
-type Outcome = "fail" | "zero" | "confirm" | "kill" | "term" | "stay";
+/** What the retained program does at a start: exit with an error, exit cleanly, answer, be stopped from outside, keep running, be
+ *  refused because another process serves this home, or answer after another start has written over its record. */
+type Outcome = "fail" | "zero" | "confirm" | "kill" | "term" | "stay" | "refused" | "overwritten";
 const program = [
-  "import { readFileSync, writeSync } from 'node:fs';",
-  "import { confirmExecutionStart } from './cotal.js';",
+  "import { readFileSync, readdirSync, writeFileSync, writeSync } from 'node:fs';",
+  "import { confirmExecutionStart, dismissExecutionStart, executionStore } from './cotal.js';",
   "const outcome = process.env.TEST_OUTCOME;",
-  "if (outcome === 'confirm') confirmExecutionStart(process.env.TEST_INSTALLED);",
+  "const record = () => executionStore(process.env.TEST_INSTALLED) + '/' + readdirSync(executionStore(process.env.TEST_INSTALLED)).find(file => file.startsWith('.start-'));",
+  "if (outcome === 'overwritten') writeFileSync(record(), JSON.stringify({ ...JSON.parse(readFileSync(record(), 'utf8')), pid: process.ppid }));",
+  "if (outcome === 'confirm' || outcome === 'overwritten') confirmExecutionStart(process.env.TEST_INSTALLED);",
+  "if (outcome === 'refused') dismissExecutionStart(process.env.TEST_INSTALLED);",
   "const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;",
   "writeSync(1, 'retained ' + version + '\\n');",
   "if (outcome === 'kill') process.kill(process.pid, 'SIGKILL');",
@@ -200,6 +204,26 @@ try {
     start("fail"); start("fail"); start("zero");
     assert.equal(start("fail").stdout.trim(), "retained 0.2.0", "two failures and one more still run the new generation");
     assert.equal(start("fail").stdout.trim(), "initial", "a clean exit did not hide the failures");
+  });
+  check("a start refused because another process serves this home neither counts nor resets the failures", () => {
+    const { start, attempt } = installation("refused");
+    for (let index = 1; index <= 6; index++) {
+      const refused = start("refused");
+      assert.deepEqual([refused.stdout.trim(), refused.status], ["retained 0.2.0", 3], `refused start ${index} ends with an error`);
+    }
+    assert.equal(attempt(), undefined);
+    start("fail"); start("fail"); start("refused");
+    assert.equal(start("fail").stdout.trim(), "retained 0.2.0", "two failures and one more still run the new generation");
+    assert.equal(start("fail").stdout.trim(), "initial", "a refused start did not hide the failures");
+  });
+  check("a service that answered confirms its own generation after another start has written over its record", () => {
+    const { root, start, attempt } = installation("overwritten");
+    start("fail"); start("fail");
+    assert.equal(start("overwritten", { COTAL_DAEMON_NATIVE_SERVICE: "0" }).stdout.trim(), "retained 0.2.0");
+    assert.deepEqual(readdirSync(executionStore(root)).filter(file => file.startsWith(".confirmed-")), [], "a daemon started by hand confirms nothing");
+    assert.equal(start("overwritten").stdout.trim(), "retained 0.2.0");
+    for (let index = 1; index <= 5; index++) assert.equal(start("fail").stdout.trim(), "retained 0.2.0", `start ${index} after it`);
+    assert.equal(attempt(), undefined);
   });
   check("only the native service owner is counted", () => {
     const { start, attempt } = installation("others");

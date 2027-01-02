@@ -17,14 +17,17 @@ const repo = join(import.meta.dirname, "../.."), scratch = realpathSync.native(m
 const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_")));
 let cells = 0;
 const check = (name: string, holds: unknown, seen: unknown): void => { assert.ok(holds, `${name}: ${JSON.stringify(seen)}`); cells++; console.log(`  ok ${name}`); };
-type Outcome = "fail" | "zero" | "confirm" | "kill";
-const program = `import { readFileSync } from "node:fs";
-import { confirmExecutionStart } from "./cotal.js";
+type Outcome = "fail" | "zero" | "confirm" | "kill" | "refused" | "overwritten";
+const program = `import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { confirmExecutionStart, dismissExecutionStart, executionStore } from "./cotal.js";
 console.log("runs " + JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
 const outcome = process.env.TEST_OUTCOME;
-if (outcome === "confirm") confirmExecutionStart(process.env.TEST_INSTALLED);
+const store = executionStore(process.env.TEST_INSTALLED) + "/", record = () => store + readdirSync(store).find(file => file.startsWith(".start-"));
+if (outcome === "overwritten") writeFileSync(record(), JSON.stringify({ ...JSON.parse(readFileSync(record(), "utf8")), pid: process.ppid }));
+if (outcome === "confirm" || outcome === "overwritten") confirmExecutionStart(process.env.TEST_INSTALLED);
+if (outcome === "refused") dismissExecutionStart(process.env.TEST_INSTALLED);
 if (outcome === "kill") process.kill(process.pid, "SIGKILL");
-else process.exit(outcome === "fail" ? 3 : 0);
+else process.exit(outcome === "fail" || outcome === "refused" ? 3 : 0);
 `;
 const release = (root: string, version: string): string => {
   mkdirSync(join(root, "dist"), { recursive: true });
@@ -75,6 +78,13 @@ try {
   check("a start that was ended from outside or ended well isn't counted", ends === Array(6).fill("0.2.0").join(" ") && stopped.attempt() === undefined, ends);
   const byHand = [1, 2, 3].map(() => stopped.start("fail", {}).runs).join(" ");
   check("neither is one that Task Scheduler didn't make", byHand === "0.2.0 0.2.0 0.2.0" && stopped.starts("fail", "zero") === "0.2.0 0.1.0", byHand);
+
+  const refused = installation("refused"), served = refused.starts("refused", "refused", "refused", "refused", "fail", "fail", "refused", "fail");
+  check("a start refused because another service of this home runs isn't counted", served === Array(8).fill("0.2.0").join(" ") && refused.attempt() === undefined
+    && refused.starts("zero") === "0.1.0", served);
+
+  const shared = installation("shared"), both = shared.starts("fail", "fail", "overwritten", "fail", "fail", "fail", "fail");
+  check("a service that answered keeps its version, also when another account's start has written over its record", both === Array(7).fill("0.2.0").join(" ") && shared.attempt() === undefined, both);
 
   const held = installation("held");
   held.start("fail");
