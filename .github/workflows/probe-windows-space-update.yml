@@ -1,0 +1,56 @@
+name: A space from a terminal during a released Windows update (look)
+on: { push: { branches: ['lane/probe-windows-space-update'] } }
+permissions: { contents: read }
+env: { DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off', VERSION: '0.254.0', NEXT: '0.255.1' }
+jobs:
+  look:
+    strategy: { fail-fast: false, matrix: { up: ['up', 'up --open'] } }
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - name: The broker and both released setups
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'
+          $Name = 'nats-server-v2.12.12-windows-amd64'; $Zip = Join-Path $env:RUNNER_TEMP "$Name.zip"
+          Invoke-WebRequest "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$Name.zip" -OutFile $Zip
+          if ((Get-FileHash $Zip).Hash -ne '66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e') { throw 'broker checksum' }
+          Expand-Archive $Zip $env:RUNNER_TEMP -Force
+          "$env:RUNNER_TEMP\$Name" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          foreach ($Row in @(@($env:VERSION, 'da43b14160d89ae4b5607772de5d9c7cb49f7e60864c79449cc352ce008e70cf'), @($env:NEXT, '8c82c88176307cdf789beb73a068a9032ef056eafc9de3a478c07a21713a2281'))) {
+            $File = "$env:RUNNER_TEMP\setup-$($Row[0]).exe"
+            Invoke-WebRequest "https://github.com/Cotal-AI/Cotal/releases/download/v$($Row[0])/Cotal_$($Row[0])_x64-setup.exe" -OutFile $File
+            if ((Get-FileHash $File).Hash -ne $Row[1]) { throw "checksum of $($Row[0])" }
+          }
+      - name: Update the app while a space runs
+        shell: pwsh
+        run: |
+          $Root = "$env:LOCALAPPDATA\Cotal"; $Cotal = "$Root\bin\cotal.cmd"
+          function Setup([string]$Version) {
+            $T = Get-Date; $P = Start-Process "$env:RUNNER_TEMP\setup-$Version.exe" -ArgumentList '/S' -PassThru
+            if (!$P.WaitForExit(300000)) { $P.Kill(); "RESULT setup of ${Version}: no end after 300 s"; return }
+            "RESULT setup of ${Version}: exit $($P.ExitCode) after $([int]((Get-Date) - $T).TotalSeconds) s; installed is $((Get-Item "$Root\cotal-desktop.exe").VersionInfo.ProductVersion)"
+            foreach ($F in 'message.txt', 'result.json') { $F = "$env:LOCALAPPDATA\CotalSetup\$F"; if (Test-Path $F) { "info $(Split-Path $F -Leaf): $((Get-Content $F -Raw).Trim())" } }
+          }
+          function Programs([string]$When) {
+            $All = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath.StartsWith($Root, 'OrdinalIgnoreCase') -or $_.Name -eq 'nats-server.exe') }
+            foreach ($P in $All) { "info $When $($P.ProcessId) parent $($P.ParentProcessId) $($P.ExecutablePath.Replace($env:LOCALAPPDATA, '~').Replace($env:RUNNER_TEMP, 'temp'))" }
+            "info ${When}: $(@($All).Count) programs"
+          }
+          function Space([string]$When) { "== the space, $When"; & $Cotal status --plain 2>&1 | Select-Object -First 40; "exit $LASTEXITCODE" }
+          Setup $env:VERSION
+          if (!(Test-Path $Cotal)) { Get-ChildItem $Root -Recurse -Depth 2 -Filter 'cotal*' | Select-Object -ExpandProperty FullName; throw 'no command' }
+          & $Cotal daemon install 2>&1 | Select-Object -Last 2; "exit $LASTEXITCODE"
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\project" | Out-Null; Set-Location "$env:RUNNER_TEMP\project"
+          $Out = "$env:RUNNER_TEMP\up.txt"; $P = Start-Process "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/d /c call `"$Cotal`" ${{ matrix.up }} > `"$Out`" 2>&1" -WindowStyle Hidden -PassThru
+          "RESULT cotal ${{ matrix.up }}: $(if ($P.WaitForExit(120000)) { "exit $($P.ExitCode)" } else { 'still open after 120 s' })"; Get-Content $Out | Select-Object -First 40
+          Programs 'before the update'
+          Space 'before the update'
+          Setup $env:NEXT
+          Programs 'after the update'
+          Space 'after the update'
+          & $Cotal down --plain 2>&1 | Select-Object -Last 12; "RESULT cotal down: exit $LASTEXITCODE"
+          Start-Sleep 5
+          Programs 'after cotal down'
+          Setup $env:NEXT
+          exit 0
