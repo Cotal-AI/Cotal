@@ -26,6 +26,8 @@ const HOLDER = "holder.json";
 /** The note in a life's seat store that it got a sign-in of its own. It says nothing else. */
 const NOTE = "own-sign-in.json";
 const LIFE = /^[a-z0-9]{26,32}$/;
+/** The name of a file that lies in the seat home itself. */
+const FILE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SIGN_IN_WITHIN_MS = 60 * 60_000;
 const START_WITHIN_MS = 10 * 60_000;
 const REMOVE_WITHIN_MS = 5 * 60_000;
@@ -44,6 +46,8 @@ export interface SeatSignIn {
   readonly state: SeatSignInState;
   readonly space: string;
   readonly name: string;
+  /** The file in the seat home that the harness keeps the sign-in in. */
+  readonly credentials: string;
   /** The command in which the person signed in, and when that began. */
   readonly pid: number;
   readonly at: number;
@@ -94,12 +98,12 @@ export function hasSeatSignIn(home: string): boolean {
   }
 }
 
-function contentOf(home: string, file: string): Pick<SeatSignIn, "space" | "name" | "pid" | "at"> | undefined {
+function contentOf(home: string, file: string): Pick<SeatSignIn, "space" | "name" | "credentials" | "pid" | "at"> | undefined {
   const there = lstatSync(file);
   if (!there.isFile() || there.size > 4_096) return undefined;
-  const { version, space, name, pid, at } = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-  if (version !== 1 || typeof space !== "string" || typeof name !== "string" || !number(pid) || !number(at)) return undefined;
-  return namedSeatHomeDir(rootOf(home), basename(dirname(home)), space, name) === resolve(home) ? { space, name, pid, at } : undefined;
+  const { version, space, name, credentials, pid, at } = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  if (version !== 1 || typeof space !== "string" || typeof name !== "string" || typeof credentials !== "string" || !FILE.test(credentials) || !number(pid) || !number(at)) return undefined;
+  return namedSeatHomeDir(rootOf(home), basename(dirname(home)), space, name) === resolve(home) ? { space, name, credentials, pid, at } : undefined;
 }
 
 /** The mark in a seat home, or undefined where there is none. Throws {@link SeatSignInUnreadable}. */
@@ -146,14 +150,14 @@ export function beginSeatSignIn(root: string, subdir: string, space: string, nam
   mkdirSync(made, { mode: 0o700 });
   const at = Date.now(), state = { kind: "signing-in" } as const;
   try {
-    writePrivateRecord(join(made, fileOf(state)), `${JSON.stringify({ version: 1, space, name, pid: process.pid, at })}\n`);
+    writePrivateRecord(join(made, fileOf(state)), `${JSON.stringify({ version: 1, space, name, credentials, pid: process.pid, at })}\n`);
     // A folder never takes the place of one that holds something, so of two commands only one gets here.
     renameSync(made, join(home, FOLDER));
   } catch (error) {
     rmSync(made, { recursive: true, force: true });
     throw error;
   }
-  return { home, file: join(home, FOLDER, fileOf(state)), state, space, name, pid: process.pid, at };
+  return { home, file: join(home, FOLDER, fileOf(state)), state, space, name, credentials, pid: process.pid, at };
 }
 
 /** The person has signed in. From here the sign-in waits for its start, and not for long. */
@@ -231,22 +235,18 @@ function abandoned({ state, pid, at }: SeatSignIn): boolean {
   return state.kind === "removing" && (ended(state.pid) || Date.now() > state.since + REMOVE_WITHIN_MS);
 }
 
-/** Remove a sign-in that is ending, once its agent's program has ended for certain: the harness's own `signOut` first, then the
- *  file, then the mark. "left" says that it stays as it is, because it isn't ending, or another program has it, or the file is held. */
-export async function removeSeatSignIn(found: SeatSignIn, credentials: string, signOut: () => Promise<void>): Promise<"removed" | "in-use" | "left"> {
+/** Remove a sign-in that is ending from this computer, once its agent's program has ended for certain: first the file, then the mark.
+ *  The harness's own sign-out never runs for it, because at the maker that can end every other sign-in of the same account too.
+ *  "left" says that it stays as it is, because it isn't ending, or another program has it, or the file is held. */
+export function removeSeatSignIn(found: SeatSignIn): "removed" | "in-use" | "left" {
   if (found.state.kind !== "ending" && !(found.state.kind === "removing" && abandoned(found))) return "left";
   const held = holder(found);
   if (held !== undefined && held !== "ended") return "in-use";
   const mine = step(found, { kind: "removing", pid: process.pid, since: Date.now() });
   if (!mine) return "left";
-  const file = join(mine.home, credentials);
-  // Only a file of its own is signed out. A link would lead to somebody else's sign-in.
-  try { if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) await signOut(); } catch { /* The file goes in any case. */ }
-  // Where that took too long, another program took over, and the next sign-in may lie here already.
-  if (!existsSync(mine.file)) return "left";
   const gone = join(mine.home, `${FOLDER}-gone-${process.pid}`);
   try {
-    rmSync(file, { force: true });
+    rmSync(join(mine.home, mine.credentials), { force: true });
     fileReplacer(1_000)(dirname(mine.file), gone);
   } catch {
     try { endSeatSignIn(mine); } catch { /* It is taken up again once its time is over. */ }

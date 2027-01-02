@@ -131,8 +131,10 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   both are a clear no, the row offers **Open Windows Settings**, which opens the page with Developer Mode
   and changes nothing. When Windows gives no clear answer, the row says so and offers no setting.
 - **A sign-in for one agent.** With `cotal spawn --own-sign-in`, Codex signs in inside the agent's own
-  `CODEX_HOME`. Sign-in, launch and sign-out all set `cli_auth_credentials_store` to `file` for that
-  folder, and leave out `CODEX_ACCESS_TOKEN` and `CODEX_API_KEY`. A mark beside the file names the one
+  `CODEX_HOME`. Sign-in and launch both set `cli_auth_credentials_store` to `file` for that
+  folder, and leave out `CODEX_ACCESS_TOKEN` and `CODEX_API_KEY`. Cotal deletes the file when the agent
+  ends for good. It never runs `codex logout` for it, because that may end the account's other Codex
+  sign-ins at OpenAI too. A mark beside the file names the one
   life of the agent that may use it. Another agent with the same name doesn't start as long as the mark
   is there, and neither does one whose mark can't be read. An agent whose sign-in is gone doesn't go on
   with yours. A forked conversation takes neither the file nor the mark along.

@@ -151,7 +151,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
           closeMore();
           void app.apps.signOutOwn(item, ownAsked);
         }} onCancel={closeMore}>
-          {ownRuns ? `This ends ${shownAgentName(ownAsked.agent)} and its conversation for good.` : `${shownAgentName(ownAsked.agent)} isn't running now. Without this sign-in it can't go on with its conversation.`} Your own {title} sign-in stays.
+          {ownRuns ? `This ends ${shownAgentName(ownAsked.agent)} and its conversation for good.` : `${shownAgentName(ownAsked.agent)} isn't running now. Without this sign-in it can't go on with its conversation.`} Cotal deletes the sign-in from this computer. {item.maker ? `It doesn't end it at ${item.maker}. ` : ""}Your own {title} sign-in stays.
         </Ask>
         : !operation && activeReview ? reviewUnreadable ? <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
           <p className="min-w-0 flex-1 basis-56">Cotal can't confirm which agents are running, so it can't {reviewing === "remove" ? `remove ${title}` : "sign out"} yet.</p>

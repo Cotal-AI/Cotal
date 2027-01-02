@@ -4,12 +4,15 @@
  * agent's own Codex folder as an ordinary file, serves one life of this agent, and goes when that life ends for good
  * (core's seat-sign-in.ts). The person's own `auth.json` is neither read nor changed.
  *
+ * Cotal only deletes that file and never runs `codex logout` for it. That command revokes the sign-in at OpenAI, and people
+ * report that it signs them out of Codex everywhere (openai/codex issue 22577).
+ *
  * Codex gets the person's terminal directly and nothing that it prints is read, kept or passed on.
  */
 import { spawn } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import { claimSeatSignIn, hasSeatSignIn, seatSignInLost, type LaunchOpts, type LaunchSeat, type SeatOwnSignIn, type SeatSignInClaim } from "@cotal-ai/core";
+import { claimSeatSignIn, hasSeatSignIn, seatSignInLost, type LaunchSeat, type SeatOwnSignIn, type SeatSignInClaim } from "@cotal-ai/core";
 import { codexBin, discoveryEnv } from "./codex-program.js";
 import { codexSeatHome } from "./session.js";
 import { mayLink } from "./sign-in-link.js";
@@ -21,7 +24,6 @@ export const SIGN_IN_FILE_STORE: [string, string] = ["cli_auth_credentials_store
 const TOKEN_VARIABLES = ["CODEX_ACCESS_TOKEN", "CODEX_API_KEY"];
 /** How long an agent waits for the command that started it to say that the sign-in is for it. */
 const CLAIM_WITHIN_MS = 15_000;
-const SIGN_OUT_WITHIN_MS = 15_000;
 
 /** What someone can do about a sign-in that Codex refuses or that is gone: an agent gets one only together with its life. */
 const START_OVER = "End this agent, which also ends its conversation, and start a new one with a sign-in of its own.";
@@ -45,42 +47,32 @@ function dropVariables(env: NodeJS.ProcessEnv, names: readonly string[]): void {
   for (const key of Object.keys(env)) if (names.includes(key.toUpperCase())) delete env[key];
 }
 
-type Programs = Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath">;
-
-/** Codex in an agent's own folder, without this agent's or any other identity in its environment. */
-function codexIn(home: string, { resolvedBinaries, resolvedPath }: Programs): { bin: string; env: NodeJS.ProcessEnv; args(command: string): string[] } {
-  const env = discoveryEnv(resolvedPath);
-  dropVariables(env, [...TOKEN_VARIABLES, "CODEX_HOME"]);
-  env.CODEX_HOME = home;
-  return { bin: codexBin(resolvedBinaries, env), env, args: command => ["-c", SIGN_IN_FILE_STORE.join("="), command] };
-}
-
 export const codexOwnSignIn: SeatOwnSignIn = {
   credentials: SIGN_IN_FILE,
   unavailable: () => mayLink() === true ? "Codex agents use your own Codex sign-in on this computer, so they don't need one of their own." : undefined,
-  async signIn(home, programs) {
-    const { bin, env, args } = codexIn(home, programs);
+  async signIn(home, { resolvedBinaries, resolvedPath }) {
+    const file = join(home, SIGN_IN_FILE);
+    // Codex signs out of the one in the folder before it signs in, and at OpenAI that may end the account's other sign-ins too.
+    if (lstatSync(file, { throwIfNoEntry: false })) throw new Error("The agent's folder already holds a Codex sign-in.");
+    // Codex works in the agent's own folder, without any agent's identity in its environment.
+    const env = discoveryEnv(resolvedPath);
+    dropVariables(env, [...TOKEN_VARIABLES, "CODEX_HOME"]);
+    env.CODEX_HOME = home;
+    const bin = codexBin(resolvedBinaries, env), args = ["-c", SIGN_IN_FILE_STORE.join("="), "login"];
     // Ctrl+C reaches both programs. Codex ends with it, and this one still has to clean up.
     const stay = (): void => {};
     process.on("SIGINT", stay);
     let code: number | null;
     try {
       code = await new Promise<number | null>((done, failed) => {
-        spawn(bin, args("login"), { cwd: home, env, stdio: "inherit" }).once("error", failed).once("close", done);
+        spawn(bin, args, { cwd: home, env, stdio: "inherit" }).once("error", failed).once("close", done);
       });
     } finally {
       process.off("SIGINT", stay);
     }
     if (code !== 0) throw new Error("The sign-in to Codex wasn't finished.");
     // A setting that an organization fixes can still send it to the system's keychain.
-    if (!isFile(join(home, SIGN_IN_FILE))) throw new Error("Codex doesn't keep its sign-in in a file on this computer, so an agent can't have one of its own.");
-  },
-  async signOut(home, programs) {
-    const { bin, env, args } = codexIn(home, programs);
-    await new Promise<void>((done, failed) => {
-      spawn(bin, args("logout"), { cwd: home, env, stdio: "ignore", windowsHide: true, timeout: SIGN_OUT_WITHIN_MS, killSignal: "SIGKILL" })
-        .once("error", failed).once("close", () => done());
-    });
+    if (!isFile(file)) throw new Error("Codex doesn't keep its sign-in in a file on this computer, so an agent can't have one of its own.");
   },
 };
 

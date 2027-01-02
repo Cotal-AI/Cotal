@@ -6,7 +6,7 @@
  * it waits for this launch alone, then it is tied to the life that the manager names when it accepts. If that doesn't happen, it goes again.
  */
 import { awaitSeatStart, beginSeatSignIn, bindSeatSignIn, endSeatSignIn, namedSeatHomeDir, readSeatSignIn, removeSeatSignIn, removeSeatStore, SeatSignInTaken,
-  seatSignInOwed, type Connector, type FlagValues, type SeatOwnSignIn, type SeatSignIn } from "@cotal-ai/core";
+  seatSignInOwed, type Connector, type FlagValues, type SeatSignIn } from "@cotal-ai/core";
 import { CommandFailure, daemonManagerRoot, homeCotalDir, inputDisabledByFlag, installedProviderPackage, resolvedWindowsCodex, resolveMeshTarget } from "@cotal-ai/workspace";
 import { materializeExtension } from "../ext-loader.js";
 import { namePresence, whereAgentRuns } from "../lib/manager-choice.js";
@@ -57,25 +57,25 @@ async function refuseTakenName(target: { space: string; server?: string }, manag
 }
 
 /** Take away what an earlier command or agent of this name left, if it has to go anyway. */
-async function clearEarlier(home: string, name: string, own: SeatOwnSignIn, signOut: () => Promise<void>): Promise<void> {
+function clearEarlier(home: string, name: string): void {
   let found: SeatSignIn | undefined;
   try { found = readSeatSignIn(home); }
   catch { throw refuse(`Cotal can't read which agent the sign-in for "${name}" belongs to, so it changed nothing`, "choose another --name", "CONFLICT"); }
   if (!found) return;
   const owed = seatSignInOwed(found);
-  if (owed && await removeSeatSignIn(owed, own.credentials, signOut) === "removed") return;
+  if (owed && removeSeatSignIn(owed) === "removed") return;
   if (found.state.kind === "life") throw refuse(`an agent named "${name}" already has a sign-in of its own in this space`, "end that agent first, or choose another --name", "CONFLICT");
   throw refuse(owed ? `the sign-in of an earlier agent named "${name}" hasn't been removed yet` : `another command is already signing in for an agent named "${name}"`, "try again in a moment, or choose another --name", "CONFLICT");
 }
 
 /** End a sign-in that no agent came to use, and wait a few seconds for a program that still had it. */
-async function giveUp(found: SeatSignIn, own: SeatOwnSignIn, signOut: () => Promise<void>): Promise<boolean> {
+async function giveUp(found: SeatSignIn): Promise<boolean> {
   // Its state may have moved on. Another program that has it already finishes on its own.
   const now = readSeatSignIn(found.home);
   if (!now || now.pid !== found.pid || now.at !== found.at) return now === undefined;
   const ending = now.state.kind === "ending" || now.state.kind === "removing" ? now : endSeatSignIn(now);
   for (const until = Date.now() + 5_000; ending;) {
-    const done = await removeSeatSignIn(ending, own.credentials, signOut);
+    const done = removeSeatSignIn(ending);
     if (done === "removed") return true;
     if (done === "left" || Date.now() > until) return false;
     await new Promise((next) => setTimeout(next, 250));
@@ -86,13 +86,13 @@ async function giveUp(found: SeatSignIn, own: SeatOwnSignIn, signOut: () => Prom
 /** The app itself, and which of its programs to run: as for a launch in this terminal. */
 async function appFor(agent: string) {
   const connector = await materializeExtension<Connector>({ kind: "connector", name: agent });
-  const own = connector.ownSignIn, title = connector.install?.title ?? connector.name;
+  const own = connector.ownSignIn, title = connector.install?.title ?? connector.name, maker = connector.install?.maker ?? "its maker";
   if (!own) throw refuse(`${title} agents can't have a sign-in of their own`, "omit --own-sign-in", "UNSUPPORTED");
   const unavailable = own.unavailable();
   if (unavailable) throw refuse(unavailable, "omit --own-sign-in", "UNSUPPORTED");
   const { binaries, missing } = harnessPrograms(connector, installedProviderPackage(connector));
   if (missing.length) throw refuse(`${title} isn't installed on this computer`, `install ${title} first`, "DEPENDENCY_UNAVAILABLE");
-  return { own, title, programs: { resolvedBinaries: { ...resolvedWindowsCodex().resolvedBinaries, ...binaries } } };
+  return { own, title, maker, programs: { resolvedBinaries: { ...resolvedWindowsCodex().resolvedBinaries, ...binaries } } };
 }
 
 export async function spawnWithOwnSignIn(values: SpawnValues, positionals: string[], events: boolean | undefined, launchOptions: Record<string, string> | undefined): Promise<void> {
@@ -100,16 +100,17 @@ export async function spawnWithOwnSignIn(values: SpawnValues, positionals: strin
   const target = resolveMeshTarget(process.cwd(), { space: values.space, server: values.server });
   // Without sign-in nothing confirms there which agent a life belongs to.
   if (target.mode === "open") throw refuse(`space "${target.space}" runs without sign-in, and an agent can't have a sign-in of its own there`, "use a space that people sign in to", "UNSUPPORTED");
-  const manager = managerHere(target.space), { own, title, programs } = await appFor(agent);
-  const home = namedSeatHomeDir(manager.root, agent, target.space, name), signOut = (): Promise<void> => own.signOut(home, programs);
+  const manager = managerHere(target.space), { own, title, maker, programs } = await appFor(agent);
+  const home = namedSeatHomeDir(manager.root, agent, target.space, name);
   let signedIn: SeatSignIn | undefined, life: string | undefined, bound = false;
   const launch: OwnSignInLaunch = {
     async signIn() {
       await refuseTakenName({ space: target.space, server: values.server }, manager.instanceId, name);
-      await clearEarlier(home, name, own, signOut);
+      clearEarlier(home, name);
       for (const line of [
         `You are about to sign in to ${title} for "${name}" only. Your own ${title} sign-in isn't used or changed.`,
-        `It lasts as long as this agent. When you end "${name}" for good, Cotal signs it out and deletes it. It can't be renewed for the same agent.`,
+        `When you end "${name}" for good, Cotal deletes it from this computer. It stays valid at ${maker}, and Cotal can't end it there.`,
+        "It can't be renewed for the same agent.",
       ]) stderrLine("", line, c.dim);
       try { signedIn = beginSeatSignIn(manager.root, agent, target.space, name, own.credentials); }
       catch (error) {
@@ -137,7 +138,7 @@ export async function spawnWithOwnSignIn(values: SpawnValues, positionals: strin
     // That life never began, and its Manager may have cleaned up before the note of this sign-in was there.
     if (over && life) removeSeatStore(manager.root, life);
     if (signedIn && (over || !bound)) {
-      const gone = await giveUp(signedIn, own, signOut).catch(() => false);
+      const gone = await giveUp(signedIn).catch(() => false);
       stderrLine("", gone ? `The ${title} sign-in for "${name}" was deleted from this computer again.` : `The ${title} sign-in for "${name}" can't be used any more. Cotal hasn't deleted it yet.`, c.dim);
     }
   }

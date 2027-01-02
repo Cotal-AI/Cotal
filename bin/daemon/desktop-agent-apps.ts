@@ -148,7 +148,7 @@ function declared(name: string): Declared {
 }
 
 /** Use the same seeded installer directories as the background service. */
-export async function accountPath(): Promise<string> {
+async function accountPath(): Promise<string> {
   const { path } = await discoverDesktopApplicationPath();
   return process.platform === "win32" ? path : serviceApplicationPath(path);
 }
@@ -900,7 +900,7 @@ async function signOutAgentApp(req: AppSignOutRequest, progress: Emit, mutation?
   if ("own" in req) {
     stopIfCancelled(signal);
     progress("Signing out…");
-    await signOutOwnSignIn(app.name, req.own, { home: agents?.home ?? homeCotalDir(), path: async () => path, stop: agents?.stop });
+    await signOutOwnSignIn(app.name, req.own, { home: agents?.home ?? homeCotalDir(), stop: agents?.stop });
     return { app: await row(app, path, { copy, paths: mutation?.paths }) };
   }
   if (!agents || !target) throw new CommandFailure("refused", "UNSUPPORTED", "Cotal can't sign out this copy of the agent app. Use its own sign-out.");

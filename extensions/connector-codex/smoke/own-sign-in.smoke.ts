@@ -1,7 +1,8 @@
 /**
  * A Codex sign-in that one agent has for itself. The mark beside it says which life of the agent may use it, and every
- * step of the mark is one rename (core's seat-sign-in.ts). The connector signs in and out in the agent's own folder,
- * and the agent's program uses what lies there only when the mark names its own life (own-sign-in.ts).
+ * step of the mark is one rename (core's seat-sign-in.ts). The connector signs in in the agent's own folder, and the
+ * agent's program uses what lies there only when the mark names its own life (own-sign-in.ts). Cotal only deletes it, and
+ * never runs the app's sign-out for it.
  *
  * Codex is a stand-in here: Node itself, with a file that it loads first. It writes down how it was called. Every
  * sign-in is made up. The agent's program is the real host, which ends right after it prepared the folder. A real Codex
@@ -14,7 +15,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { awaitSeatStart, beginSeatSignIn, bindSeatSignIn, claimSeatSignIn, endSeatSignIn, hasSeatSignIn, findSeatSignIns, readSeatSignIn, removeSeatSignIn, removeSeatStore,
   SeatSignInTaken, SeatSignInUnreadable, seatSignInOwed, type SeatSignIn } from "@cotal-ai/core";
@@ -73,7 +74,7 @@ try {
     const bound = JSON.stringify({ kind: "life", lifecycleUid: lifeOf("first") });
     check("the start's answer ties it to that life", bindSeatSignIn(next, lifeOf("first")) && JSON.stringify(readSeatSignIn(one.home)?.state) === bound);
     check("and to no second one", !bindSeatSignIn(next, ANOTHER) && JSON.stringify(readSeatSignIn(one.home)?.state) === bound);
-    check("one that serves a life never has to go by itself", seatSignInOwed(readSeatSignIn(one.home)!) === undefined && await removeSeatSignIn(readSeatSignIn(one.home)!, AUTH, async () => { throw new Error("never"); }) === "left");
+    check("one that serves a life never has to go by itself", seatSignInOwed(readSeatSignIn(one.home)!) === undefined && removeSeatSignIn(readSeatSignIn(one.home)!) === "left" && readSeatSignIn(one.home)?.credentials === AUTH);
   }
   {
     const home = codexSeatHome(root, space, "used-before");
@@ -105,7 +106,7 @@ try {
     check("and neither does a start without a life", await claimSeatSignIn(home, undefined, 0) === "other-life");
     const ending = endSeatSignIn(one)!;
     check("once it is ending, its own agent doesn't get it either", await claimSeatSignIn(home, mine, 0) === "ending");
-    check("it stays while a program still uses it", await removeSeatSignIn(ending, AUTH, async () => { throw new Error("never"); }) === "in-use" && there(home) && kindOf(home) === "ending");
+    check("it stays while a program still uses it", removeSeatSignIn(ending) === "in-use" && there(home) && kindOf(home) === "ending");
     check("nobody starts while someone is signing in", await claimSeatSignIn(begin("busy").home, lifeOf("busy"), 0) === "signing-in");
     const early = waiting("early"), before = Date.now();
     setTimeout(() => bindSeatSignIn(early, lifeOf("early")), 400);
@@ -120,6 +121,7 @@ try {
       ["is empty", (one) => writeFileSync(one.file, "")],
       ["has a name that says nothing", (one) => renameSync(one.file, join(dirname(one.file), "something.json"))],
       ["was copied from another agent's folder", (one) => writeFileSync(one.file, readFileSync(one.file, "utf8").replace(one.name, "first"))],
+      ["names a file outside the folder", (one) => writeFileSync(one.file, readFileSync(one.file, "utf8").replace(AUTH, "../auth.json"))],
       ["says two things", (one) => writeFileSync(join(dirname(one.file), "ending.json"), readFileSync(one.file))],
       ["is a folder without anything in it", (one) => rmSync(one.file)],
       ["is a file", (one) => { rmSync(dirname(one.file), { recursive: true }); writeFileSync(dirname(one.file), ""); }],
@@ -142,33 +144,29 @@ try {
 
   console.log("the removal");
   {
-    const one = endSeatSignIn(serving("goes"))!, order: string[] = [];
-    check("the app's own sign-out comes first, then the file, then the mark", await removeSeatSignIn(one, AUTH, async () => { order.push(there(one.home) ? "file there" : "file gone", String(kindOf(one.home))); }) === "removed"
-      && order.join() === "file there,removing" && readdirSync(one.home).length === 0, { order, left: readdirSync(one.home) });
+    const one = endSeatSignIn(serving("goes"))!;
+    check("the file and the mark go", removeSeatSignIn(one) === "removed" && readdirSync(one.home).length === 0, readdirSync(one.home));
     check("the agent that had it goes on with no other one", await claimSeatSignIn(one.home, lifeOf("goes"), 0) === "lost");
     check("a new agent with this name isn't kept from starting", await claimSeatSignIn(one.home, lifeOf("goes-2"), 0) === undefined);
     const late = waiting("too-late");
-    await removeSeatSignIn(endSeatSignIn(late)!, AUTH, async () => {});
+    removeSeatSignIn(endSeatSignIn(late)!);
     check("an agent whose sign-in was taken away before its start could have it gets no other one either", !bindSeatSignIn(late, lifeOf("too-late")) && await claimSeatSignIn(late.home, lifeOf("too-late"), 0) === "lost");
     removeSeatStore(root, lifeOf("goes"));
     check("what says so goes together with that life", await claimSeatSignIn(one.home, lifeOf("goes"), 0) === undefined);
     check("afterwards someone can sign in for that name again", begin("goes").state.kind === "signing-in");
-    const failing = endSeatSignIn(serving("fails"))!;
-    check("a sign-out that fails keeps nothing here", await removeSeatSignIn(failing, AUTH, async () => { throw new Error("no answer from the maker"); }) === "removed" && readdirSync(failing.home).length === 0);
     const taken = endSeatSignIn(serving("taken"))!, busy = rename(taken, `removing-${process.pid}-${Date.now()}.json`);
-    check("while one program removes it, another keeps out", seatSignInOwed(busy) === undefined && await removeSeatSignIn(busy, AUTH, async () => { throw new Error("never"); }) === "left" && there(busy.home));
+    check("while one program removes it, another keeps out", seatSignInOwed(busy) === undefined && removeSeatSignIn(busy) === "left" && there(busy.home));
     const gone = rename(busy, `removing-${ended}-${Date.now()}.json`);
-    check("one whose remover ended is finished by the next", seatSignInOwed(gone) === gone && await removeSeatSignIn(gone, AUTH, async () => {}) === "removed" && readdirSync(gone.home).length === 0);
+    check("one whose remover ended is finished by the next", seatSignInOwed(gone) === gone && removeSeatSignIn(gone) === "removed" && readdirSync(gone.home).length === 0);
     if (process.platform !== "win32") {
       const linked = serving("linked");
       rmSync(join(linked.home, AUTH));
       symlinkSync(join(person, AUTH), join(linked.home, AUTH));
-      let asked = false;
-      check("a link to the person's own sign-in is taken away, and nobody is signed out", await removeSeatSignIn(endSeatSignIn(linked)!, AUTH, async () => { asked = true; }) === "removed" && !asked && readFileSync(join(person, AUTH), "utf8") === "the person's own");
+      check("a link to the person's own sign-in is taken away, and that one stays", removeSeatSignIn(endSeatSignIn(linked)!) === "removed" && !there(linked.home) && readFileSync(join(person, AUTH), "utf8") === "the person's own");
     }
   }
 
-  console.log("Codex's own sign-in and sign-out");
+  console.log("Codex's own sign-in");
   const standIn = join(root, "stand-in.cjs"), calls = join(root, "calls.txt");
   // Node makes a full path of the first word that is no option of its own, and that is Codex's setting here.
   writeFileSync(standIn, `
@@ -177,13 +175,9 @@ try {
     const home = process.env.CODEX_HOME, mode = process.env.STAND_IN_CODEX, auth = path.join(home, "auth.json");
     fs.appendFileSync(process.env.STAND_IN_CALLS, JSON.stringify({ args, home, cwd: process.cwd(), secrets: Object.keys(process.env).filter((key) => /^(COTAL_|CODEX_ACCESS_TOKEN$|CODEX_API_KEY$)/i.test(key)) }) + "\\n");
     console.log("stand-in: open https://example.invalid/made-up-link");
-    // Node would go on to its own work after this file, so this stands still.
-    if (mode === "hangs") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
-    else {
-      if (args.at(-1) === "login" && mode === "signs-in") fs.writeFileSync(auth, ${JSON.stringify(MADE_UP)});
-      if (args.at(-1) === "logout") fs.rmSync(auth, { force: true });
-      process.exit(mode === "refuses" ? 1 : 0);
-    }
+    if (args.at(-1) === "login" && mode === "signs-in") fs.writeFileSync(auth, ${JSON.stringify(MADE_UP)});
+    // Node would go on to its own work after this file.
+    process.exit(mode === "refuses" ? 1 : 0);
   `);
   interface Call { args: string[]; home: string; cwd: string; secrets: string[] }
   /** Run `body` with the stand-in as Codex, in an environment that holds an access token and an agent's identity. */
@@ -204,14 +198,14 @@ try {
     check("it gets no access token and no agent's identity from the environment", call!.secrets.length === 0, call!.secrets);
     check("what it prints goes to the terminal and not through Cotal", !said.join("").includes("made-up-link"), said);
     check("the variables are still there for whoever else needs them", process.env.CODEX_HOME === person);
-    const logout = await withCodex("signs-out", () => own.signOut(one.home, {}));
-    check("the sign-out does the same there", logout.calls.length === 1 && logout.calls[0]!.args.join(" ") === `-c cli_auth_credentials_store="file" logout` && logout.calls[0]!.home === one.home && logout.calls[0]!.secrets.length === 0 && !there(one.home), logout.calls);
+    const second = await withCodex("signs-in", () => rejected(() => own.signIn(one.home, {})));
+    check("where a sign-in lies already, Codex isn't started, because it would sign that one out first", second.result?.message === "The agent's folder already holds a Codex sign-in." && second.calls.length === 0 && there(one.home), second);
+    const removal = await withCodex("signs-in", async () => removeSeatSignIn(endSeatSignIn(one)!));
+    check("the removal starts no program of Codex", removal.result === "removed" && removal.calls.length === 0 && !there(one.home), removal);
     const refused = await withCodex("refuses", () => rejected(() => own.signIn(one.home, {})));
     check("a sign-in that is broken off says so", refused.result?.message === "The sign-in to Codex wasn't finished.", refused.result?.message);
     const keychain = await withCodex("keeps-it-elsewhere", () => rejected(() => own.signIn(one.home, {})));
     check("one that left no file in the folder is no sign-in for an agent", !!keychain.result?.message.startsWith("Codex doesn't keep its sign-in in a file on this computer"), keychain.result?.message);
-    const before = Date.now(), hangs = await withCodex("hangs", () => own.signOut(one.home, {})), took = Date.now() - before;
-    check("a sign-out that gets no answer ends after fifteen seconds", hangs.calls.length === 1 && took >= 14_000 && took < 40_000, took);
   }
 
   console.log("where the person's own sign-in can't be linked");
@@ -243,7 +237,7 @@ try {
     check("an agent that has one isn't", asks("first") === undefined && launches("first") === undefined, { asked: asks("first"), launched: launches("first") });
     check("neither is one whose mark can't be read: its own program decides", asks("broken-0") === undefined && launches("broken-0") === undefined);
     const asleep = serving("asleep");
-    await removeSeatSignIn(endSeatSignIn(asleep)!, AUTH, async () => {});
+    removeSeatSignIn(endSeatSignIn(asleep)!);
     const goesOn = (mode: "on" | "off"): string | undefined => onWindows(mode, () => codexConnector.launchUnavailable!({ cwd: workspace, seat: { ...seat("asleep"), lifecycleUid: lifeOf("asleep") } }));
     check("an agent that was signed out while it slept isn't woken, also where it could use the person's own sign-in by now", goesOn("off") === goesOn("on") && !!goesOn("on")?.includes("This agent's own Codex sign-in is gone.") && goesOn("on")!.includes("also ends its conversation"), [goesOn("off"), goesOn("on")]);
     check("a new agent with its name is asked about like any other", asks("asleep") === asks("nobody"));
@@ -281,8 +275,7 @@ try {
     check("neither does one that was signed out while it slept", woken.includes("This agent's own Codex sign-in is gone.") && !there(slept), woken);
     const ending = endSeatSignIn(readSeatSignIn(one.home)!)!, late = host("agent", lifeOf("agent"));
     check("once it is ending, its agent doesn't start", late.includes("hasn't been removed yet") && keeps(one.home), late);
-    let asked = "";
-    check("with the agent's program ended, it goes", await removeSeatSignIn(ending, own.credentials, async () => { asked = basename(one.home); }) === "removed" && asked === basename(one.home) && !there(one.home) && !hasSeatSignIn(one.home));
+    check("with the agent's program ended, it goes", removeSeatSignIn(ending) === "removed" && !there(one.home) && !hasSeatSignIn(one.home));
   }
   check("the person's own sign-in is what it was", readFileSync(join(person, AUTH), "utf8") === "the person's own" && readdirSync(person).length === 1, readdirSync(person));
 } finally {

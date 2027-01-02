@@ -1,9 +1,9 @@
 /**
  * The sign-ins that single agents have for themselves, as the background service looks after them (`bin/daemon/own-sign-ins.ts`).
  * It finishes what a Manager or a command left, ends those of a space that the person removed, and signs one out when the
- * person asks. The ordinary sign-out of the app leaves their agents alone. The folders are the service's own. The app and
- * its sign-out are stand-ins, every sign-in is made up, and an agent's program is a real process that takes its sign-in
- * as the real one does.
+ * person asks. It only deletes them and needs no part of the app for that. The ordinary sign-out of the app leaves their
+ * agents alone. The folders are the service's own, every sign-in is made up, and an agent's program is a real process that
+ * takes its sign-in as the real one does.
  *
  * Run: pnpm smoke:daemon-own-sign-ins
  */
@@ -12,7 +12,6 @@ import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { registry, type Connector } from "@cotal-ai/core";
 import { awaitSeatStart, beginSeatSignIn, bindSeatSignIn, claimSeatSignIn, endSeatSignIn, hasSeatSignIn, readSeatSignIn, type SeatSignIn } from "@cotal-ai/core/seat-sign-in";
 import { createSuite, privateUserHome } from "@cotal-ai/smoke-kit";
 import { isCommandFailure } from "@cotal-ai/workspace";
@@ -29,13 +28,6 @@ for (const dir of [home, person]) mkdirSync(dir, { mode: 0o700 });
 process.env.COTAL_HOME = home;
 process.env.XDG_CONFIG_HOME = join(user.dir, "config");
 writeFileSync(join(person, AUTH), "the person's own");
-const path = async (): Promise<string> => process.env.PATH ?? "";
-
-const signedOut: string[] = [];
-registry.register({
-  kind: "connector", name: "codex", requires: ["node"], buildLaunch: () => ({ command: "true", args: [], env: {} }),
-  ownSignIn: { credentials: AUTH, unavailable: () => undefined, signIn: async () => {}, signOut: async (folder) => { signedOut.push(basename(folder)); } },
-} as Connector);
 
 let lives = 0;
 const lifeOf = new Map<string, string>();
@@ -89,9 +81,9 @@ try {
     check("the list has every one of this app, also of a space that isn't on this computer any more", names(list) === "asleep,closed,ended,late,left,now", names(list));
     check("with the life that each one serves", list.find(({ agent }) => agent === "asleep")?.lifecycleUid === lifeOf.get("asleep") && list.find(({ agent }) => agent === "now")?.lifecycleUid === undefined, list);
     check("and the folder of one that can't be read", unread.join() === broken.home, unread);
-    await clearOwnSignIns(home, path);
+    await clearOwnSignIns(home);
     check("an agent that sleeps keeps its sign-in, whoever looks", stays(asleep, "life") && stays(left, "life"));
-    check("one whose agent ended for good goes, after the app's own sign-out", gone(ended) && signedOut.includes(basename(ended.home)), { left: readdirSync(ended.home), signedOut });
+    check("one whose agent ended for good goes", gone(ended), readdirSync(ended.home));
     check("so does one that nobody came to use in time, and one whose command ended", gone(late) && gone(closed), [readdirSync(late.home), readdirSync(closed.home)]);
     check("one that waits for its start stays", stays(now, "waiting"));
     check("one that can't be read stays as it is", readFileSync(broken.file, "utf8") === "{" && existsSync(join(broken.home, AUTH)));
@@ -103,10 +95,10 @@ try {
     endSeatSignIn(stuck);
     endSeatSignIn(next);
     chmodSync(dirname(stuck.file), 0o500);
-    const failed = await clearOwnSignIns(home, path).then(() => undefined, (error: NodeJS.ErrnoException) => error.code);
+    const failed = await clearOwnSignIns(home).then(() => undefined, (error: NodeJS.ErrnoException) => error.code);
     check("one that can't be changed doesn't keep the others", failed === "EACCES" && gone(next) && existsSync(join(stuck.home, AUTH)), { failed, left: readdirSync(next.home) });
     chmodSync(dirname(stuck.file), 0o700);
-    await clearOwnSignIns(home, path);
+    await clearOwnSignIns(home);
     check("and goes at the next look", gone(stuck), readdirSync(stuck.home));
   }
 
@@ -116,33 +108,34 @@ try {
     await endOwnSignInsOf(home, "notes");
     check("no agent can start with a sign-in of that space any more", stays(first, "ending") && stays(second, "ending") && await claimSeatSignIn(first.home, lifeOf.get("first"), 0) === "ending");
     check("those of other spaces stay", stays(elsewhere, "life"));
-    await clearOwnSignIns(home, path);
+    await clearOwnSignIns(home);
     check("and the next look removes them", gone(first) && gone(second), [readdirSync(first.home), readdirSync(second.home)]);
   }
 
   console.log("Sign out, for one agent");
   {
     const one = serving("acme", "running"), child = await runs(one), asked: string[] = [];
-    await signOutOwnSignIn("codex", basename(one.home), { home, path, stop: async (space, life) => { asked.push(`${space} ${life}`); await ends(child); } });
-    check("its agent is stopped for good, and then the sign-in goes", asked.join() === `acme ${lifeOf.get("running")}` && gone(one) && signedOut.at(-1) === basename(one.home), { asked, left: readdirSync(one.home) });
+    await signOutOwnSignIn("codex", basename(one.home), { home, stop: async (space, life) => { asked.push(`${space} ${life}`); await ends(child); } });
+    check("its agent is stopped for good, and then the sign-in goes", asked.join() === `acme ${lifeOf.get("running")}` && gone(one), { asked, left: readdirSync(one.home) });
     const sleeper = serving("acme", "sleeper");
-    await signOutOwnSignIn("codex", basename(sleeper.home), { home, path, stop: async () => { throw new Error("no such agent runs here"); } });
+    await signOutOwnSignIn("codex", basename(sleeper.home), { home, stop: async () => { throw new Error("no such agent runs here"); } });
     check("one that sleeps has nothing to stop, and its sign-in goes", gone(sleeper), readdirSync(sleeper.home));
     check("afterwards it doesn't go on with another one", await claimSeatSignIn(sleeper.home, lifeOf.get("sleeper"), 0) === "lost");
     const before = readdirSync(daemonManagerRoot("acme", home), { recursive: true }).length;
-    await signOutOwnSignIn("codex", "acme-nobody-0123456789ab", { home, path, stop: async () => { throw new Error("never"); } });
+    await signOutOwnSignIn("codex", "acme-nobody-0123456789ab", { home, stop: async () => { throw new Error("never"); } });
     check("one that isn't there any more changes nothing", readdirSync(daemonManagerRoot("acme", home), { recursive: true }).length === before);
   }
   {
     const one = serving("acme", "stubborn"), child = await runs(one), began = Date.now();
-    const failure = await signOutOwnSignIn("codex", basename(one.home), { home, path, stop: async () => { throw new Error("the stop wasn't confirmed"); } }).then(() => undefined, (error: unknown) => error);
+    const failure = await signOutOwnSignIn("codex", basename(one.home), { home, stop: async () => { throw new Error("the stop wasn't confirmed"); } }).then(() => undefined, (error: unknown) => error);
     check("where the stop can't be confirmed, the answer says what is left", isCommandFailure(failure) && failure.code === "OPERATION_UNKNOWN" && failure.message.includes("No agent can start with this sign-in any more") && failure.message.includes("stubborn may still be running") && Date.now() - began < 40_000, failure);
-    check("the sign-in stays while the agent's program runs", stays(one, "ending") && !signedOut.includes(basename(one.home)));
+    check("the sign-in stays while the agent's program runs", stays(one, "ending"));
     await ends(child);
-    await clearOwnSignIns(home, path);
+    await clearOwnSignIns(home);
     check("and goes once that program has ended", gone(one), readdirSync(one.home));
-    const unloaded = serving("acme", "unloaded", "not-installed"), why = await signOutOwnSignIn("not-installed", basename(unloaded.home), { home, path }).then(() => undefined, (error: unknown) => error);
-    check("where the app's part is missing, the answer says that", isCommandFailure(why) && why.message.includes("Cotal can't load its part for this app") && stays(unloaded, "ending"), why);
+    const unloaded = serving("acme", "unloaded", "not-installed");
+    await signOutOwnSignIn("not-installed", basename(unloaded.home), { home });
+    check("it works for an app whose part isn't installed any more", gone(unloaded), readdirSync(unloaded.home));
   }
 
   console.log("the app's ordinary sign-out");

@@ -1,8 +1,8 @@
 /**
  * An agent's own sign-in ends with the agent (`src/seat-life-end.ts`). The Manager is a real object and its ends are the
- * real ones: a stop, a shutdown, the end of a sleeping agent and a start that fails. The broker, the agent app and its
- * sign-out are stand-ins, and every sign-in is made up. The agent's program is a real process that takes the sign-in as
- * the real one does (core's seat-sign-in.ts).
+ * real ones: a stop, a shutdown, the end of a sleeping agent and a start that fails. The broker and the agent app are
+ * stand-ins, and every sign-in is made up. The agent's program is a real process that takes the sign-in as the real one
+ * does (core's seat-sign-in.ts).
  *
  * Run: pnpm smoke:own-sign-in-ends
  */
@@ -25,12 +25,11 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-own-sign-in-ends-"))
 mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
 writeFileSync(join(root, ".cotal", "agents", "worker.md"), "---\nname: worker\n---\nworker persona\n");
 
-const signedOut: string[] = [];
 let launching: ((opts: LaunchOpts) => void) | undefined;
 registry.register({
   kind: "connector", name: APP, requires: ["node"],
   buildLaunch: (opts) => { launching?.(opts); return { command: "true", args: [], env: {} }; },
-  ownSignIn: { credentials: AUTH, unavailable: () => undefined, signIn: async () => {}, signOut: async (home) => { signedOut.push(home); } },
+  ownSignIn: { credentials: AUTH, unavailable: () => undefined, signIn: async () => {} },
 } as Connector);
 
 /** Someone signed in for an agent of this name, as `cotal spawn --own-sign-in` has them do. */
@@ -105,9 +104,9 @@ try {
     const asleep = managerWith("worker", life, undefined, true);
     await quiet(() => asleep.namesCapacity.freeSlot(asleep.agents.get("worker")!, true, "process-exit"));
     await new Promise((next) => setTimeout(next, 300));
-    check("an agent that goes to sleep keeps its sign-in", readSeatSignIn(home)?.state.kind === "life" && existsSync(join(home, AUTH)) && signedOut.length === 0);
+    check("an agent that goes to sleep keeps its sign-in", readSeatSignIn(home)?.state.kind === "life" && existsSync(join(home, AUTH)));
     const reply = await quiet(() => managerWith("worker", life).opStop({ name: "worker", graceful: true }, "u_lead.actor", false));
-    check("a stop for good signs it out in its own folder and deletes it", reply.ok && await until(() => gone(home), 5_000) && signedOut.join() === home, { reply, left: readdirSync(home), signedOut });
+    check("a stop for good deletes it", reply.ok && await until(() => gone(home), 5_000), { reply, left: readdirSync(home) });
     check("another agent's stays, and so does one that waits for its start", readSeatSignIn(other)?.state.kind === "life" && readSeatSignIn(mine.home)?.state.kind === "waiting" && existsSync(join(other, AUTH)) && existsSync(join(mine.home, AUTH)));
   }
   {
@@ -115,20 +114,19 @@ try {
     manager.agents.delete("sleeper");
     const record = { version: "cotal-seat-record/v2", state: "asleep", agent: { name: "sleeper", identity: { mode: "open", id: newIdentity().id, lifecycleUid: life }, launch: { allowSubscribe: [], source: { kind: "persona" } } } } as unknown as Parameters<typeof retireFencedSleepingSeat>[4];
     await quiet(() => retireFencedSleepingSeat(manager as unknown as Manager, manager.config as never, manager.startState as never, "sleeper", record));
-    check("ending an agent that sleeps does the same", await until(() => gone(home), 5_000) && signedOut.at(-1) === home, readdirSync(home));
+    check("ending an agent that sleeps does the same", await until(() => gone(home), 5_000), readdirSync(home));
   }
   {
     const life = mintLifecycleUid(), home = serving("closing", life), child = await runs(home, life);
     programs.push(child);
-    const before = signedOut.length;
     const held = handleOf("closing", { status: () => "running", stop: () => { throw new Error("the stop was refused"); }, waitForExit: () => new Promise(() => {}) });
     const failed = await quiet(() => managerWith("closing", life, held).teardownManagedAgents().then(() => undefined, (error: Error) => error.message));
     check("a Manager that closes says that it couldn't stop the agent", !!failed?.includes("could not prove every seat exited"), failed);
     check("from then on no start can use the agent's sign-in", readSeatSignIn(home)?.state.kind === "ending" && await claimSeatSignIn(home, life, 0) === "ending" && await claimSeatSignIn(home, mintLifecycleUid(), 0) === "ending");
     await new Promise((next) => setTimeout(next, 1_500));
-    check("but it stays as long as the agent's program runs, and nobody is signed out", existsSync(join(home, AUTH)) && signedOut.length === before && child.exitCode === null);
+    check("but it stays as long as the agent's program runs", existsSync(join(home, AUTH)) && child.exitCode === null);
     await ends(child);
-    check("it goes as soon as that program has ended", await until(() => gone(home), 8_000) && signedOut.at(-1) === home, readdirSync(home));
+    check("it goes as soon as that program has ended", await until(() => gone(home), 8_000), readdirSync(home));
   }
   {
     const one = waiting("worker");
@@ -139,7 +137,7 @@ try {
     const reply = await quiet(() => manager.startAgent({ name: "worker", agent: APP, events: false }, undefined, { onLaunched: () => { throw new Error("the start failed after the launch"); } }));
     launching = undefined;
     check("a start that fails after the Manager accepted it", !reply.ok && !!reply.error?.includes("the start failed after the launch") && life !== undefined, { reply, life });
-    check("leaves no sign-in", await until(() => gone(one.home), 5_000) && signedOut.at(-1) === one.home, readdirSync(one.home));
+    check("leaves no sign-in", await until(() => gone(one.home), 5_000), readdirSync(one.home));
     check("so the next command has the person sign in again", waiting("worker").state.kind === "waiting");
   }
 } finally {

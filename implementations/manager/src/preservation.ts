@@ -31,7 +31,7 @@ import type { AgentHandle } from "./runtime/index.js";
 import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
-import { seatLifeEnded, type SeatLifeParts } from "./seat-life-end.js";
+import { seatLifeEnded } from "./seat-life-end.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { retainedAccess } from "./retained-access.js";
 
@@ -278,7 +278,7 @@ export class Preservation {
   /** The attempts whose fence waits for the startup sweep. An aborted one is taken out. */
   private readonly waitingForRecovery = new Map<string, Promise<ManagerPreservationPlan>>();
 
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: PreservationDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "seatStop"> & SeatLifeParts) {
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: PreservationDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "seatStop">) {
     if (deps.owner) managerPreservation.set(deps.owner, this);
   }
 
@@ -750,7 +750,7 @@ export class Preservation {
       managed.filter((a) => !a.suppressCleanup).map((a) => {
         // Retired here on every mesh, the open mesh included, which runs no teardown of its own.
         const settled = !keepsLaunchFile(a.launch) || this.dropInlineSnapshot(a.name, a.lifecycleUid, a.launch);
-        seatLifeEnded(this.config.workspaceRoot, a.lifecycleUid, this.parts);
+        seatLifeEnded(this.config.workspaceRoot, a.lifecycleUid);
         return this.deprovision({ ...this.parts.seatStop.teardownTarget(a), ...(settled ? { snapshotSettled: true as const } : {}) }).catch((e) => console.error(`deprovision ${a.name} (${a.id}) on shutdown: ${rejectionText(e)}`));
       }),
     );
@@ -1355,7 +1355,7 @@ export class Preservation {
     if (!owed || this.deps.recordPendingRetirement(target, true)) this.dropSeatRecord(a);
     this.logSeatReaped(a, { kind: "stopped-shutdown" });
     if (keepsLaunchFile(a.launch)) this.dropInlineSnapshot(a.name, a.lifecycleUid, a.launch);
-    seatLifeEnded(this.config.workspaceRoot, a.lifecycleUid, this.parts);
+    seatLifeEnded(this.config.workspaceRoot, a.lifecycleUid);
     // Nothing starts this lifecycle again, so its local secrets go whatever the service answers.
     const unshredded: CleanupFailure[] = [];
     await this.deps.shredUserSecrets(unshredded, a.secretPaths ?? {});

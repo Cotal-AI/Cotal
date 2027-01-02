@@ -150,7 +150,7 @@ export class ManagedStaticLifecycle {
   startupRecovery: Promise<void> | undefined;
   private staticReconcileDrainWaiters: Array<() => void> = [];
   private staticReconcileStopping = false;
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: ManagedStaticLifecycleDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "brokerTransport" | "harnessResolution" | "seatLaunch">) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: ManagedStaticLifecycleDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "brokerTransport" | "seatLaunch">) {}
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
   private get auth() { return this.state.auth; }
   private get userMode() { return this.state.userMode; }
@@ -238,7 +238,7 @@ export class ManagedStaticLifecycle {
     // The process goes before its footprint: reap the orphan seat by reference, then tear down.
     const reapThenCleanup = async (): Promise<void> => {
       await this.deps.reapOrphanSeat(a);
-      seatLifeEnded(this.config.workspaceRoot, a.lifecycleUid, this.parts);
+      seatLifeEnded(this.config.workspaceRoot, a.lifecycleUid);
       await cleanup();
     };
     try {

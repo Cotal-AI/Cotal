@@ -42,11 +42,12 @@ cotal spawn --harness codex --name reviewer --space SPACE --own-sign-in
 
 Codex opens its own sign-in. When you've finished it, Cotal starts the agent and shows it in the terminal. Add `--detach` to start it without showing it. The agent runs in the background service, so you can close the terminal.
 
-- **How long it lasts.** The sign-in belongs to this one agent, and stays through restarts, sleep and wake. It goes when you end the agent for good or remove the space from this computer. Cotal then runs Codex's own sign-out for it and deletes it from the computer. Cotal can't tell whether OpenAI has ended it too.
+- **How long it lasts.** The sign-in belongs to this one agent, and stays through restarts, sleep and wake. When you end the agent for good or remove the space from this computer, Cotal deletes it from the computer.
+- **At OpenAI** it stays valid after that, and Cotal can't end it there. Codex's own sign-out may also sign you out of Codex on your other computers, so Cotal doesn't run it for an agent.
 - **It can't be renewed.** If Codex stops accepting it, end the agent, which also ends its conversation, and start a new one.
 - **If the agent doesn't start,** Cotal deletes the sign-in again. If it can't do that at once, the background service does it later.
-- **Sign out earlier.** **Agent apps** in the Cotal app lists every agent that has its own sign-in. **Sign out** there ends the agent and its conversation. An agent that sleeps can't go on afterwards, also not with your own sign-in. If Cotal can't read which agent a sign-in belongs to, the list shows its folder, and no agent can use it.
-- **Your own sign-in** in Codex isn't used or changed.
+- **Sign out earlier.** **Agent apps** in the Cotal app lists every agent that has its own sign-in. **Sign out** there ends the agent and its conversation, and deletes the sign-in from this computer. An agent that sleeps can't go on afterwards, also not with your own sign-in. If Cotal can't read which agent a sign-in belongs to, the list shows its folder, and no agent can use it.
+- **Your own sign-in** in Codex isn't used or changed. If you sign out of Codex yourself, or sign in again with the same account, OpenAI may end the agent's sign-in too.
 
 The option works in spaces that people sign in to and that the background service connects this computer to. A space that you started with `cotal up` isn't one of them. On a computer where agents can use your own sign-in, Cotal refuses the option and says so.
 

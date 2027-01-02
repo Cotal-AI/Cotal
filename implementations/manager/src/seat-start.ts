@@ -1442,7 +1442,7 @@ export class SeatStart {
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });
       // A failed removal is logged, never thrown, so the grant's teardown below is still scheduled.
       const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid, { unresolvedLaunchOptionKeys });
-      if (skillStoreUid) seatLifeEnded(this.config.workspaceRoot, skillStoreUid, this.parts);
+      if (skillStoreUid) seatLifeEnded(this.config.workspaceRoot, skillStoreUid);
       // Minted but never handed to a live slot (buildLaunch / runtime.spawn threw after mint) → tear the
       // orphan down (detached, fail-loud) so a failed spawn leaves no creds/durables behind (#159 B).
       if (provisioned) {

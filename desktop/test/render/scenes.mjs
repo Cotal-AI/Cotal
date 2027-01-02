@@ -47,7 +47,7 @@ const twoOpenFolders = { step: "cotal-home", outcome: "needs-you", found: "/home
 
 const signOutApp = { ...apps[0], signOut: true, signIn: true };
 /** Two agents that have a Codex sign-in for themselves. One runs, and the other one doesn't. */
-const ownSignInApp = { ...apps[1], ownSignIns: [{ id: "acme-release-notes-0123456789ab", space: "acme", agent: "release-notes", lifecycleUid: "uid-release-notes" }, { id: "acme-triage-0123456789ab", space: "acme", agent: "triage", lifecycleUid: "uid-triage" }] };
+const ownSignInApp = { ...apps[1], maker: "OpenAI", ownSignIns: [{ id: "acme-release-notes-0123456789ab", space: "acme", agent: "release-notes", lifecycleUid: "uid-release-notes" }, { id: "acme-triage-0123456789ab", space: "acme", agent: "triage", lifecycleUid: "uid-triage" }] };
 const ownSignIns = { ...working, platform: "win32", apps: [apps[0], ownSignInApp, ...missing] };
 const signOutHome = { ...working, apps: [signOutApp, ...apps.slice(1)] };
 const maintained = { ...apps[1], signOut: true, update: true, remove: true };
@@ -276,8 +276,8 @@ export const scenes = [
     expect: waitForText(/To use another account, sign in again afterwards/), waits: true },
   { name: "app-own-sign-in", native: ownSignIns, act: apps_, expect: waitForText("release-notes in acme has a Codex sign-in of its own.") },
   { name: "app-own-sign-in-unread", native: { ...ownSignIns, apps: [apps[0], { ...ownSignInApp, unreadSignIns: ["C:\\Users\\Ada\\AppData\\Local\\Cotal\\daemon\\acme\\manager\\.cotal\\codex\\acme-docs-0123456789ab"] }, ...missing] }, act: apps_, expect: waitForText("If you don't need it, delete that folder.") },
-  { name: "app-own-sign-in-asks", native: ownSignIns, act: steps(apps_, signOutOwn("release-notes")), expect: waitForText("This ends release-notes and its conversation for good. Your own Codex sign-in stays."), waits: true },
-  { name: "app-own-sign-in-asleep", native: ownSignIns, act: steps(apps_, signOutOwn("triage")), expect: waitForText("triage isn't running now. Without this sign-in it can't go on with its conversation. Your own Codex sign-in stays."), waits: true },
+  { name: "app-own-sign-in-asks", native: ownSignIns, act: steps(apps_, signOutOwn("release-notes")), expect: waitForText("This ends release-notes and its conversation for good. Cotal deletes the sign-in from this computer. It doesn't end it at OpenAI. Your own Codex sign-in stays."), waits: true },
+  { name: "app-own-sign-in-asleep", native: ownSignIns, act: steps(apps_, signOutOwn("triage")), expect: waitForText("triage isn't running now. Without this sign-in it can't go on with its conversation. Cotal deletes the sign-in from this computer. It doesn't end it at OpenAI. Your own Codex sign-in stays."), waits: true },
   { name: "app-own-sign-in-ended", native: { ...ownSignIns, replies: { "agent-app-sign-out": { app: { ...ownSignInApp, ownSignIns: ownSignInApp.ownSignIns.slice(1) } } } }, act: steps(apps_, signOutOwn("release-notes"), press("button", "End the agent and sign out")), expect: async page => {
     await page.getByRole("button", { name: "Sign out: Codex for release-notes in acme" }).waitFor({ state: "detached" });
     await waitForText("triage in acme has a Codex sign-in of its own.")(page);

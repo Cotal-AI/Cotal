@@ -122,7 +122,7 @@ export class NamesCapacity {
    *  count-only, lazily-pruned recycle floor (P4c). Pruned + summed into the ceiling gate. */
   private cooling: number[] = [];
 
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: NamesCapacityDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "harnessResolution" | "seatStop">) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: NamesCapacityDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "seatStop">) {}
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
   private get userMode() { return this.state.userMode; }
 
@@ -326,7 +326,7 @@ export class NamesCapacity {
       // the teardown, which retries it and reports what it could not remove.
       if (!keepsLaunchFile(a.launch) || this.deps.dropInlineSnapshot(a.name, a.lifecycleUid, a.launch)) target.snapshotSettled = true;
       // The seat's harness store and its own sign-in go with it the same way, since nothing else removes them.
-      seatLifeEnded(this.config.workspaceRoot, a.lifecycleUid, this.parts);
+      seatLifeEnded(this.config.workspaceRoot, a.lifecycleUid);
       this.deps.trackDeprovision(target);
     }
   }

@@ -638,10 +638,9 @@ export interface SeatOwnSignIn {
   readonly credentials: string;
   /** Why no agent can have one on this computer, in whole sentences, or undefined when one can. It changes nothing. */
   unavailable(): string | undefined;
-  /** Let the person sign in. The harness gets this process's terminal directly. Throws unless its sign-in lies in `home` afterwards. */
+  /** Let the person sign in. The harness gets this process's terminal directly. Throws unless its sign-in lies in `home` afterwards, and
+   *  before the harness starts where one lies there already. */
   signIn(home: string, programs: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath">): Promise<void>;
-  /** The harness's own sign-out, for this `home` only. It ends within seconds, whatever the maker's server answers. */
-  signOut(home: string, programs: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath">): Promise<void>;
 }
 
 /** Why agents of one type can't start on this computer, or may not. */
