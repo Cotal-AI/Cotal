@@ -927,6 +927,13 @@ side, and a second change of the same app is refused with `LIFECYCLE_BLOCKED`. T
 install itself, whatever state the service is in. It hands the other changes to the service, and holds a
 second lock for the app (`agent-app-<name>.asked.lock`) from before it asks until the answer.
 
+Cotal downloads an app's installer script whole, up to 4 MB, before any of it runs. A download that fails or is cut off runs
+nothing. After an install, and after an update that runs the installer again, Cotal writes
+`<COTAL_HOME>/daemon/agent-apps/installed/<app>.script.json`. It holds the script's address and SHA-256, the SHA-256 of the
+program that starts the app, the app's version and the time. For Hermes and pi that program is only a small starter. The file
+stays on this computer, Cotal decides nothing by it, and removing the app through Cotal removes it. It says what ran, and doesn't
+show that the maker wrote it.
+
 An install and a check of the agent apps never restart the service. Each hosted Manager reads the account's own `PATH`
 when it starts an agent and when it is asked for its status, so it finds a new app while other agents run. Only
 `cotal daemon setup` and Repair restart the service so that its recorded `PATH` has the app's folder too. An app window

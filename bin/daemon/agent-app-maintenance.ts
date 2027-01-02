@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, posix, sep, win32 } from "node:path";
 import { fileReplacer, writeSecretFileAtomic, type HarnessInstall, type HarnessRemove, type HarnessUpdate } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
+import { forgetRanScript } from "./agent-app-script.js";
 import { cancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
 import type { DaemonPaths } from "./endpoint.js";
 
@@ -316,6 +317,7 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
     if (!declaredPathsGone(declaration.paths)) throw unknownOutcome();
     try {
       rmSync(agentAppReceiptFile(host.paths, app.name));
+      forgetRanScript(host.paths, app.name);
       const left = await host.fresh(app, host.path, true);
       return left.state === "missing" ? left : { ...left, otherCopy: true };
     } catch { throw unknownOutcome(); }
@@ -328,6 +330,7 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
     try { writeSecretFileAtomic(agentAppReceiptFile(host.paths, app.name), `${JSON.stringify(receipt)}\n`); } catch { throw unknownOutcome(); }
   } else if (operation === "remove") {
     try { rmSync(agentAppReceiptFile(host.paths, app.name)); } catch { throw unknownOutcome(); }
+    forgetRanScript(host.paths, app.name);
   }
   return fresh;
 }

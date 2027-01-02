@@ -15,4 +15,5 @@ smoke:daemon-full-access
 smoke:program-compile-cache
 smoke:desktop-waiting-bridge
 smoke:daemon-agent-app-status-win
+smoke:daemon-agent-app-script-win
 smoke:manager-claude-mac-sleep

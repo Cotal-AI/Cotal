@@ -2,20 +2,21 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { mkSecretDir, registry, writeSecretFileCreateOnly, type Connector } from "@cotal-ai/core";
 import { ConnectorInventory } from "../../implementations/manager/src/connector-inventory.js";
 import { homeCotalDir, OFFICIAL_CONNECTORS, resolveOnPath, win32ProcessBinding, type Win32ProcessPin } from "@cotal-ai/workspace";
 import { skipSuite } from "@cotal-ai/smoke-kit";
+import { scriptRecordFile } from "../daemon/agent-app-script.js";
 import { desktopAppBinary } from "../daemon/desktop-agent-apps.js";
 import { resolveHarness } from "../../implementations/manager/src/harness-resolution.js";
 import { windowsApplicationPath } from "../daemon/desktop-path.js";
-import { daemonPaths } from "../daemon/endpoint.js";
+import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { windowsManagerHost } from "../daemon/manager-host-win32.js";
 import type { ManagerTicket } from "../daemon/manager-host.js";
 import { watchCodexProcesses } from "./codex-windows-process-census.js";
@@ -86,6 +87,17 @@ async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, 
   return frames;
 }
 
+/** Cotal keeps what ran: OpenAI's script by its digest, and the program it left. */
+function verifyScriptRecord(program: string, version: string | undefined) {
+  const paths = daemonPathsFor(daemonHome);
+  const { recordedAt, scriptSha256, ...record } = JSON.parse(readFileSync(scriptRecordFile(paths, "codex"), "utf8"));
+  assert.deepEqual(record, { v: 1, app: "codex", script: "https://chatgpt.com/codex/install.ps1", programSha256: createHash("sha256").update(readFileSync(program)).digest("hex"), version });
+  assert.match(scriptSha256, /^[0-9a-f]{64}$/);
+  assert.ok(Number.isFinite(Date.parse(recordedAt)));
+  assert.deepEqual(readdirSync(join(paths.state, "agent-apps", "scripts")), [], "no folder of a run is left");
+  console.log("[Codex smoke] the record names the script and the program");
+}
+
 /** Use the same command discovery as OpenAI's script, without calling the npm shim. */
 async function seedNpmConflict() {
   const prefix = join(root, "npm");
@@ -146,7 +158,7 @@ proof: try {
     import child from 'node:child_process';
     import { syncBuiltinESMExports } from 'node:module';
     const spawn = child.spawn;
-    child.spawn = (file, args, opts) => args.some(arg => arg.includes('irm') && arg.includes('chatgpt.com/codex/install.ps1'))
+    child.spawn = (file, args, opts) => args.some(arg => arg.includes('Invoke-WebRequest') && arg.includes('chatgpt.com/codex/install.ps1'))
       ? spawn(process.execPath, ['-e', 'console.error(process.argv[1]); process.exitCode = 1;', ${JSON.stringify(unexpectedLine)}], opts)
       : spawn(file, args, opts);
     syncBuiltinESMExports();
@@ -173,6 +185,7 @@ proof: try {
     const selected = JSON.parse(readFileSync(selectionFile, "utf8"));
     assert.match(selected.executable, /\\cotal-standalone-[A-Za-z0-9]{6}\\bin\\codex\.exe$/);
     assert.equal(dirname(dirname(dirname(selected.executable))), dirname(bin));
+    verifyScriptRecord(selected.executable, refused.result?.app?.version);
     assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
     assert.equal(readFileSync(join(bin, "rg.exe"), "utf8"), "old ripgrep fixture");
     const { path: accountPath } = windowsApplicationPath();
@@ -225,6 +238,7 @@ proof: try {
   assert.ok(existsSync(record), "the desktop bridge wrote the record in the default Windows profile");
   assert.ok(!existsSync(journal), "the verified replacement consumed the approval journal");
   npm.verify();
+  verifyScriptRecord(join(bin, "codex.exe"), done.result?.app?.version);
   console.log("[Codex smoke] 3: replacement verified");
   const replay = await request(census, "repeat completed update", { replace: true, resume: true, completed: true });
   assert.equal(replay.at(-1)?.result?.app?.version, done.result?.app?.version);

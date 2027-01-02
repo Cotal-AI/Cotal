@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { connect } from "node:net";
 import { tmpdir, userInfo } from "node:os";
@@ -11,6 +11,7 @@ import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
+import { scriptRecordFile } from "../daemon/agent-app-script.js";
 import { agentAppReceiptFile, maintainAgentApp, maintenanceOffers, recordAgentAppInstall, runningAgentCount } from "../daemon/agent-app-maintenance.js";
 import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
@@ -115,6 +116,12 @@ function request(target: ReturnType<typeof fixture>, op: string, name = "claude"
 }
 
 const last = (frames: Frame[]) => frames.at(-1)!;
+const sha256 = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
+/** What Cotal wrote down about the maker's script that it ran. */
+const scriptRecord = (target: ReturnType<typeof fixture>, name: string): Record<string, unknown> | undefined => {
+  const file = scriptRecordFile(target.paths, name);
+  return existsSync(file) ? { ...JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>, mode: statSync(file).mode & 0o777 } : undefined;
+};
 let checks = 0;
 async function codexStandaloneRemoval(): Promise<void> {
   const home = join(root, "codex-removal");
@@ -284,6 +291,11 @@ async function installedLifecycle(): Promise<void> {
     const receipt = JSON.parse(readFileSync(agentAppReceiptFile(target.paths, "claude"), "utf8"));
     assert.deepEqual(Object.keys(receipt).sort(), ["app", "installedAt", "method", "v", "version"], "install receipt contains no command, URL, output or credential"); checks++;
     assert.equal(receipt.version, "1.0.0", "install receipt records the freshly verified version"); checks++;
+    // The stand-in curl serves this file as it is, so its digest is the digest of what the shell got.
+    const served = sha256(join(target.dir, "installers", "claude.ai")), written = scriptRecord(target, "claude");
+    assert.deepEqual({ ...written, recordedAt: typeof written?.recordedAt }, { v: 1, app: "claude", script: "https://claude.ai/install.sh", scriptSha256: served,
+      programSha256: sha256(join(target.env.HOME!, ".local", "bin", "claude")), version: "1.0.0", recordedAt: "string", mode: 0o600 }, "the record beside the receipt names the script that ran and the program it left"); checks++;
+    assert.doesNotMatch(JSON.stringify(install), new RegExp(served), "no answer names the digest"); checks++;
   const listed = last(await request(target, "agent-apps", "claude", { name: undefined }));
     const rows = (listed.result as { apps?: { name: string; update?: boolean; remove?: boolean }[] } | undefined)?.apps;
     const claude = rows?.find(row => row.name === "claude");
@@ -291,6 +303,7 @@ async function installedLifecycle(): Promise<void> {
     const update = await request(target, "agent-app-update");
     assert.equal(last(update).result?.app?.version, "2.0.0", "declared update returns the fresh changed version"); checks++;
     assert.equal(JSON.parse(readFileSync(agentAppReceiptFile(target.paths, "claude"), "utf8")).version, "2.0.0", "verified update advances Cotal's removal receipt"); checks++;
+    assert.deepEqual(scriptRecord(target, "claude"), written, "an update by the app itself runs no script, so the record stays as it was"); checks++;
     // Somebody keeps Claude Code's own settings in the folder around its versions.
     const around = join(target.env.HOME!, ".local", "share", "claude"), kept = [".credentials.json", "settings.json"].map(name => join(around, name));
     for (const file of kept) writeFileSync(file, "keep");
@@ -299,6 +312,7 @@ async function installedLifecycle(): Promise<void> {
     assert.equal(existsSync(join(around, "versions")), false, "receipt-backed removal deletes the second declared path"); checks++;
     assert.deepEqual(kept.map(file => readFileSync(file, "utf8")), ["keep", "keep"], "what lies beside the versions stays"); checks++;
     assert.equal(existsSync(agentAppReceiptFile(target.paths, "claude")), false, "verified removal deletes its install receipt"); checks++;
+    assert.equal(scriptRecord(target, "claude"), undefined, "and the record of its script"); checks++;
   } finally { await target.stop(); }
 }
 
@@ -307,12 +321,19 @@ async function openCodeRemoval(): Promise<void> {
   const target = fixture("opencode"); await ready(target);
   const home = (...parts: string[]) => join(target.env.HOME!, ...parts);
   try {
-    assert.equal(last(await request(target, "agent-app-install", "opencode")).ok, true, "OpenCode installs through the real service"); checks++;
+    // Nothing can be written where the record belongs.
+    const record = scriptRecordFile(target.paths, "opencode");
+    mkdirSync(join(record, "in the way"), { recursive: true, mode: 0o700 });
+    assert.deepEqual([last(await request(target, "agent-app-install", "opencode")).ok, existsSync(agentAppReceiptFile(target.paths, "opencode"))], [true, true], "OpenCode installs through the real service, also without a record of its script"); checks++;
     const removed = last(await request(target, "agent-app-remove", "opencode"));
     assert.deepEqual([removed.ok, removed.result?.app?.state, removed.result?.otherCopy], [true, "missing", undefined], `removing OpenCode says that it is gone: ${JSON.stringify(removed)}`); checks++;
     assert.deepEqual([home(".opencode", "bin", "opencode"), home(".opencode", "bin", "opencode2"), home(".cache", "opencode"), home(".opencode", "agents", "mine.md")].map(existsSync), [false, false, false, true],
       "removing OpenCode deletes its program and its cache and keeps the person's own agents"); checks++;
+    rmdirSync(join(record, "in the way")); rmdirSync(record);
     await request(target, "agent-app-install", "opencode");
+    assert.equal(scriptRecord(target, "opencode")?.version, "2.6.7"); checks++;
+    // As an install from before Cotal wrote this down.
+    rmSync(record);
     // Another copy of the same version, ahead of Cotal's own on the PATH.
     const other = home(".local", "bin", "opencode"), receipt = agentAppReceiptFile(target.paths, "opencode"), program = readFileSync(home(".opencode", "bin", "opencode"), "utf8");
     mkdirSync(home(".local", "bin"), { recursive: true });
@@ -356,7 +377,12 @@ async function piAndJcode(): Promise<void> {
     ]) {
       const installed = last(await request(target, "agent-app-install", name)), offered = await row(name);
       assert.deepEqual([installed.ok, offered?.version, offered?.update, offered?.remove], [true, "1.0.0", true, true], `${name}: an installed copy offers both: ${JSON.stringify([installed, offered])}`); checks++;
+      const script = join(target.dir, "installers", name === "pi" ? "pi.dev" : "jcode.sh"), first = sha256(script);
+      assert.equal(scriptRecord(target, name)?.scriptSha256, first, `${name}: the install's script is written down`); checks++;
+      writeFileSync(script, `${readFileSync(script, "utf8")}# A later version of the script.\n`);
       const updated = last(await request(target, "agent-app-update", name)), version = name === "pi" ? "1.1.0" : "1.0.0";
+      // pi updates itself. Jcode's update runs its maker's script again.
+      assert.equal(scriptRecord(target, name)?.scriptSha256, name === "pi" ? first : sha256(script), `${name}: the record names the script that ran last`); checks++;
       assert.deepEqual([updated.ok, updated.result?.app?.version, updated.result?.app?.remove], [true, version, true], `${name}: an update through Cotal keeps Remove: ${JSON.stringify(updated)}`); checks++;
       // Somebody's own copy of the same version comes first on PATH.
       const command = gone[0]!, own = join(target.dir, "native", name);

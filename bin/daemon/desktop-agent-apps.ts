@@ -7,7 +7,6 @@ import type { Socket } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import { registry, type Connector, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller, type LaunchObstacle } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
@@ -19,6 +18,7 @@ import { appSignOutRunning, appSignOutState, readSignOutInventory, stopReviewedA
 import { providerKeysFor } from "./agent-app-provider-keys.js";
 import { appCopyIdentity, maintainAgentApp, maintenanceOffers, recordAgentAppInstall } from "./agent-app-maintenance.js";
 import { withPathChange } from "./agent-app-admission.js";
+import { recordRanScript, scriptCollector, scriptTimeoutMs, sha256Of, windowsScriptCommand, withWindowsDigest, type ScriptUse } from "./agent-app-script.js";
 import { cancelled, stopIfCancelled } from "./cancelled.js";
 import type { DaemonPaths } from "./endpoint.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
@@ -173,8 +173,9 @@ const NOT_STARTED: Ran = { code: null, timedOut: false, cancelled: true, tail: [
  *  had already exited. Once a stop has come and the child has exited, the run settles when its output closes, or OUTPUT_GRACE_MS
  *  later with what it has read, whichever is first; with no stop, it settles once the child has exited and closed its output.
  *  This side of the child's output is never closed: after the settle, output that arrives is read and dropped, so a process the
- *  child started keeps running and can keep writing. A cancel that is already there starts no child. `work` is told before the child starts, and then its number. Exported for the smoke only. */
-export function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal; work?: ChangeWork }): Promise<Ran> {
+ *  child started keeps running and can keep writing. With `output`, that gets the child's standard output and only its errors are lines.
+ *  A cancel that is already there starts no child. `work` is told before the child starts, and then its number. Exported for the smoke only. */
+export function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: Uint8Array; output?: (chunk: Buffer) => void; verbatim?: boolean; signal?: AbortSignal; work?: ChangeWork }): Promise<Ran> {
   if (opts.signal?.aborted) return Promise.resolve(NOT_STARTED);
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
@@ -215,8 +216,9 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
         } else opts.emit?.(line);
       }
     };
-    child.stdout!.on("data", take); child.stderr!.on("data", take);
-    if (opts.input) opts.input.pipe(child.stdin!).on("error", () => undefined);
+    const read = opts.output ?? take;
+    child.stdout!.on("data", read); child.stderr!.on("data", take);
+    if (opts.input) child.stdin!.on("error", () => undefined).end(opts.input);
     // The first stop fixes its cause. Before Cotal has seen the child's exit, it kills the child at once; after, it sends no
     // signal. Once a stop has come and the child has exited, in either order, the run settles when its output closes, or
     // OUTPUT_GRACE_MS later with what it has read: a process the child started can keep the output open for as long as it runs.
@@ -256,7 +258,7 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
       clearTimeout(timer); clearTimeout(grace); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel);
       if (partial.trim()) take(Buffer.from("\n"));
       // A piped stdout or stderr is a net.Socket (lib/internal/child_process.js createSocket), which has unref().
-      for (const stream of [child.stdout, child.stderr] as Socket[]) { stream.off("data", take); stream.on("data", () => undefined); stream.unref(); }
+      for (const stream of [child.stdout, child.stderr] as Socket[]) { stream.off("data", stream === child.stdout ? read : take); stream.on("data", () => undefined); stream.unref(); }
       const stopped = killed && stoppedBy !== undefined;
       resolve({ code, timedOut: stopped && stoppedBy === "time-limit", cancelled: stopped && stoppedBy === "cancel" && code !== 0, tail: [...tail], blockedFolder });
     };
@@ -474,17 +476,32 @@ export function serviceAgentAppBinDirs(os: "darwin" | "linux", home = userHome()
   return [...new Set(dirs.filter(dir => dir.startsWith("/") && dir.length <= 4096 && !/[\u0000-\u001f\u007f]/u.test(dir)))];
 }
 
-/** Run the maker's installer: on macOS and Linux its script is downloaded with curl and piped to the
- *  shell the maker names, as its instructions say; on Windows PowerShell downloads and runs it.
- *  If curl does not start, refuse the download without starting the shell. If the shell does not start,
- *  stop the curl that was going to feed it.
+/** The maker's script, whole. Nothing of it has run. Undefined when the person stopped it. */
+async function fetchScript(curl: string, address: string, env: NodeJS.ProcessEnv, signal?: AbortSignal, work?: ChangeWork): Promise<Buffer | undefined> {
+  const tooLarge = new AbortController(), download = scriptCollector(() => tooLarge.abort());
+  const failed = (why: string) => new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${address}${why}`);
+  let ran: Ran;
+  try {
+    ran = await run(curl, ["-fsSL", "--proto", "=https", "--tlsv1.2", address], { env, timeoutMs: scriptTimeoutMs, output: download.take, work,
+      signal: signal ? AbortSignal.any([signal, tooLarge.signal]) : tooLarge.signal });
+  } catch { throw failed(""); }
+  if (download.problem) throw failed(`: ${download.problem}`);
+  if (ran.cancelled) return undefined;
+  if (ran.timedOut) throw failed(" within 2 minutes");
+  if (ran.code !== 0) throw failed(ran.tail.length ? `: ${ran.tail.at(-1)}` : "");
+  return download.script();
+}
+
+/** Run the maker's installer, and note in `script` what ran. On macOS and Linux curl downloads its script, and the shell that the maker
+ *  names gets it on its input, as the maker's instructions pipe it. On Windows PowerShell downloads and runs it. Either way nothing
+ *  of the script runs before all of it is there, and a download that failed starts nothing.
  *  The installer runs with the PATH the account has once the app adds its folder (prepended on macOS
  *  and Linux as the startup line does, appended on Windows as the user PATH is), so an installer
  *  that checks the PATH it runs with does not stop to ask about it with no terminal. One that reads
  *  the stored user PATH (Codex on Windows) still adds its folder there itself.
  *  curl and the shell are still found on the account's own PATH.
- *  `signal` ends the installer and its download at once. */
-async function runInstaller(installer: HarnessInstaller, path: string, { emit, replacement, alternate, signal, work }: { emit?: Emit; replacement?: Emit; alternate?: string; signal?: AbortSignal; work?: ChangeWork } = {}): Promise<Ran> {
+ *  `signal` ends the installer or its download at once. */
+async function runInstaller(installer: HarnessInstaller, path: string, { emit, replacement, alternate, signal, work, script }: { emit?: Emit; replacement?: Emit; alternate?: string; signal?: AbortSignal; work?: ChangeWork; script?: ScriptUse } = {}): Promise<Ran> {
   if (signal?.aborted) return NOT_STARTED;
   const env = { ...process.env, PATH: path, ...installer.env };
   const dir = folder(installer.binDir);
@@ -503,66 +520,29 @@ async function runInstaller(installer: HarnessInstaller, path: string, { emit, r
       for (const key of Object.keys(windowsEnv)) if (key.toUpperCase() === "CODEX_HOME") delete (windowsEnv as NodeJS.ProcessEnv)[key];
       if (codexHome && win32.isAbsolute(codexHome)) Object.assign(windowsEnv, { CODEX_HOME: codexHome });
     }
-    // A script that stops by throwing leaves its own sentence as the last line, not a PowerShell error record.
-    const fetch = installer.script === codexWindowsInstaller
-      ? `try { $installer = irm '${installer.script}' -ErrorAction Stop } catch { throw "Could not download OpenAI’s Codex installer: $($_.Exception.Message)" }; $installer | iex`
-      : `irm '${installer.script}' | iex`;
-    // Windows PowerShell redraws its progress bar for every block it downloads. Nobody sees it here, and it slows a large download many times over.
-    const command = `$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { ${fetch} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
-    if (replacement) {
+    const command = windowsScriptCommand(installer.script, installer.script === codexWindowsInstaller ? "Could not download OpenAI’s Codex installer" : undefined);
+    return await withWindowsDigest(script, installer.script, async digest => {
+      Object.assign(windowsEnv, digest);
+      if (!replacement) {
+        if (alternate) Object.assign(windowsEnv, { CODEX_NON_INTERACTIVE: "1", CODEX_INSTALL_DIR: alternate, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" });
+        return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: windowsEnv, timeoutMs, signal, work, ...(emit ? { emit } : {}) });
+      }
       // ConPTY builds its environment block from these entries verbatim, including differently cased Path keys.
       const replaceEnv = Object.fromEntries(Object.entries(windowsEnv).filter(([key]) => key === "PATH" || key.toUpperCase() !== "PATH"));
       Object.assign(replaceEnv, { CODEX_NON_INTERACTIVE: "0", CODEX_INSTALL_DIR: dir, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" });
       return await replaceStandaloneCodex(powershell, win32.join(root, "System32", "taskkill.exe"), command, dir, replaceEnv, timeoutMs, replacement, shownLine, signal);
-    }
-    if (alternate) Object.assign(windowsEnv, { CODEX_NON_INTERACTIVE: "1", CODEX_INSTALL_DIR: alternate, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" });
-    return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: windowsEnv, timeoutMs, signal, work, ...(emit ? { emit } : {}) });
+    });
   }
   const curl = resolveOnPath("curl", env);
   const shell = resolveOnPath(installer.shell ?? "sh", env);
   if (!curl || !shell) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${!curl ? "curl" : installer.shell} is not on this account's PATH, and the installer needs it`);
-  const download = spawn(curl, ["-fsSL", "--proto", "=https", "--tlsv1.2", installer.script], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  const downloaded = new Promise<number | null>(resolve => {
-    download.once("error", () => resolve(-1));
-    if (download.pid !== undefined) download.once("close", resolve);
-  });
-  if (download.pid === undefined) {
-    await downloaded;
-    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}`);
-  }
-  let downloadError = "";
-  download.stderr.on("data", (chunk: Buffer) => { downloadError = shownLine(chunk.toString("utf8")) || downloadError; });
-  const waitForDownload = async () => {
-    const timer = new AbortController();
-    try { return await Promise.race([downloaded, delay(OUTPUT_GRACE_MS, undefined, { signal: timer.signal })]); }
-    finally { timer.abort(); }
-  };
-  let code: number | null | undefined;
-  let ran: Ran | undefined;
-  let sent = false;
-  try {
-    ran = await run(shell, [], { env: installerEnv, timeoutMs, signal, work, ...(emit ? { emit } : {}), input: download.stdout });
-    // The shell reads the end of its script only after curl's output has ended. A shell that ended before that ended by itself.
-    sent = download.stdout.readableEnded;
-  } finally {
-    // Curl runs outside the installer's process group, so stopping the shell does not stop the download.
-    if (ran === undefined || ran.cancelled) download.kill("SIGKILL");
-    code = await waitForDownload();
-    if (code === undefined && ran !== undefined) {
-      download.kill("SIGKILL");
-      code = await waitForDownload();
-    }
-    if (code === undefined) {
-      download.stdout.destroy();
-      download.stderr.destroy();
-      download.unref();
-    }
-  }
-  // The installer's own result stands when a stop or another signal ended it, or when it exited before curl's output ended.
-  // Otherwise the download is refused unless curl exited 0. `code` is undefined when curl has not closed, which a process it
-  // started can cause by keeping its error output open, so curl's own exit decides then.
-  if (!ran.timedOut && !ran.cancelled && ran.code !== null && sent && (code ?? download.exitCode) !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
-  return ran;
+  const caller = process.ppid, began = Date.now();
+  const saved = await fetchScript(curl, installer.script, env, signal, work);
+  if (!saved) return NOT_STARTED;
+  // The app that asked is gone, so nothing waits for its installer.
+  if (process.ppid !== caller) return { code: null, timedOut: false, tail: [] };
+  if (script) script.ran = { address: installer.script, sha256: sha256Of(saved) };
+  return await run(shell, [], { env: installerEnv, timeoutMs: timeoutMs - (Date.now() - began), signal, work, ...(emit ? { emit } : {}), input: saved });
 }
 
 /** The startup files the account's login shell reads, for the shells whose PATH grammar is known.
@@ -627,7 +607,7 @@ async function addToAccountPath(dir: string): Promise<string> {
 }
 
 /** Install one application with its maker's installer, then make sure this account's PATH finds it. */
-async function installAgentApp(app: Declared, download: Emit, { emit, replace, signal, paths, work }: { emit?: Emit; replace?: true; signal?: AbortSignal; paths?: DaemonPaths; work?: ChangeWork } = {}) {
+async function installAgentApp(app: Declared, download: Emit, { emit, replace, signal, paths, work, script }: { emit?: Emit; replace?: true; signal?: AbortSignal; paths?: DaemonPaths; work?: ChangeWork; script?: ScriptUse } = {}) {
   const { name } = app;
   const installer = installerHere(app);
   const canReplace = canReplaceCodex(app, installer);
@@ -640,7 +620,7 @@ async function installAgentApp(app: Declared, download: Emit, { emit, replace, s
     if (savedVersion) return { app: await row(app, await accountPath(), { verifiedCodexVersion: savedVersion }) };
     const resumed = pendingCodexReplacement(dir);
     if (resumed && (replace || resumed.folder === alternate)) return await finishCodexReplacement(app, resumed.folder, "", download, resumed.identity);
-    if (alternate || mixedCodexFolder(dir)) return await installSeparateCodex(app, installer, download, signal);
+    if (alternate || mixedCodexFolder(dir)) return await installSeparateCodex(app, installer, download, signal, script);
   }
   if (replace) {
     const dir = folder(installer.binDir);
@@ -655,7 +635,7 @@ async function installAgentApp(app: Declared, download: Emit, { emit, replace, s
   const installs = app.requires.every(command => command === app.name) ? app.install.title : new Intl.ListFormat("en", { type: "conjunction" }).format(app.requires);
   stopIfCancelled(signal);
   download(shownLine(`Downloading the ${installs} installer from ${new URL(installer.script).host}`));
-  const ran = await runInstaller(installer, before, { ...(replace ? { replacement: download } : { emit }), signal, work });
+  const ran = await runInstaller(installer, before, { ...(replace ? { replacement: download } : { emit }), signal, work, script });
   if (ran.cancelled) throw cancelled(`You stopped the installation of ${app.install.title}.`);
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer did not finish within 15 minutes and was stopped`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
   // On Windows the last line is the reason the script gave; elsewhere the output is in Details.
@@ -777,7 +757,7 @@ function mixedCodexFolder(dir: string): boolean {
   return entries.some(entry => !entry.isFile() || !known.has(entry.name.toLowerCase()));
 }
 
-async function installSeparateCodex(app: Declared, installer: HarnessInstaller, progress: Emit, signal?: AbortSignal) {
+async function installSeparateCodex(app: Declared, installer: HarnessInstaller, progress: Emit, signal?: AbortSignal, script?: ScriptUse) {
   let dir: string;
   try { dir = reserveAlternateWindowsCodexFolder(); }
   catch (error) { throw separateCodexFailure(String(error), (error as NodeJS.ErrnoException).code === "ENOSPC"); }
@@ -785,7 +765,7 @@ async function installSeparateCodex(app: Declared, installer: HarnessInstaller, 
   progress("Downloading the Codex installer from chatgpt.com");
   progress("Installing Codex in its own folder, so your other files stay where they are.");
   let ran: Ran;
-  try { ran = await runInstaller(installer, path, { alternate: dir, signal }); }
+  try { ran = await runInstaller(installer, path, { alternate: dir, signal, script }); }
   catch (error) { throw separateCodexFailure(String(error), (error as NodeJS.ErrnoException).code === "ENOSPC"); }
   if (ran.cancelled) throw cancelled("You stopped the installation of Codex.");
   if (ran.code !== 0 || ran.timedOut) throw separateCodexFailure(ran.tail.join("\n"), false, ran.timedOut);
@@ -1025,6 +1005,13 @@ function servicePickup(dirs: readonly string[]) {
   return dirs.length ? { serviceRefreshNeeded: true as const, serviceAppDirs: [...new Set(dirs)] } : {};
 }
 
+/** Write down which script ran, for an app that is there now. It stays on this computer, and no answer or log line names it. */
+async function noteScript(app: Declared, script: ScriptUse | undefined, version: string | undefined): Promise<void> {
+  if (!script?.ran || !version) return;
+  try { await recordRanScript(script, resolveOnPath(desktopAppBinary(app, app.requires[0]!), { ...process.env, PATH: await accountPath() }), version); }
+  catch { /* The change stands without it. */ }
+}
+
 /** One host operation core. The bridge may refresh the service after the terminal reply. */
 export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit, mutation?: AgentAppMutationContext,
   attempt?: SignInAttempt, approve?: (approval: AgentAppApproval) => void): Promise<ServiceAppResult> {
@@ -1056,6 +1043,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
         : new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `Cotal can't tell whether this copy of ${title} belongs to the ${owner.desktop.app} desktop app, because a folder can't be read. Nothing was changed.`);
     }
     let started = false;
+    const script: ScriptUse = { paths: mutation.paths, app: app.name };
     const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
       paths: mutation.paths, path, signal: mutation.signal,
       program: resolveOnPath(desktopAppBinary(app, app.requires[0]!), { ...process.env, PATH: path }),
@@ -1064,7 +1052,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
         const installer = system ? target.install?.installers[system] : undefined;
         if (!installer) throw new CommandFailure("refused", "UNSUPPORTED", `${target.install?.title ?? target.name} has no installer for this operating system`);
         started = true;
-        return runInstaller(installer, runPath, { ...(management === "local" ? { emit: progress } : {}), signal: mutation.signal, work: mutation.work });
+        return runInstaller(installer, runPath, { ...(management === "local" ? { emit: progress } : {}), signal: mutation.signal, work: mutation.work, script });
       },
       fresh: async (_target, runPath, anyVersion) => {
         const current = await row(app, runPath, { copy: {} });
@@ -1073,6 +1061,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
       },
       runningAgents: mutation.runningAgents ?? (async () => undefined),
     });
+    await noteScript(app, script, fresh.version);
     const { otherCopy, ...current } = fresh as AgentApp & { readonly otherCopy?: true };
     const primary = app.requires[0]!;
     const program = resolveOnPath(desktopAppBinary(app, primary), { ...process.env, PATH: path });
@@ -1080,8 +1069,10 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
   }
   try {
     const replace = req.op === "agent-app-install" ? req.replace : undefined;
-    const installed = await installAgentApp(declared(req.name), progress, { ...(management === "local" ? { emit: progress } : {}), replace, signal: mutation?.signal, paths: mutation?.paths, work: mutation?.work });
+    const app = declared(req.name), script: ScriptUse | undefined = mutation && { paths: mutation.paths, app: app.name };
+    const installed = await installAgentApp(app, progress, { ...(management === "local" ? { emit: progress } : {}), replace, signal: mutation?.signal, paths: mutation?.paths, work: mutation?.work, script });
     if (!replace && mutation && installed.app.state !== "missing" && installed.app.version) recordAgentAppInstall(mutation.paths, req.name, installed.app.version);
+    await noteScript(app, script, installed.app.version);
     return installed;
   } catch (error) {
     if (isCommandFailure(error) && (management === "local" || mutation ||

@@ -194,43 +194,36 @@
  *  The four Linux cells run concurrently, each kills its 40 s holder by PID and checks cleanup, and each adds one check,
  *  taking the Linux total from 257 to 261.
  *  The Linux installer download cells call agentAppRequest with real curl and a loopback HTTPS server, and shorten only
- *  the installer timer to 750 ms. Each has a complete-download control; curl closes zero and the harness shows 9.8.7.
+ *  the download's two-minute timer and the installer's 15-minute one, both to 750 ms. Each has a complete-download control; curl
+ *  closes zero and the harness shows 9.8.7. Nothing of a script runs before curl has ended with exit 0 and its output has ended, so
+ *  in every refused cell no shell starts (ran=0) and no harness is written.
  *  A complete script installs and curl closes zero on its own, before the time limit. COUNT
- *      installer_download_complete outcome=ok curl_gone=1 on_time=1 control_ok=1
- *  A partial script with an open connection hits the installer limit and the one-second download grace. The request
- *  reports the installer failure and curl is gone when it answers. COUNT
- *      installer_download_stalled outcome=OPERATION_FAILED curl_gone=1 on_time=1 control_ok=1
- *  A slow script larger than the pipe hits the same limit and grace; the control sends the full script at once. COUNT
- *      installer_download_backpressure outcome=OPERATION_FAILED curl_gone=1 on_time=1 control_ok=1
- *  An HTTP 404 lets the shell exit on empty input, but the reply still refuses the failed download. COUNT
- *      installer_download_refused outcome=DEPENDENCY_UNAVAILABLE curl_gone=1 on_time=1 control_ok=1
- *  In the next five cells the installer ends by itself with exit 0. Each has a complete download with the plain curl as its control.
- *  An installer that ends before curl's output does keeps its own result, whatever curl does next: the harness shows 9.8.7, and the
- *  reply comes less than 1,750 ms after the shell's exit. That is the first two cells.
- *  A script installs and exits 0 while the server holds the connection open: curl is stopped 950 to 1,500 ms after the shell's
- *  exit. COUNT
- *      installer_download_ended outcome=ok curl=stopped curl_gone=1 on_time=1 control_ok=1
- *  The same script, but the server drops the connection 300 ms after the shell's exit: curl fails by itself 250 to 950 ms after
- *  that exit, inside the grace. COUNT
- *      installer_download_dropped outcome=ok curl=failed curl_gone=1 on_time=1 control_ok=1
- *  An installer that has read to the end of curl's output counts only if curl exits 0. That is the other three.
- *  A curl whose helper keeps its error output open after curl exits 0: the wait for its close runs out twice, so the reply comes
- *  1,950 to 2,750 ms after the shell's exit, and the helper is still running then. COUNT
- *      installer_download_held outcome=ok curl=complete helper=1 curl_gone=1 on_time=1 control_ok=1
- *  The same curl and helper on an HTTP 404: curl exits 22, and after the same two waits the failed download is refused. COUNT
- *      installer_download_held_refused outcome=DEPENDENCY_UNAVAILABLE curl=failed helper=1 curl_gone=1 on_time=1 control_ok=1
- *  A curl that closes its output after an HTTP 404 and stays running: it is stopped 950 to 1,500 ms after the shell's exit, and the
- *  download is refused although an older copy of the harness is already on PATH. The control installs 9.8.7 over the same copy. COUNT
- *      installer_download_lingering outcome=DEPENDENCY_UNAVAILABLE curl=stopped curl_gone=1 on_time=1 control_ok=1
+ *      installer_download_complete outcome=ok curl=complete ran=1 curl_gone=1 on_time=1 control_ok=1
+ *  A partial script with an open connection, and a slow one, are stopped at the limit, and the reply says so. COUNT
+ *      installer_download_stalled outcome=DEPENDENCY_UNAVAILABLE curl=stopped ran=0 curl_gone=1 on_time=1 control_ok=1
+ *      installer_download_slow outcome=DEPENDENCY_UNAVAILABLE curl=stopped ran=0 curl_gone=1 on_time=1 control_ok=1
+ *  An HTTP 404 is refused before the limit, with curl's own sentence. COUNT
+ *      installer_download_refused outcome=DEPENDENCY_UNAVAILABLE curl=failed ran=0 curl_gone=1 on_time=1 control_ok=1
+ *  A script that would install by itself, whose connection is cut 100 ms later: curl fails by itself, and nothing ran. COUNT
+ *      installer_download_cut outcome=DEPENDENCY_UNAVAILABLE curl=failed ran=0 curl_gone=1 on_time=1 control_ok=1
+ *  The same script followed by more than 4 MB: curl is stopped before the limit, and nothing ran. COUNT
+ *      installer_download_large outcome=DEPENDENCY_UNAVAILABLE curl=stopped ran=0 curl_gone=1 on_time=1 control_ok=1
+ *  A curl whose helper keeps its error output open after curl exits: the reply waits for the limit and one second more, and curl's own
+ *  exit decides. The helper is still running then. COUNT
+ *      installer_download_held outcome=ok curl=complete ran=1 helper=1 curl_gone=1 on_time=1 control_ok=1
+ *      installer_download_held_refused outcome=DEPENDENCY_UNAVAILABLE curl=failed ran=0 helper=1 curl_gone=1 on_time=1 control_ok=1
+ *  A curl that closes its output after an HTTP 404 and stays running is stopped at the limit, and the download is refused although an
+ *  older copy of the harness is already on PATH. The control installs 9.8.7 over the same copy. COUNT
+ *      installer_download_lingering outcome=DEPENDENCY_UNAVAILABLE curl=stopped ran=0 curl_gone=1 on_time=1 control_ok=1
  *  For the lost-caller cell and its control, the limit is 3,500 ms. A disposable caller exits once curl receives the partial script.
- *  Its install says "the Probe harness installer was stopped before it finished" (stopped=1), with curl gone by the reply and the
- *  next app change admitted; with the caller still present, the same stalled download reports the installer time limit. COUNT
- *      installer_download_lost_caller outcome=OPERATION_FAILED stopped=1 curl_gone=1 on_time=1 next_ok=1 control_ok=1
+ *  Its install stops before that limit, no shell starts, curl is gone by the reply and the next app change is admitted; with the
+ *  caller still present, the same stalled download reports the time limit. COUNT
+ *      installer_download_lost_caller outcome=DEPENDENCY_UNAVAILABLE ran=0 curl_gone=1 on_time=1 next_ok=1 control_ok=1
  *  Each download cell adds one check, bringing the Linux total from 261 to 271.
  *  Four Linux regression cells run the shipped requests in separate processes with a lowered descriptor limit and no fixture
  *  error listener. They exhaust descriptors at the named spawn and release descriptors in the control.
  *  The status reader rejects, and the same status failure in an app listing reads as unknown. If the shell cannot start,
- *  the installer reaps its already-started download and the request reports an operation failure. If curl cannot start,
+ *  its download has already ended and the request reports an operation failure. If curl cannot start,
  *  the request refuses before starting a shell.
  *      COUNT spawn_emfile_sign_in error=EMFILE survived=1 control=signed-in
  *      COUNT spawn_emfile_status error=status-did-not-run reading=auth-unknown survived=1 control=in
@@ -273,6 +266,7 @@ import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { appChangeRunning, withAppChange, withAppRequest, withServiceChange } from "../daemon/agent-app-admission.js";
 import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
 import { installedVersion, statusReading } from "../daemon/agent-app-status.js";
+import { scriptLimitBytes, scriptTimeoutMs } from "../daemon/agent-app-script.js";
 import { agentAppRequest, agentApps, agentAppVersions, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
@@ -339,7 +333,7 @@ const largeDownloadScript = Buffer.from(("#" + "x".repeat(1022) + "\n").repeat(1
 // Curl holds back a few KiB of output, so the script that ends itself is followed by enough comment lines to be passed on.
 const endedDownloadScript = Buffer.from(downloadScript + "exit 0\n" + ("#" + "x".repeat(1022) + "\n").repeat(16));
 
-type InstallerDownloadMode = "complete" | "stalled" | "backpressure" | "refused" | "ended" | "dropped";
+type InstallerDownloadMode = "complete" | "stalled" | "slow" | "refused" | "cut" | "large";
 
 async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: string, mode: InstallerDownloadMode, large = false,
   options?: { limit: number; ready?: string; paths: ReturnType<typeof daemonPaths> }, olderCopy = false) {
@@ -349,14 +343,13 @@ async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: s
   const environment = { HOME: home, XDG_CONFIG_HOME: join(home, "config"), PATH: path, CURL_CA_BUNDLE: certPath, NO_PROXY: "127.0.0.1" };
   const saved = Object.fromEntries(Object.keys(environment).map(name => [name, process.env[name]]));
   const timers = globalThis.setTimeout;
-  let onShellExit: (() => void) | undefined;
   const server = createHttpsServer({ key, cert: readFileSync(certPath) }, (req, res) => {
     if (req.url !== "/install" || mode === "refused") { res.writeHead(404).end(); return; }
     res.writeHead(200);
     if (mode === "stalled") {
       res.write(largeDownloadScript.subarray(0, 8192));
       if (options?.ready) writeFileSync(options.ready, "ready");
-    } else if (mode === "backpressure") {
+    } else if (mode === "slow") {
       let offset = 0;
       const send = () => {
         res.write(largeDownloadScript.subarray(offset, offset + 16_384));
@@ -366,9 +359,13 @@ async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: s
       const stream = setInterval(send, 50);
       res.once("close", () => clearInterval(stream));
       send();
-    } else if (mode === "ended" || mode === "dropped") {
-      if (mode === "dropped") onShellExit = () => { timers(() => req.socket.destroy(), 300); };
+    } else if (mode === "cut") {
       res.write(endedDownloadScript);
+      timers(() => req.socket.destroy(), 100);
+    } else if (mode === "large") {
+      // The connection stays open, so that it is Cotal who ends this download.
+      res.write(endedDownloadScript);
+      res.write(Buffer.alloc(scriptLimitBytes + 65_536, "#"));
     } else res.end(large ? largeDownloadScript : downloadScript);
   });
   const prototype = ChildProcess.prototype as ChildProcess & { spawn(options: { file: string; args: string[] }): number };
@@ -377,10 +374,7 @@ async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: s
   let downloadClosed = false;
   let curlCode: number | null | undefined;
   let curlSignal: NodeJS.Signals | null = null;
-  let curlClosedAt: number | undefined;
-  let shellCode: number | null | undefined;
-  let shellSignal: NodeJS.Signals | null = null;
-  let shellExit: number | undefined;
+  let ran = false;
   let downloadClose: Promise<unknown> | undefined;
   let started: number | undefined;
   let watchdogKilled = false;
@@ -409,16 +403,16 @@ async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: s
       if (options.file === curlPath) {
         download = this;
         downloadClose = new Promise<void>(resolve => this.once("close", (code, signal) => {
-          downloadClosed = true; curlCode = code; curlSignal = signal; curlClosedAt = performance.now(); resolve();
+          downloadClosed = true; curlCode = code; curlSignal = signal; resolve();
         }));
-      } else if (basename(options.file) === "sh" && options.args.length === 1) {
-        this.once("exit", (code, signal) => { shellCode = code; shellSignal = signal; shellExit = performance.now(); onShellExit?.(); });
-      }
+      } else if (basename(options.file) === "sh" && options.args.length === 1) ran = true;
       return result;
     };
-    // Shorten only the shipped installer's 15-minute timer, without changing its stop or output grace.
+    // Shorten only the shipped timers of the download and of the installer, without changing their stop or output grace.
     globalThis.setTimeout = Object.assign(function (callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) {
-      if (ms === 900_000) { started = performance.now(); ms = options?.limit ?? downloadLimitMs; }
+      if (ms === scriptTimeoutMs) started = performance.now();
+      // What the download took counts against the installer's 15 minutes.
+      if (ms === scriptTimeoutMs || ms !== undefined && ms > 800_000 && ms <= 900_000) ms = options?.limit ?? downloadLimitMs;
       return timers(callback, ms, ...args);
     }, timers);
     let outcome = "ok", native: string | undefined, version: string | undefined, message = "", downloadRefusal = false;
@@ -438,9 +432,9 @@ async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: s
     const elapsed = answered - started;
     const curlGone = (downloadClosed || download.exitCode !== null) && !existsSync(`/proc/${download.pid}`);
     assert(!watchdogKilled, "the installer request reached the test watchdog");
-    return { outcome, native, version, message, downloadRefusal, elapsed, afterShellExit: shellExit === undefined ? undefined : answered - shellExit,
-      curlAfterShell: shellExit === undefined || curlClosedAt === undefined ? undefined : curlClosedAt - shellExit,
-      curlGone, curlCode, curlExit: download.exitCode, curlSignal, shellCode, shellSignal };
+    const harness = join(bin, "probe-harness");
+    return { outcome, native, version, message, downloadRefusal, elapsed, ran, written: existsSync(harness) && readFileSync(harness, "utf8").includes("9.8.7"),
+      curlGone, curlCode, curlExit: download.exitCode, curlSignal };
   } finally {
     globalThis.setTimeout = timers;
     prototype.spawn = spawnProcess;
@@ -466,28 +460,6 @@ async function installerDownloadCells() {
   execFileSync(openssl, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
     "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyPath, "-out", certPath], { stdio: "ignore" });
   const key = readFileSync(keyPath);
-  for (const mode of ["complete", "stalled", "backpressure", "refused"] as const) {
-    const control = await installerDownloadTrial(curlPath, key, certPath, "complete", mode !== "stalled");
-    const result = await installerDownloadTrial(curlPath, key, certPath, mode, false);
-    const complete = mode === "complete";
-    const refused = mode === "refused";
-    const expected = complete ? "ok" : refused ? "DEPENDENCY_UNAVAILABLE" : "OPERATION_FAILED";
-    const onTime = complete || refused ? result.elapsed < downloadLimitMs : result.elapsed >= downloadLimitMs + 950 && result.elapsed < downloadLimitMs + 1_500;
-    const controlOk = control.outcome === "ok" && control.version === "9.8.7" && control.curlGone && control.curlCode === 0 && control.elapsed < downloadLimitMs;
-    const fields = `installer_download_${mode} outcome=${result.outcome} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} control_ok=${Number(controlOk)}`;
-    console.log(`  COUNT ${fields}`);
-    check(result.outcome === expected && result.curlGone && onTime && controlOk
-      && (complete ? result.version === "9.8.7" && result.curlCode === 0
-        : refused ? result.downloadRefusal && result.curlCode === 22 && result.shellCode === 0
-          : result.native === "INSTALLER_FAILED" && result.curlSignal === "SIGKILL" && result.shellSignal === "SIGKILL"),
-    `${fields}; elapsed ${Math.round(result.elapsed)} ms, control ${Math.round(control.elapsed)} ms`);
-  }
-  await endedInstallerCells(curlPath, key, certPath);
-  await lostInstallerCallerCell(curlPath, keyPath, certPath);
-}
-
-/** The installer ends by itself. Before the end of curl's output its own result stands; after it, only a curl that exits 0 counts. */
-async function endedInstallerCells(curlPath: string, key: Buffer, certPath: string) {
   // This curl leaves a helper holding its error output, so its close does not come when it exits.
   const heldCurl = join(mkdtempSync(join(root, "held-curl-")), "curl");
   const helperFile = join(dirname(heldCurl), "helper.pid");
@@ -497,35 +469,37 @@ async function endedInstallerCells(curlPath: string, key: Buffer, certPath: stri
   // This curl closes its output when its download ends, then stays running until it is stopped.
   const lingeringCurl = join(mkdtempSync(join(root, "lingering-curl-")), "curl");
   writeFileSync(lingeringCurl, `#!/bin/sh\n'${curlPath}' "$@"\nexec sleep 20 > /dev/null\n`, { mode: 0o700 });
-  const within = (ms: number | undefined, from: number, to: number) => ms !== undefined && ms >= from && ms < to;
-  const cells: { cell: string; curlFile: string; mode: InstallerDownloadMode; expected: string; refused?: true; olderCopy?: true }[] = [
-    { cell: "ended", curlFile: curlPath, mode: "ended", expected: "stopped" },
-    { cell: "dropped", curlFile: curlPath, mode: "dropped", expected: "failed" },
-    { cell: "held", curlFile: heldCurl, mode: "complete", expected: "complete" },
-    { cell: "held_refused", curlFile: heldCurl, mode: "refused", expected: "failed", refused: true },
-    { cell: "lingering", curlFile: lingeringCurl, mode: "refused", expected: "stopped", refused: true, olderCopy: true },
+  const early = [0, downloadLimitMs] as const, atLimit = [downloadLimitMs, downloadLimitMs + 700] as const, afterGrace = [downloadLimitMs + 950, 2 * downloadLimitMs + 1_500] as const;
+  const cells: { cell: string; curlFile?: string; mode: InstallerDownloadMode; curl: "complete" | "stopped" | "failed"; within: readonly [number, number]; says?: RegExp; olderCopy?: true }[] = [
+    { cell: "complete", mode: "complete", curl: "complete", within: early },
+    { cell: "stalled", mode: "stalled", curl: "stopped", within: atLimit, says: / within 2 minutes$/ },
+    { cell: "slow", mode: "slow", curl: "stopped", within: atLimit, says: / within 2 minutes$/ },
+    { cell: "refused", mode: "refused", curl: "failed", within: early, says: /: curl: \(22\) .*404/ },
+    { cell: "cut", mode: "cut", curl: "failed", within: early, says: /: curl: \(\d+\) / },
+    { cell: "large", mode: "large", curl: "stopped", within: early, says: /: it is larger than 4 MB$/ },
+    { cell: "held", curlFile: heldCurl, mode: "complete", curl: "complete", within: afterGrace },
+    { cell: "held_refused", curlFile: heldCurl, mode: "refused", curl: "failed", within: afterGrace, says: /: curl: \(22\) .*404/ },
+    { cell: "lingering", curlFile: lingeringCurl, mode: "refused", curl: "stopped", within: atLimit, says: / within 2 minutes$/, olderCopy: true },
   ];
   try {
-    for (const { cell, curlFile, mode, expected, refused, olderCopy } of cells) {
+    for (const { cell, curlFile = curlPath, mode, curl, within: [from, to], says, olderCopy } of cells) {
       const held = curlFile === heldCurl;
-      const control = await installerDownloadTrial(curlPath, key, certPath, "complete", true, undefined, olderCopy);
+      const control = await installerDownloadTrial(curlPath, key, certPath, "complete", mode !== "stalled", undefined, olderCopy);
       const result = await installerDownloadTrial(curlFile, key, certPath, mode, false, undefined, olderCopy);
       const helper = held && helperRuns();
       stopHelper();
-      const curl = result.curlSignal === "SIGKILL" ? "stopped" : result.curlExit === 0 ? "complete" : result.curlExit === null ? "unknown" : "failed";
-      // After the waits, an install finishes with the same steps its control completes within the limit.
-      const onTime = held ? within(result.afterShellExit, 1_950, 2_000 + downloadLimitMs)
-        : within(result.afterShellExit, 0, 1_000 + downloadLimitMs)
-          && (cell === "dropped" ? within(result.curlAfterShell, 250, 950) : within(result.curlAfterShell, 950, 1_500));
-      const controlOk = control.outcome === "ok" && control.version === "9.8.7" && control.curlGone && control.curlCode === 0 && control.elapsed < downloadLimitMs;
-      const fields = `installer_download_${cell} outcome=${result.outcome} curl=${curl}${held ? ` helper=${Number(helper)}` : ""} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} control_ok=${Number(controlOk)}`;
+      const ended = result.curlSignal === "SIGKILL" ? "stopped" : result.curlExit === 0 ? "complete" : result.curlExit === null ? "unknown" : "failed";
+      const onTime = result.elapsed >= from && result.elapsed < to;
+      const controlOk = control.outcome === "ok" && control.version === "9.8.7" && control.ran && control.curlGone && control.curlCode === 0 && control.elapsed < downloadLimitMs;
+      const fields = `installer_download_${cell} outcome=${result.outcome} curl=${ended} ran=${Number(result.ran)}${held ? ` helper=${Number(helper)}` : ""} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} control_ok=${Number(controlOk)}`;
       console.log(`  COUNT ${fields}`);
-      check((refused ? result.outcome === "DEPENDENCY_UNAVAILABLE" && result.downloadRefusal : result.outcome === "ok" && result.version === "9.8.7")
-        && (cell !== "held_refused" || result.curlExit === 22)
-        && result.shellCode === 0 && result.curlGone && onTime && controlOk && curl === expected && helper === held,
-      `${fields}; curl closed ${Math.round(result.curlAfterShell ?? -1)} ms and the reply came ${Math.round(result.afterShellExit ?? -1)} ms after the shell's exit; ${result.message}`);
+      check((says === undefined ? result.outcome === "ok" && result.version === "9.8.7" && result.ran
+        : result.outcome === "DEPENDENCY_UNAVAILABLE" && result.downloadRefusal && says.test(result.message) && !result.ran && !result.written)
+        && ended === curl && result.curlGone && onTime && controlOk && helper === held,
+      `${fields}; elapsed ${Math.round(result.elapsed)} ms, control ${Math.round(control.elapsed)} ms; ${result.message}`);
     }
   } finally { stopHelper(); }
+  await lostInstallerCallerCell(curlPath, keyPath, certPath);
 }
 
 const lostCallerLimitMs = 3_500;
@@ -558,16 +532,13 @@ async function lostInstallerCallerCell(curlPath: string, keyPath: string, certPa
   await waitFor(() => existsSync(resultPath), "the orphaned installer request and next change");
   type Trial = Awaited<ReturnType<typeof installerDownloadTrial>>;
   const { result, next } = JSON.parse(readFileSync(resultPath, "utf8")) as { result: Trial; next: Trial };
-  const onTime = result.elapsed < lostCallerLimitMs && result.afterShellExit !== undefined
-    && result.afterShellExit >= 950 && result.afterShellExit < 1_500;
+  const onTime = result.elapsed < lostCallerLimitMs;
   const nextOk = next.outcome === "ok" && next.version === "9.8.7" && next.curlGone && next.curlCode === 0;
-  const controlOk = control.outcome === "OPERATION_FAILED" && control.native === "INSTALLER_FAILED" && control.curlGone
-    && control.message === "the Probe harness installer did not finish within 15 minutes and was stopped"
-    && control.elapsed >= lostCallerLimitMs + 950 && control.elapsed < lostCallerLimitMs + 1_500;
-  const stopped = result.message === "the Probe harness installer was stopped before it finished";
-  const fields = `installer_download_lost_caller outcome=${result.outcome} stopped=${Number(stopped)} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} next_ok=${Number(nextOk)} control_ok=${Number(controlOk)}`;
+  const controlOk = control.outcome === "DEPENDENCY_UNAVAILABLE" && control.downloadRefusal && control.message.endsWith(" within 2 minutes") && !control.ran && control.curlGone
+    && control.elapsed >= lostCallerLimitMs && control.elapsed < lostCallerLimitMs + 700;
+  const fields = `installer_download_lost_caller outcome=${result.outcome} ran=${Number(result.ran)} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} next_ok=${Number(nextOk)} control_ok=${Number(controlOk)}`;
   console.log(`  COUNT ${fields}`);
-  check(result.outcome === "OPERATION_FAILED" && result.native === "INSTALLER_FAILED" && stopped && result.shellSignal === "SIGKILL"
+  check(result.outcome === "DEPENDENCY_UNAVAILABLE" && result.downloadRefusal && !result.ran && !result.written
     && result.curlSignal === "SIGKILL" && result.curlGone && onTime && nextOk && controlOk,
   `${fields}; elapsed ${Math.round(result.elapsed)} ms, control ${Math.round(control.elapsed)} ms`);
 }
@@ -1862,8 +1833,7 @@ async function spawnFailureWorker(cell: SpawnCell, control: boolean) {
   const curlPath = join(target.dir, "native", "curl");
   const harness = '#!/bin/sh\ncase "$1" in --version) echo 9.8.7;; login|status) exit 0;; *) exit 2;; esac\n';
   if (cell === "sign-in" || cell === "status") writeFileSync(executable, harness, { mode: 0o700 });
-  writeFileSync(curlPath, cell === "shell" && !control ? "#!/bin/sh\nexec sleep 40\n"
-    : `#!/bin/sh\ncat <<'INSTALL'\ncat > '${executable}' <<'HARNESS'\n${harness}HARNESS\nchmod 700 '${executable}'\nINSTALL\n`, { mode: 0o700 });
+  writeFileSync(curlPath, `#!/bin/sh\ncat <<'INSTALL'\ncat > '${executable}' <<'HARNESS'\n${harness}HARNESS\nchmod 700 '${executable}'\nINSTALL\n`, { mode: 0o700 });
   assert(extensionsManifestPath().startsWith(`${target.dir}/`));
   saveExtensionsManifest({ extensions: [{
     pkg: "probe-harness", version: "1.0.0", commands: [], provides: [{ kind: "connector", name: "probe-harness" }],
@@ -1913,7 +1883,6 @@ async function spawnFailureWorker(cell: SpawnCell, control: boolean) {
   if (cell === "curl-missing" && !control) assert(missingCurlPipes, "missing curl spawn must leave pipes for this cell");
   const pid = download?.pid;
   const curlGone = pid !== undefined && !existsSync(`/proc/${pid}`);
-  if (cell === "shell" && pid !== undefined && !curlGone) process.kill(pid, "SIGKILL");
   const shellLeft = installer?.pid !== undefined && existsSync(`/proc/${installer.pid}`);
   console.log(JSON.stringify({ error, reading, state, curlGone, shellStarted: installer !== undefined, shellLeft }));
 }
