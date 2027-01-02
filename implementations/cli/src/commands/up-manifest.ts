@@ -6,7 +6,7 @@ import { FlagValueRefusal } from "../lib/flag-value-refusal.js";
 import { resolveAuthProvider } from "../lib/auth-proc.js";
 import { c, stderrLine } from "../ui.js";
 import { cotalPath, cotalRoot } from "../lib/paths.js";
-import { displayCmd } from "../lib/self-exec.js";
+import { displayCmd, holdSpaceProgram } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { canonicalServer } from "../lib/broker-service.js";
 import { clearManagerArtifacts, managerLogDisplayPath, stopManager } from "../lib/manager-proc.js";
@@ -364,6 +364,8 @@ export async function upManifest(file: string, opts: UpManifestFlags): Promise<v
     await assertFreshTeamBindAvailable(server, host, m.space);
   }
 
+  // Asked once before the first write, so that a space whose parts can't start isn't started at all.
+  (await holdSpaceProgram(true))?.release();
   const deploymentId = genRunId();
   if (opts.freshTeamBoot) {
     try { writeFreshTeamAttempt(cotalRoot(), { schemaVersion: 1, kind: "fresh-team-attempt", deploymentId, space: m.space, root: cotalRoot(), server, authMode: open ? "open" : userAuth ? "user" : "auth", manifestPath: resolve(file), createdAt: new Date().toISOString() }); }

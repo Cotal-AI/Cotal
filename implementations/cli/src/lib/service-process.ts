@@ -11,7 +11,7 @@ import { refuseRecordedSupervisor } from "./service-supervision.js";
 import { serviceInstallIntents } from "./service-install-intent.js";
 import { serviceUninstallIntents } from "./service-uninstall-intent.js";
 import { serviceUnitActionStore } from "./service-unit-action.js";
-import { daemonArgv } from "./self-exec.js";
+import { daemonArgv, holdSpaceProgram, type SpaceProgramCopy } from "./self-exec.js";
 import { controlsRecordedAdapter, loadServiceAdapter, resolveServiceAdapter, type LoadedServiceAdapter, type ResolvedServiceAdapter } from "./service-adapters.js";
 import { serviceDefinitionStore, validateServiceDefinition, type ServiceDefinitionSnapshot } from "./service-definitions.js";
 import { instanceProjection, observeServiceProcess, processServiceHost, requireProcessIdentity, serviceInstances, serviceInstanceStore, type ServiceCustody, type ServiceInstance, type ServiceInstanceSnapshot } from "./service-instances.js";
@@ -649,7 +649,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
   if (options.foreground && custodiedPlatform()) throw new CommandFailure("refused", "UNSUPPORTED", "on Windows a service runs in the background under the custodian that holds its job; a terminal-attached foreground child was not substituted", { remedy: `start it in the background with \`cotal service start ${definition.name} --space ${value.space}\`` });
   if (declaredAdapter && (options.newInstance && !declaredAdapter.declaration.capabilities.multiInstance || options.foreground && !declaredAdapter.declaration.capabilities.foreground)) throw new CommandFailure("refused", "UNSUPPORTED", "the selected adapter does not declare this multi-instance or foreground capability; no launch was allocated");
   const hold = held ?? serviceDefinitionStore(value.space).pin(definition);
-  let child: ChildProcess | undefined, unpinned: (() => void) | undefined, spawnedCustody: ServiceCustody | undefined;
+  let child: ChildProcess | undefined, unpinned: (() => void) | undefined, spawnedCustody: ServiceCustody | undefined, copy: SpaceProgramCopy | undefined;
   try {
     assertNoServiceUnitAttempts(value.space, definition.name);
     const rows = serviceInstances(value.space, definition.name);
@@ -702,6 +702,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
     }
     // An `up` reconciles the connector seed store here, once every refusal above has passed.
     await seedBeforeLaunch();
+    copy = await holdSpaceProgram();
     hold.check();
     const now = new Date().toISOString(), id = options.brokerInstance?.instanceId ?? options.replacement?.instanceId ?? selected?.name ?? randomUUID(), launchRequestId = options.brokerInstance?.launchRequestId ?? options.replacement?.launchRequestId ?? randomUUID();
     const instance: ServiceInstance = { schemaVersion: 1, instanceId: id, definition: definition.name, definitionRevision: definition.record.revision, space: value.space, host: processServiceHost(), requestId: launchRequestId, launchRequestId, state: "starting", launcher, readiness: "not-checked", supervisor: "none", ...(options.attempt ? { attempt: { attemptId: options.attempt.attemptId } } : {}), ...(options.managerIdleExit !== undefined ? { managerIdleExit: options.managerIdleExit } : {}), ...(declaredAdapter ? { adapter: declaredAdapter.pin, ...(declaredAdapter.declaration.stop === "native" ? { nativeStopRequired: true as const } : declaredAdapter.declaration.stop === "kernel-exit" ? { kernelStopRequired: true as const } : {}) } : {}), foreground: options.foreground !== undefined, createdAt: selected?.record.value.createdAt ?? now, updatedAt: now };
@@ -730,7 +731,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
       else {
         // The manager adapter reads no stack journal, so its launch carries the facts it admits a settled restore against.
         const stack = value.launch.adapter === "manager-service" && typeof value.launch.options.root === "string" ? maintenanceStackView(value.launch.options.root, value.space) : undefined;
-        const context = adapterContext(definition, instance, cliInvocation, options.attempt, stack, options.managerSeatCap, options.managerMaxAgents);
+        const context = adapterContext(definition, instance, cliInvocation && (copy?.argv ?? cliInvocation), options.attempt, stack, options.managerSeatCap, options.managerMaxAgents);
         const provider = await loadServiceAdapter(declaredAdapter!, value.launch.options);
         hold.check();
         const plan = await adapterCall(() => provider.build(context), Math.min(10000, value.readiness.timeoutMs));
@@ -787,7 +788,8 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
       try {
         rotateServiceLog(path);
         logFrom = custodyLog(path);
-        started = await startCustodiedService(row.record.value, { ...launch, env }, path, (custody) => { spawnedCustody = custody; });
+        started = await startCustodiedService(row.record.value, { ...launch, env }, path, (custody) => { spawnedCustody = custody; }, copy);
+        copy?.release();
       } catch (error) {
         row = transition(row, spawnedCustody ? { custody: spawnedCustody, state: "unknown", readiness: "not-checked" } : { state: "failed", readiness: "not-checked" });
         throw new CommandFailure(spawnedCustody ? "unknown" : "failed", spawnedCustody ? "OPERATION_UNKNOWN" : "OPERATION_FAILED", `the custodied process launch did not report a running service child (${(error as Error).message}); its instance receipt was retained`, { target: instanceProjection(row) });
@@ -854,7 +856,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
       throw new CommandFailure("failed", "OPERATION_FAILED", `the owned service process exited before readiness was established${exited ? ` (exit code ${exitCode ?? "none"}, signal ${exitSignal ?? "none"})` : ""}; ${where}`, { target: instanceProjection(failed), ...(options.foreground ? {} : { remedy: `read its log with \`cotal service logs ${definition.name} --instance ${id} --space ${value.space}\`` }) });
     }
     return { instance: running, noOp: false, child, exit: { done: exit, observed: () => exited, result: () => ({ code: exitCode, signal: exitSignal }) } };
-  } finally { if (unpinned) unpinnedLaunches.delete(unpinned); if (!held) hold.release(); }
+  } finally { copy?.release(); if (unpinned) unpinnedLaunches.delete(unpinned); if (!held) hold.release(); }
 }
 
 /** Native preview imports only the pinned provider and performs its caller-scoped read. No

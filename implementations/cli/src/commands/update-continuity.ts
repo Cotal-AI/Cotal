@@ -28,7 +28,7 @@ import {
 import { entryScript } from "../seed/paths.js";
 import { c } from "../ui.js";
 import { assertEndpointUnreachable } from "../lib/endpoint-cut.js";
-import { isCliEntry, supervisorMayServe } from "../lib/manager-proc.js";
+import { isCliEntry, managerRunsFromItsCopy, supervisorMayServe } from "../lib/manager-proc.js";
 import { processGone, readStackJournal, stackScopeRefusals } from "../lib/stack-journal.js";
 import { observeServiceProcess, serviceInstances, serviceInstanceStore } from "../lib/service-instances.js";
 import { legacyManagerReport, legacySeatLabel, type LegacyManagerReport } from "../lib/legacy-manager-report.js";
@@ -72,6 +72,13 @@ export async function isStoppedLocalMesh(target: MeshTarget): Promise<boolean> {
   }
   if (supervisorMayServe(target.space)) return false;
   return assertEndpointUnreachable(target.server).then(() => true, () => false);
+}
+
+/** Why this update leaves `space` alone: `reason`, or that its Manager runs from its own copy of Cotal. `started` is a space that this computer runs. */
+export function leftAlone(space: string, reason: string, started = true): string {
+  if (!managerRunsFromItsCopy(space)) return `  ${space}: ${reason}`;
+  return `  ${space}: a Manager for it runs on this computer from its own copy of Cotal, which this update doesn't touch.${
+    started ? " It stays on its version until you stop the space and run `cotal up` again." : ""}`;
 }
 
 /** A prepared controller that completed down or failed to start any member is cold only while its
@@ -402,7 +409,7 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
         return "none";
       }
       if (e.code === "not-started" && await stoppedController(e.details, server)) {
-        console.log(c.dim(`  ${e.details.space}: stopped; no manager running`));
+        console.log(c.dim(leftAlone(e.details.space!, "stopped; no manager running")));
         return "none";
       }
       if (e.code !== "unknown-space" && e.code !== "no-meshes") throw e;
@@ -425,7 +432,7 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
       }
       if (recorded.length === 1) on = recorded[0]!.instanceId;
       if (on === undefined && !supervisorMayServe(peek.space, options.installedEntry)) {
-        console.log(c.dim(`  ${peek.space}: this mesh's manager runs elsewhere; no custody on this machine`));
+        console.log(c.dim(leftAlone(peek.space, "this mesh's manager runs elsewhere; no custody on this machine", false)));
         return "none";
       }
       console.log(c.dim(`  ${peek.space}: a manager for this mesh runs on this machine; reading its custody`));
@@ -437,7 +444,7 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
     // mesh is no custody rather than a refusal. Decided before the control connect, whose user-mode
     // exchange would refuse on the stopped auth service first.
     if (peek && remoteSpace === undefined && await isStoppedLocalMesh(peek)) {
-      console.log(c.dim(`  ${peek.space}: stopped; no manager running`));
+      console.log(c.dim(leftAlone(peek.space, "stopped; no manager running")));
       return "none";
     }
   }

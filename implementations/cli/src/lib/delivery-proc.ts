@@ -12,7 +12,7 @@ import {
   type SpaceAuth,
 } from "@cotal-ai/core";
 import { DELIVERY_PROCESS, DELIVERY_CREDS_KIND, DELIVERY_LOGFILE, DELIVERY_PIDFILE, DAEMON_ENDPOINT_BOOTSTRAPS, authDir, bootstrapDaemonEndpoint, ensureDaemonEndpoint, canonicalLocalProcessPath, commandIsCotalDelivery, deliveryCredsKey, findCotalRoot, findMesh, mintDeliveryCreds, getSpaceAuth, listSpaceAccounts, localProcessPath, parsePid, probeLiveness, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord, recordMesh, segmentedKey, stopReservationPath, type LivenessProbe, type LocalProcessContext, type ProcessRecord, type ProcessRecordState, workspaceSecretStore, writePidPair } from "@cotal-ai/workspace";
-import { daemonArgv, displayCmd } from "./self-exec.js";
+import { daemonArgv, displayCmd, withSpaceProgram } from "./self-exec.js";
 import { resolveRuntimeSpace } from "./status.js";
 import { cotalRoot } from "./paths.js";
 import { clearManagerArtifacts, ensureManager, managerHasDeliveryMarker, managerRecordState, recordSeams, stopManager, type ManagerStartOpts, type RecordSeams } from "./manager-proc.js";
@@ -209,13 +209,13 @@ export async function stopOldHostingManagerIfPresent(
  *  `__daemon-deliver`, the `deliver` entry without its deprecation warning, under the daemon node
  *  flags ({@link daemonArgv}); the daemon loads the
  *  pre-minted scoped `delivery.creds` (written by {@link ensureDelivery}) — it never sees the signer. */
-export function startDeliveryDetached(o: Opts = {}): number {
+export function startDeliveryDetached(o: Opts = {}, argv?: readonly string[]): number {
   const space = o.space ?? folderSpace();
   // First, for the reason startManagerDetached states: a `selfArgv` refusal (#1629) must not reclaim a
   // pre-upgrade record, or leave a delivery log and a leaked descriptor behind. Then, as there,
   // reclaim a provably dead pre-upgrade record before claiming the canonical slot, and refuse rather
   // than start a second daemon beside a live one.
-  const [node, ...self] = daemonArgv();
+  const [node, ...self] = argv ?? daemonArgv();
   reclaimDeadPreUpgradeRecord(DELIVERY_PIDFILE, ctx(space));
   const fd = openPrivateAppend(canonicalLocalProcessPath(DELIVERY_LOGFILE, ctx(space)));
   const args = [
@@ -360,7 +360,7 @@ export async function ensureDelivery(
     await credsStore().put(credsKey, creds);
     logStart = statSync(canonicalLocalProcessPath(DELIVERY_LOGFILE, ctx(space)), { throwIfNoEntry: false })?.size ?? 0;
     await seedBeforeLaunch();
-    launched = startDeliveryDetached({ ...o, space, server });
+    launched = await withSpaceProgram((argv) => startDeliveryDetached({ ...o, space, server }, argv));
   }
   // ALWAYS wait for the daemon to be READY (lease flipped ready AFTER it bound ctl.delivery) before
   // returning — for a fresh launch AND a reused live daemon — so agents the manager spawns next find the

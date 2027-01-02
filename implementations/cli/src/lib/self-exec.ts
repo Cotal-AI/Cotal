@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
-import type { ConnectorSetupInput } from "@cotal-ai/core";
+import { registry, type ConnectorSetupInput, type Extension } from "@cotal-ai/core";
 import { chatNode, cmdSpawnSpec, codeSpan, executionIdentity, isWorkspaceTargetError, logicalExecutionEntry, resolveOnPath, windowsShellWord } from "@cotal-ai/workspace";
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { shellWord } from "./endpoint-errors.js";
@@ -125,6 +125,35 @@ export function connectorPrograms(): Pick<ConnectorSetupInput, "cotal" | "chatNo
 export function daemonArgv(): string[] {
   const [node, ...self] = persistentArgv(false);
   return [executionIdentity()?.daemonRuntimeNode ?? node!, ...DAEMON_NODE_FLAGS, ...self];
+}
+
+/** Another program than this installation that a part of a space starts from, kept in place until `release`. */
+export interface SpaceProgramCopy {
+  /** {@link daemonArgv} for it. */
+  readonly argv: readonly string[];
+  /** Where a file of this installation lies in it. */
+  readonly file: (path: string) => string;
+  release(): void;
+}
+
+/** Gives the parts that a space leaves running another program than this installation, where the installation can't be replaced while one runs from it. */
+export interface SpaceProgram extends Extension {
+  readonly kind: "space-program";
+  /** Nothing where a part may run from this installation. Throws where it may not and there is no copy it could start from. `whole` is asked before
+   *  a space starts: the refusal then stands for the whole space. */
+  hold(whole: boolean): Promise<SpaceProgramCopy | undefined>;
+}
+
+/** What the next part of a space starts from, when that isn't this installation. The caller releases it once the part runs. */
+export async function holdSpaceProgram(whole = false): Promise<SpaceProgramCopy | undefined> {
+  if (!registry.provides("space-program", "private-copy")) return undefined;
+  return (await registry.load<SpaceProgram>("space-program", "private-copy")).hold(whole);
+}
+
+/** Start one part of a space: `start` gets the start line to use in place of {@link daemonArgv}, if there is one. */
+export async function withSpaceProgram<T>(start: (argv?: readonly string[]) => T): Promise<T> {
+  const copy = await holdSpaceProgram();
+  try { return start(copy?.argv); } finally { copy?.release(); }
 }
 
 /** True when launched via `npx` — the package is unpacked under `~/.npm/_npx/<hash>/…`. */

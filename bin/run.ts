@@ -61,6 +61,8 @@ registry.provide({ provides: commands("daemon"), load: importing("daemon", "auth
 registry.provide({ provides: commands("mcp"), load: importing("mcp") });
 // The terminal of an agent that this computer's own Manager runs. An attach asks here before it asks the mesh.
 registry.provide({ provides: [{ kind: "direct-terminal", name: "hosted-manager" }], load: () => import("./daemon/direct-terminal.js") });
+// Windows can't replace a program that runs, so what `cotal up` leaves running there doesn't run from the installed app.
+if (process.platform === "win32") registry.provide({ provides: [{ kind: "space-program", name: "private-copy" }], load: () => import("./daemon/space-program.js") });
 // `cotal run` is a client of a manager. It needs the workflow surface and the auth provider a
 // user-auth mesh exchanges through. The auth package barrel also loads login, the callout host, and
 // the service adapter. A status read that walks those cannot answer inside the caller's deadline

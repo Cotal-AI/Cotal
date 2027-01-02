@@ -9,7 +9,7 @@
  *  unknown with the members it changed; nothing already started is rolled back. */
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { displayCmd } from "../lib/self-exec.js";
+import { displayCmd, holdSpaceProgram } from "../lib/self-exec.js";
 import { localDiagnostic } from "../telemetry.js";
 import { homedir } from "node:os";
 import { isIP } from "node:net";
@@ -1072,10 +1072,10 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
     const brokerRows = serviceInstances(space, STACK_DEFINITION.broker);
     if (request.idp !== undefined || !(brokerRows.length === 1 && observeServiceProcess(brokerRows[0]!.record.value) === "running")) await preflightUserStack(root, space, request.idp, request.mode === undefined ? request.presentation : undefined);
   }
-  const brokerRows = serviceInstances(space, STACK_DEFINITION.broker);
-  const brokerRunning = brokerRows.length === 1 && observeServiceProcess(brokerRows[0]!.record.value) === "running";
+  const brokerRows = serviceInstances(space, STACK_DEFINITION.broker), brokerRunning = brokerRows.length === 1 && observeServiceProcess(brokerRows[0]!.record.value) === "running";
   const readSeed = () => request.manifest?.seed ?? loadChannelsFile(root, request.channels, mode === "open");
   const seed = brokerRunning ? undefined : readSeed();
+  if (!brokerRunning) (await holdSpaceProgram(true))?.release(); // Before the first write: a space whose parts can't start isn't started at all.
   // A user stack's dead auth member is judged from evidence read before the cleanup and journal write below.
   const recovery = mode === "user" && brokerRunning && current ? captureAuthRecovery(root, space, current, request) : undefined;
   let authRecovered = false;

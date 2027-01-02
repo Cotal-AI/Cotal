@@ -5,7 +5,8 @@ import { executionIdentity } from "./execution-identity.js";
 /** Where the Cotal app is installed, and the folder of the Node that this Manager runs on. */
 export interface WindowsManagerFolders { installed: string; node: string }
 
-/** Undefined unless this process is a Manager that the background service hosts on Windows. Such a Manager runs on a private copy of Node. */
+/** Undefined unless this process is a Manager that runs from a private copy of Cotal and Node on Windows: one that the background service hosts, or
+ *  one that `cotal up` started from the app. */
 function hostedManagerFolders(): WindowsManagerFolders | undefined {
   const identity = process.platform === "win32" ? executionIdentity() : undefined;
   if (identity?.hostedManagerHome === undefined) return undefined;

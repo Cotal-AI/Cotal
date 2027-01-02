@@ -97,7 +97,7 @@ import { seedDir } from "../seed/paths.js";
 import { seedStoreMoved } from "../seed/reconcile.js";
 import { upSystemdSupervisionWarning } from "../lib/systemd-supervision.js";
 import { deliveryStoppedByDown, deliveryUp, ensureDelivery } from "../lib/delivery-proc.js";
-import { displayCmd } from "../lib/self-exec.js";
+import { displayCmd, holdSpaceProgram } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { liveManagerWouldApplyMaxSessions, managerHasDeliveryMarker, managerRecordState } from "../lib/manager-proc.js";
 import { loadManifest } from "../lib/manifest/index.js";
@@ -1820,6 +1820,8 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   } : undefined;
   const dnsProof = !boundListener && tlsEndpoint ? { endpoint: tlsEndpoint, name: `cotal-${randomUUID()}` } : undefined;
   const seedFile = loadChannelsFile(cotalRoot(), values.channels, !resumeAttempt && values.open === true);
+  // Asked once before the broker, so that a space whose parts can't start isn't started at all.
+  (await holdSpaceProgram(true))?.release();
   if (values.detach) {
     // A `backup restore` owns its own receipt: the native launcher's progress lines stay off stdout.
     // The receipt names its space before the launch prints anything, as every report does. A start that

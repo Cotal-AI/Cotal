@@ -3,6 +3,7 @@ import { lstatSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { assertRecordIdentity, CommandFailure, custodyRequest, custodyStatus, isCommandFailure, readLocalRecordSource, startWin32Custodian, type CustodyRequest, type CustodyStatus, type ProcessIdentityRecord } from "@cotal-ai/workspace";
+import type { SpaceProgramCopy } from "./self-exec.js";
 import { instanceProjection, serviceInstanceStore, type ServiceCustody, type ServiceInstance, type ServiceInstanceSnapshot } from "./service-instances.js";
 
 /** Windows runs each process service under a custodian that holds its job; no other platform does. */
@@ -26,11 +27,12 @@ export function custodyLog(path: string): number {
 
 /** Start `launch` under a new custodian. The capability goes to a new protected file beside the
  *  instance records and to the custodian on stdin; the record keeps only that file's name. `spawned`
- *  receives the custody as soon as the custodian runs, so an interrupted launch can still record it. */
-export async function startCustodiedService(value: ServiceInstance, launch: { program: string; args: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }, log: string, spawned: (custody: ServiceCustody) => void): Promise<{ custody: ServiceCustody; process: ProcessIdentityRecord }> {
+ *  receives the custody as soon as the custodian runs, so an interrupted launch can still record it. With `copy` the
+ *  custodian runs from there too, and keeps no file of this installation in use. */
+export async function startCustodiedService(value: ServiceInstance, launch: { program: string; args: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }, log: string, spawned: (custody: ServiceCustody) => void, copy?: SpaceProgramCopy): Promise<{ custody: ServiceCustody; process: ProcessIdentityRecord }> {
   const key = randomBytes(32), capability = `custody-${randomUUID()}.key`;
   writeSecretFileCreateOnly(capabilityPath(value.space, capability), key.toString("base64"));
-  const started = await startWin32Custodian({ ...launch, log, instanceId: value.instanceId }, key, (custodian, pipe) => spawned({ custodian, pipe, capability }));
+  const started = await startWin32Custodian({ ...launch, log, instanceId: value.instanceId, ...(copy ? { from: { node: copy.argv[0]!, file: copy.file } } : {}) }, key, (custodian, pipe) => spawned({ custodian, pipe, capability }));
   return { custody: { custodian: started.custodian, pipe: started.pipe, capability }, process: started.process };
 }
 

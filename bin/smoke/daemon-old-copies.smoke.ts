@@ -247,7 +247,8 @@ try {
     passed("Windows: a program that stands in a copy or has loaded a library of it keeps it");
   }
 
-  // One of the programs runs from the first version.
+  // One of the programs runs from the first version: a Manager that no service started and no record of one names, as `cotal up` on Windows leaves it.
+  assert.deepEqual(readdirSync(state).filter(name => /^(?:service|space)[-.]/.test(name)), []);
   const busy = await start(launchers["1.0.0"]!);
   children.push(busy.child);
   renameSync(join(copies, key("2.0.0")), join(copies, `.gone-${key("2.0.0")}`)); // Cut off while it was being deleted, and after it was set aside.

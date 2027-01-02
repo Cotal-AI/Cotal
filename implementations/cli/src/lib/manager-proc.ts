@@ -3,13 +3,13 @@ import { closeSync, existsSync, fstatSync, readFileSync, readdirSync, readlinkSy
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { DEFAULT_SERVER, openPrivateAppend, writePrivateRecord } from "@cotal-ai/core";
 import { recordObservedManagerEnd } from "@cotal-ai/seat";
-import { daemonArgv } from "./self-exec.js";
+import { daemonArgv, withSpaceProgram } from "./self-exec.js";
 import { entryScript } from "../seed/paths.js";
 import { resolveRuntimeSpace } from "./status.js";
 import { cotalRoot } from "./paths.js";
 import {
   assertManagerCanSpare, armManagerShutdownIntent, assertRecordIdentity, disarmManagerShutdownIntent,
-  bootIdentity, canonicalLocalProcessPath, commandIsCotalSupervisor, identityRecord, localProcessPath, managerMachineId, parsePid, probeLiveness,
+  bootIdentity, canonicalLocalProcessPath, commandIsCotalSupervisor, homeCotalDir, identityRecord, localProcessPath, managerMachineId, parsePid, privateManagerLauncher, probeLiveness,
   readMeshRegistry, readPidfile, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord,
   MANAGER_DELIVERY_AWARE_MARKER, MANAGER_LOGFILE, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MANAGER_SPARE_CAPABILITY,
   type CommandReader, type LivenessProbe, type LocalProcess, type LocalProcessContext, type ManagerSpareSeats, type ProcessIdentityRecord,
@@ -214,7 +214,11 @@ export function supervisorMayServe(space: string, installedEntry?: string): bool
   });
 }
 
-function windowsSupervisorMayServe(space: string, installedEntry?: string): boolean {
+/** The words of a Windows command line, without the quotes that hold one together. */
+const windowsWords = (command: string): string[] => [...command.matchAll(/"([^"]*)"|([^\s"]+)/g)].map(match => match[1] ?? match[2]!);
+
+/** The supervisors on this computer that may serve `space`, each with its command line up to the subcommand. */
+function* windowsSupervisors(space: string): Generator<{ pid: number; start: string[] }> {
   const shell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
     "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process -Property ProcessId,Name,CommandLine | Select-Object ProcessId,Name,CommandLine)";
@@ -229,26 +233,43 @@ function windowsSupervisorMayServe(space: string, installedEntry?: string): bool
   let rows: { ProcessId: number; Name: string; CommandLine: string | null }[];
   try { rows = JSON.parse(result.stdout); } catch { throw failed(); }
   if (!Array.isArray(rows) || !rows.some(row => row?.ProcessId === process.pid && row.CommandLine)) throw failed();
-  const entry = installedEntry === undefined ? thisCliEntry() : realpathSync(installedEntry);
-  return rows.some(row => {
-    const { ProcessId: pid, Name: name, CommandLine: command } = row;
-    if (pid === process.pid) return false;
+  for (const { ProcessId: pid, Name: name, CommandLine: command } of rows) {
+    if (pid === process.pid) continue;
     if (typeof command !== "string" || !command) {
       if (["node.exe", "cotal.exe", basename(process.execPath).toLowerCase()].includes(name.toLowerCase()))
         throw new Error(`local Manager continuity cannot be established: Windows process ${pid} has no readable command line. ${inspect}`);
-      return false;
+      continue;
     }
-    const argv = [...command.matchAll(/"([^"]*)"|([^\s"]+)/g)].map(match => match[1] ?? match[2]!);
+    const argv = windowsWords(command);
     const subcommand = argv.findIndex(word => commandIsCotalSupervisor(word));
-    if (subcommand < 1) return false;
+    if (subcommand < 1) continue;
     const named = argv.slice(subcommand + 1).flatMap((word, index) => word === "--space" ? [argv[subcommand + index + 2]] :
       word.startsWith("--space=") ? [word.slice("--space=".length)] : []);
-    if (named.length > 0 && named.every(value => value && value !== space)) return false;
-    const scope = supervisorInstallScope(pid, 0, argv.slice(0, subcommand), entry);
-    if (scope === "foreign") return false;
+    if (named.length > 0 && named.every(value => value && value !== space)) continue;
+    yield { pid, start: argv.slice(0, subcommand) };
+  }
+}
+
+function windowsSupervisorMayServe(space: string, installedEntry?: string): boolean {
+  const entry = installedEntry === undefined ? thisCliEntry() : realpathSync(installedEntry);
+  for (const { pid, start } of windowsSupervisors(space)) {
+    const scope = supervisorInstallScope(pid, 0, start, entry);
+    if (scope === "foreign") continue;
     if (scope === "unknown") throw new Error(`local Manager continuity cannot be established: Windows process ${pid} has no proven CLI entry. Inspect it and stop it through its original host before retrying.`);
     return true;
-  });
+  }
+  return false;
+}
+
+/** Whether a Manager that `cotal up` started for `space` runs on this Windows computer from its own copy of Cotal. Only for what is said about it:
+ *  what can't be read is no. */
+export function managerRunsFromItsCopy(space: string): boolean {
+  const home = homeCotalDir();
+  if (process.platform !== "win32" || !existsSync(join(home, "daemon", "mr"))) return false;
+  try {
+    for (const { start } of windowsSupervisors(space)) if (start.some(word => privateManagerLauncher(home, word))) return true;
+  } catch { /* Said as before. */ }
+  return false;
 }
 
 /** This process's CLI entry, or undefined when that file cannot be resolved. Without it the scan
@@ -262,10 +283,12 @@ function thisCliEntry(): string | undefined {
 }
 
 /** Attribute a supervisor using its absolute entry, numeric owner and mount namespace.
- * A different namespace alone cannot exclude a bind-mounted installation. */
+ * A different namespace alone cannot exclude a bind-mounted installation. On Windows a Manager that runs from a private copy in this account's own
+ * Cotal home belongs to no installation that an update replaces; the service's own Managers are left to its own checks. */
 export function supervisorInstallScope(pid: number, uid: number, command: string | readonly string[], entry: string | undefined): "local" | "foreign" | "unknown" {
   let other = false;
-  for (const word of typeof command === "string" ? command.trim().split(/\s+/) : command) {
+  const words = typeof command !== "string" ? command : process.platform === "win32" ? windowsWords(command) : command.trim().split(/\s+/);
+  for (const word of words) {
     if (!isAbsolute(word)) continue;
     let resolved: string;
     try {
@@ -274,7 +297,7 @@ export function supervisorInstallScope(pid: number, uid: number, command: string
       continue;
     }
     if (resolved === entry) return "local";
-    if (isCliEntry(resolved)) other = true;
+    if (isCliEntry(resolved) || (!words.includes("__machine-manager") && privateManagerLauncher(homeCotalDir(), word))) other = true;
   }
   // A sudo supervisor can load this user's installation. UID alone cannot exclude that case.
   if (process.getuid && uid !== process.getuid()) return "foreign";
@@ -381,6 +404,7 @@ export type ManagerStartOpts = {
 export function startManagerDetached(
   o: ManagerStartOpts = {},
   onLogStart?: (start: LogStart) => void,
+  argv?: readonly string[],
 ): number {
   const space = o.space ?? folderSpace();
   // BEFORE ANY RECORD OR LOG IS TOUCHED. `selfArgv` refuses when this process was not started from
@@ -391,7 +415,7 @@ export function startManagerDetached(
   // Then clear a provably dead PRE-UPGRADE record before claiming the canonical slot, so an upgraded
   // root does not end up holding both names and failing every later read as ambiguous. It refuses
   // (throws) on a live or unattributable one rather than orphaning the daemon behind it.
-  const [node, ...self] = daemonArgv();
+  const [node, ...self] = argv ?? daemonArgv();
   reclaimDeadPreUpgradeRecord(MANAGER_PIDFILE, ctx(space));
   reclaimDeadPreUpgradeRecord(MANAGER_DELIVERY_AWARE_MARKER, ctx(space));
   const logPath = managerLogPath(space);
@@ -538,7 +562,7 @@ export async function ensureManager(
   await seedBeforeLaunch();
   return withManagerName({ root, space }, o.managerName, async () => {
     let logStart: LogStart | undefined;
-    const pid = startManagerDetached(o, (start) => { logStart = start; });
+    const pid = await withSpaceProgram((argv) => startManagerDetached(o, (start) => { logStart = start; }, argv));
     await awaitManagerUp(space, identityRecord(pid), logStart);
     return { running: true, started: true, pid };
   });

@@ -14,7 +14,7 @@ import { AUTH_PIDFILE, spaceKey } from "@cotal-ai/workspace";
 import { canonicalLocalProcessPath, localProcessPath, parsePid, probeLiveness, readPidfile, reclaimDeadPreUpgradeRecord, writePidPair, type LocalProcess, type LocalProcessContext } from "@cotal-ai/workspace";
 import { stopLocalProcess } from "./local-process-stop.js";
 
-import { daemonArgv } from "./self-exec.js";
+import { daemonArgv, withSpaceProgram } from "./self-exec.js";
 import { cotalPath, cotalRoot } from "./paths.js";
 import { seedBeforeLaunch } from "../seed/launch.js";
 
@@ -93,7 +93,7 @@ export function claimAuthPidSlot(space: string): { fd: number } | { livePid: num
 /** Start the provider's daemon command detached (pid + log space-scoped), stopped by `cotal down`.
  *  The pid slot is claimed exclusively before the spawn ({@link claimAuthPidSlot}); a held or
  *  contested slot yields to the existing daemon (the caller's ready() poll adjudicates liveness). */
-function startAuthServiceDetached(space: string, server: string, command: string, extraArgs: string[] = []): number {
+function startAuthServiceDetached(space: string, server: string, command: string, extraArgs: string[] = [], argv?: readonly string[]): number {
   // The entry is validated BEFORE any pidfile work (#1629). The claim below publishes a pidfile that
   // already names THIS launcher, which is alive and is not an auth service, and the reclaim deletes a
   // pre-hex record. A refusal after them left the root changed: the claimed record read as a running
@@ -102,7 +102,7 @@ function startAuthServiceDetached(space: string, server: string, command: string
   //
   // Then: a pre-hex crash leaves a dead legacy pidfile; clear it or the canonical claim produces the
   // both-present wedge localProcessPath refuses.
-  const [node, ...self] = daemonArgv();
+  const [node, ...self] = argv ?? daemonArgv();
   reclaimDeadPreUpgradeRecord(AUTH_PROCESS.pidFile, ctx(space));
   const slot = claimAuthPidSlot(space);
   if (slot === undefined) return 0;
@@ -165,7 +165,7 @@ export async function ensureAuthService(opts: {
   let launched: number | undefined;
   if (!authServiceUp(opts.space)) {
     await seedBeforeLaunch();
-    launched = startAuthServiceDetached(opts.space, opts.server, opts.prepared.service.command, opts.extraArgs);
+    launched = await withSpaceProgram((argv) => startAuthServiceDetached(opts.space, opts.server, opts.prepared.service.command, opts.extraArgs, argv));
   }
   const { pid, record } = authServiceWaitPid(opts.space, launched);
   try {

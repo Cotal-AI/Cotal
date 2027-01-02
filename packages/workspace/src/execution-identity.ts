@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { win32ProcessBinding } from "./win32-process.js";
 
 export interface ExecutionIdentity {
@@ -48,6 +49,18 @@ function privateRuntime(home: string, loaded: string, storeName: string, pnpmRoo
     if (!info.isDirectory() || info.uid !== process.geteuid!() || (info.mode & 0o022) !== 0) return false;
   }
   return true;
+}
+
+/** Whether `path` starts a Manager from one of the private copies of Cotal in `home`, the caller's own Cotal home, on Windows. The file is named after
+ *  what it holds, lies there itself and not through a link, and only this account can change it. What can't be read is no. */
+export function privateManagerLauncher(home: string, path: string): boolean {
+  if (process.platform !== "win32") return false;
+  try {
+    const name = /^manager-([a-f0-9]{24})\.mjs$/.exec(basename(path))?.[1], copy = dirname(path);
+    return name !== undefined && realpathSync.native(path) === path && lstatSync(path).isFile()
+      && privateRuntime(realpathSync.native(home), join(copy, "runtime"), "app-manager-runtimes")
+      && createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 24) === name;
+  } catch { return false; }
 }
 
 /** Process-local identity supplied by the built-ins bootstrap, never inherited from the environment. */

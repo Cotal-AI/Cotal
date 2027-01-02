@@ -42,6 +42,7 @@ import { askManager, managerAsker, type ManagerAsker, type ManagerReply } from "
 import { cliControl } from "../lib/control.js";
 import { ensureDelivery } from "../lib/delivery-proc.js";
 import { processRecorded, stopLocalProcess } from "../lib/local-process-stop.js";
+import { withSpaceProgram } from "../lib/self-exec.js";
 import { clearManagerArtifacts, MANAGER_PROCESS, startManagerDetached } from "../lib/manager-proc.js";
 import { rosterOf } from "../lib/manager-choice.js";
 import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
@@ -559,13 +560,15 @@ export function buildLiveCutoverDeps(
         return;
       }
       const resumeAttempt = "attemptId" in attempt ? attempt.attemptId : attempt.resumeAttempt;
-      const prevCwd = process.cwd();
-      try {
-        if (prevCwd !== manager.root) process.chdir(manager.root);
-        startManagerDetached({ space: manager.space, server: manager.server, runtime: "pty", resumeAttempt });
-      } finally {
-        if (process.cwd() !== prevCwd) process.chdir(prevCwd);
-      }
+      await withSpaceProgram((argv) => {
+        const prevCwd = process.cwd();
+        try {
+          if (prevCwd !== manager.root) process.chdir(manager.root);
+          startManagerDetached({ space: manager.space, server: manager.server, runtime: "pty", resumeAttempt }, undefined, argv);
+        } finally {
+          if (process.cwd() !== prevCwd) process.chdir(prevCwd);
+        }
+      });
     },
     resumeCandidate: async (attemptId) => {
       candidate = undefined;
