@@ -118,5 +118,5 @@ test("every change the window can send is one of these", () => {
   // Giving an account its own files back ends in one of the cells above: its button sends nothing itself.
   covered.add("logout-repair");
   assert.deepEqual(TAKEN.filter(body => !reads(body) && !covered.has(body.op)), []);
-  assert.equal(Object.keys(CASES).length, 25);
+  assert.equal(Object.keys(CASES).length, 26);
 });

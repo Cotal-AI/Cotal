@@ -41,11 +41,18 @@ function managerHere(space: string): { root: string; instanceId: string } {
 }
 
 /** An agent that runs or sleeps under this name keeps it, and it works in the folder that the sign-in would go to. So nobody signs in for
- *  one that can't start, or where that can't be told. */
+ *  one that can't start, or while the space doesn't list the manager that would start it. One that is listed and doesn't answer counts as
+ *  free here: no start follows then, and the sign-in goes again. */
 async function refuseTakenName(target: { space: string; server?: string }, manager: string, name: string): Promise<void> {
   let taken: "online" | "asleep" | undefined;
-  try { taken = await namePresence(target, name) ?? ((await whereAgentRuns(target, name, manager)).runsOn ? "online" : undefined); }
-  catch { throw refuse(`Cotal couldn't check whether space "${target.space}" already has an agent named "${name}"`, "try again in a moment", "TARGET_UNAVAILABLE"); }
+  try {
+    taken = await namePresence(target, name);
+    if (!taken) {
+      const { runsOn, custodian } = await whereAgentRuns(target, name, manager);
+      if (runsOn) taken = "online";
+      else if (!custodian) throw new Error("the manager of this computer isn't listed");
+    }
+  } catch { throw refuse(`Cotal couldn't check whether space "${target.space}" already has an agent named "${name}"`, "try again in a moment", "TARGET_UNAVAILABLE"); }
   if (taken) throw refuse(`an agent named "${name}" ${taken === "asleep" ? "is asleep and still holds its name" : "is already running"} in space "${target.space}"`, "end that agent first, or choose another --name", "CONFLICT");
 }
 

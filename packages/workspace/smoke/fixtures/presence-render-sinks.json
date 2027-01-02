@@ -9632,7 +9632,7 @@
     {
       "path": "implementations/cli/src/commands/spawn-own-sign-in.ts",
       "kind": "status-token",
-      "anchor": "  let taken: \"online\" | \"asleep\" | undefined;\n  try { ta",
+      "anchor": "  let taken: \"online\" | \"asleep\" | undefined;\n  try {\n  ",
       "class": "non-render/control",
       "rationale": "Spawn name check before a sign-in: whether the chosen name is held, running or asleep; not work progress."
     },
