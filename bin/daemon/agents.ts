@@ -60,8 +60,11 @@ function askChild<T>(child: ManagerChild, kind: string, parse: (frame: Record<st
   });
 }
 
-export function readHostedAgents(child: ManagerChild, forAction = false): Promise<InventoryAgent[]> {
-  return askChild(child, "machine-agents", frame => parseHostedAgents(frame.agents, forAction), "could not read local agents");
+/** For an action, every agent of a Manager that takes no order from this service needs the route over the space. */
+export async function readHostedAgents(child: ManagerChild, forAction = false): Promise<InventoryAgent[]> {
+  const agents = await askChild(child, "machine-agents", frame => parseHostedAgents(frame.agents, forAction), "could not read local agents");
+  if (!forAction || !("takesChanges" in child) || await child.takesChanges().catch(() => true)) return agents;
+  return agents.map(agent => ({ ...agent, networkStop: true as const }));
 }
 
 /** Never retry an unanswered Stop: the selected process may already have exited. */
