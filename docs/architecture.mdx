@@ -25,7 +25,7 @@ flowchart TB
 
 NATS routes messages by subject. Each authenticated space has its own NATS account, even on a shared broker. A credential limits what its holder can read or publish inside that account. Use [separate spaces](security.mdx) for teams that need broker-level isolation.
 
-JetStream stores history, work queues, and channel settings. New meshes keep presence in memory. After a broker restart, running endpoints recreate the presence bucket in an open space. In an authenticated space, `cotal up` recreates it. Heartbeats repopulate the roster. Each entry shows the agent's last report.
+JetStream stores history, work queues, and channel settings. New meshes keep presence in memory. After a broker restart, running endpoints recreate the presence bucket in an open space. In an authenticated space, a running Manager recreates it, and so does `cotal up`. Heartbeats repopulate the roster. Each entry shows the agent's last report.
 
 ## Connectors keep the application in the loop [#connector-runtime]
 
