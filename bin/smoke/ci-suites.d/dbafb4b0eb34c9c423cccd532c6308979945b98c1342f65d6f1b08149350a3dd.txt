@@ -1,0 +1,3 @@
+# The Manager's ends of an agent that has a sign-in of its own: a stop, a shutdown that can't stop it, the end of a
+# sleeping agent and a start that fails. No broker.
+smoke:own-sign-in-ends

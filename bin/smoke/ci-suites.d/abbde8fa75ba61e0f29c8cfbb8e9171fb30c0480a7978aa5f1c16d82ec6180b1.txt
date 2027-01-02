@@ -1,0 +1,3 @@
+# What the background service does with the sign-ins that single agents have: the repeated look, the removal of a space,
+# Sign out for one agent and the ordinary sign-out beside them.
+smoke:daemon-own-sign-ins

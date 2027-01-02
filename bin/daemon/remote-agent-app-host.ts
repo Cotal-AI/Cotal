@@ -6,7 +6,7 @@ import { withAppChange } from "./agent-app-admission.js";
 import { sealForOneKey } from "./agent-app-key.js";
 import { APP_OPEN, runningAgentCount } from "./agent-app-maintenance.js";
 import { ElsewhereSignInFailure, type ElsewhereSignInProblem } from "./agent-app-sign-in-elsewhere.js";
-import { appSignOutGaps, readSignOutInventory, runningAppAgents, type AppSignOutAgents, type AppSignOutTarget } from "./agent-app-sign-out.js";
+import { appSignOutGaps, ownSignInLives, readSignOutInventory, runningAppAgents, type AppSignOutAgents, type AppSignOutTarget } from "./agent-app-sign-out.js";
 import { agentAppRequest, appAccount, giveKeyToApp, lookAtAccountForCloud, lookAtAppForCloud } from "./desktop-agent-apps.js";
 import type { DaemonPaths } from "./endpoint.js";
 import type { AppSignOutManager } from "./manager-admission.js";
@@ -131,7 +131,8 @@ function ownAgent(managers: readonly AppSignOutManager[], caller: AppOperationBi
 async function lookAtAgents({ agents, managers }: HostedAppChanges, caller: AppOperationBinding, app: string, confirmed: string | undefined, use?: AppUse): Promise<AppLook> {
   const running = await managers().catch(() => undefined);
   if (running?.some(({ holdsStarts }) => !holdsStarts)) return { refused: "manager-update-needed" };
-  const found = running && runningAppAgents((await readSignOutInventory(agents)).rows, app), whose = found?.map(ownAgent(running!, caller));
+  const own = await ownSignInLives(agents.home, app);
+  const found = running && own && runningAppAgents((await readSignOutInventory(agents)).rows, app, own), whose = found?.map(ownAgent(running!, caller));
   if (!found || whose!.includes(undefined)) return { refused: "agents-unconfirmed" };
   if (whose!.includes(false)) return { refused: "other-owner" };
   if (confirmed === undefined) return { copy: JSON.stringify({ runs: found.map(({ space, lifecycleUid }) => ({ space, lifecycleUid })), use } satisfies SignOutCopy) };

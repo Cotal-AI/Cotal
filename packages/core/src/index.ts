@@ -167,6 +167,7 @@ export * from "./launch-artifacts.js";
 export * from "./launch-process.js";
 export { statRuns } from "./proc-stat.js";
 export * from "./seat-store.js";
+export * from "./seat-sign-in.js";
 export * from "./connector-config.js";
 export * from "./kv-scan.js";
 export * from "./jetstream-missing.js";

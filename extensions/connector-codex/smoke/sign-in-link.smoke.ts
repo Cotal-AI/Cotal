@@ -30,6 +30,8 @@ import { linkSignIn, operatorCodexHome, signInLinkObstacle, signInLinkRefusal } 
 const { check, finish } = createSuite();
 const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-sign-in-link-")));
 const REFUSAL = "Codex agents can't run on this computer yet. Windows doesn't let this account make the link they need for the sign-in. It allows that when Developer Mode is on, a setting for the whole computer that an administrator can change in Windows Settings.";
+/** A start that is refused also names the other way, which an app shows beside the setting. */
+const REFUSED = `${REFUSAL} An agent can also have a Codex sign-in of its own instead: https://docs.cotal.ai/docs/connect-codex/#own-sign-in`;
 const UNCLEAR = "Cotal couldn't check whether Windows lets Codex agents use your sign-in. The next agent you start shows it.";
 const FULL = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
 
@@ -107,17 +109,17 @@ try {
   const OBSTACLES = { refused: { reason: REFUSAL, setting: "windows-developer-mode" }, allowed: undefined, unclear: { reason: UNCLEAR } };
   for (const [name, says, meant] of cases) {
     const got = onWindows(says, signInLinkRefusal), shown = onWindows(says, () => codexConnector.launchObstacle!());
-    check(`${name}: ${meant === "refused" ? "refused" : "not refused"}`, got === (meant === "refused" ? REFUSAL : undefined), got);
+    check(`${name}: ${meant === "refused" ? "refused" : "not refused"}`, got === (meant === "refused" ? REFUSED : undefined), got);
     check(`${name}: an app shows ${meant === "refused" ? "the setting" : meant === "allowed" ? "nothing" : "that it isn't clear"}`, JSON.stringify(shown) === JSON.stringify(OBSTACLES[meant]), shown);
   }
   onWindows({ parent: NO_KEY, rights: ORDINARY }, signInLinkRefusal);
   check("it only reads, with Windows' own programs", asked.join("\n") === [`C:\\Windows\\System32\\reg.exe query ${FULL}\\AppModelUnlock`, `C:\\Windows\\System32\\reg.exe query ${FULL}`, "C:\\Windows\\System32\\whoami.exe /priv /fo csv /nh"].join("\n"), asked);
 
-  check("the connector refuses the way a Manager asks, with a folder", onWindows(REFUSES, () => codexConnector.launchUnavailable!({ cwd: workspace })) === REFUSAL);
-  check("and the way a start in the terminal asks, without one", onWindows(REFUSES, () => codexConnector.launchUnavailable!({ resume: undefined })) === REFUSAL);
+  check("the connector refuses the way a Manager asks, with a folder", onWindows(REFUSES, () => codexConnector.launchUnavailable!({ cwd: workspace })) === REFUSED);
+  check("and the way a start in the terminal asks, without one", onWindows(REFUSES, () => codexConnector.launchUnavailable!({ resume: undefined })) === REFUSED);
   check("asked without a launch, as `cotal setup` does, it refuses nothing and asks Windows nothing", onWindows(REFUSES, () => codexConnector.launchUnavailable!()) === undefined && asked.length === 0);
   for (const validateOnly of [true, undefined])
-    check(`the launch itself refuses with the same words (${validateOnly ? "the check before it" : "the real one"})`, onWindows(REFUSES, () => thrown(() => codexConnector.buildLaunch({ ...launch, lifecycleUid: "life", validateOnly })))?.message === REFUSAL);
+    check(`the launch itself refuses with the same words (${validateOnly ? "the check before it" : "the real one"})`, onWindows(REFUSES, () => thrown(() => codexConnector.buildLaunch({ ...launch, lifecycleUid: "life", validateOnly })))?.message === REFUSED);
   check("a refused launch wrote nothing into the workspace", readdirSync(workspace).length === 0);
   check("with Developer Mode on it does not", onWindows({ ...REFUSES, key: ON }, () => thrown(() => codexConnector.buildLaunch({ ...launch, validateOnly: true }))) === undefined);
 
@@ -165,7 +167,7 @@ try {
   // The real system: a real try to make a link, beside what the check says.
   const tried = thrown(() => symlinkSync(join(signedIn, "auth.json"), join(root, "try"))) as NodeJS.ErrnoException | undefined;
   const denied = process.platform === "win32" && tried?.code === "EPERM";
-  check(`the check agrees with this computer, where a link ${tried ? `fails with ${tried.code}` : "works"}`, signInLinkRefusal() === (denied ? REFUSAL : undefined));
+  check(`the check agrees with this computer, where a link ${tried ? `fails with ${tried.code}` : "works"}`, signInLinkRefusal() === (denied ? REFUSED : undefined));
   if (!tried || denied) check("and so does what an app shows", JSON.stringify(signInLinkObstacle()) === JSON.stringify(denied ? { reason: REFUSAL, setting: "windows-developer-mode" } : undefined));
   const linked = thrown(() => linkSignIn(signedIn, agent));
   if (!tried) check("the agent's folder has a link to the sign-in", !linked && readlinkSync(join(agent, "auth.json")) === join(signedIn, "auth.json") && existsSync(join(agent, "auth.json")));

@@ -21,7 +21,6 @@ import {
   parsePrincipalKey,
   principalKey,
   rejectionText,
-  removeSeatStore,
   resolveAuthProvider,
   type CleanupFailure,
   type ControlReply,
@@ -58,6 +57,7 @@ import { inspectSleepSessionFile } from "./sleep-session-file.js";
 import { USER_SLEEP_WAKE_BY_MARGIN_MS } from "./presence-keeper.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
+import { seatLifeEnded } from "./seat-life-end.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagedAgent, Manager, ManagerResumeAgent } from "./manager.js";
 import { removeAsleepSeatRecord, removeReleasedSeatReference, writeAsleepSeatRecord, type AsleepSeatRecord, type StoppedSeat } from "./resume.js";
@@ -250,7 +250,7 @@ export async function retireFencedSleepingSeat(
 
   m["turnRelay"].failSeatTurns(name, uid);
   const snapshotSettled = !keepsLaunchFile(record.agent.launch) || m["dropInlineSnapshot"](name, uid, record.agent.launch);
-  removeSeatStore(config.workspaceRoot, uid);
+  seatLifeEnded(config.workspaceRoot, uid, m["parts"]);
   const target: TeardownTarget = {
     id: seatIdOf(record),
     name,
@@ -520,7 +520,7 @@ async function resolveWakeLaunchSpec(
   if (!connector.supportsSleep || !connector.supportsSessionReopen || !connector.supportsSessionContinuation) {
     return { ok: false as const, error: `${connector.name} cannot continue the sleeping conversation` };
   }
-  const unavailable = await connector.launchUnavailable?.({ cwd: wakeEntry.launch.cwd });
+  const unavailable = await connector.launchUnavailable?.({ cwd: wakeEntry.launch.cwd, seat: deps.parts.harnessResolution.launchSeat(wakeEntry.name, wakeEntry.identity.lifecycleUid) });
   if (unavailable) return { ok: false as const, error: unavailable };
   await deps.m["loadSeatRuntime"](wakeEntry.launch.runtime);
   await deps.parts.connectorInventory.refreshConnectors(connector.name, true);

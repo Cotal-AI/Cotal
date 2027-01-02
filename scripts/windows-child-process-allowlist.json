@@ -50,6 +50,9 @@
   "extensions/connector-codex/src/native-queue.ts": {
     "execFileSync(\"ps\", [\"-o\", \"comm=\", \"-p\", String(ppid)])": "macOS Codex process inspection."
   },
+  "extensions/connector-codex/src/own-sign-in.ts": {
+    "spawn(bin, args(\"login\"))": "The person signs in to Codex in the terminal of their own command."
+  },
   "extensions/connector-codex/src/tui.ts": {
     "spawn(opts.bin ?? \"codex\", args)": "Codex TUI in the seat's terminal."
   },

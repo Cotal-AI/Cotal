@@ -25,6 +25,8 @@ interface TuiOpts {
   threadId: string;
   /** The agent's private CODEX_HOME, so the TUI reads the managed config, never the operator's. */
   codexHome: string;
+  /** `-c key=value` settings beyond the one this launch always makes. */
+  config: readonly (readonly [string, string])[];
   cwd: string;
   bin?: string;
 }
@@ -44,6 +46,7 @@ export function launchTui(opts: TuiOpts): ChildProcess {
     // paint until someone presses a key, which for a detached agent is nobody.
     "-c",
     "check_for_update_on_startup=false",
+    ...opts.config.flatMap(([key, value]) => ["-c", `${key}=${value}`]),
     opts.threadId,
   ];
   // Same scrubbing rule as the app-server child: strip secret/internal COTAL_* vars while keeping

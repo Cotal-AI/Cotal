@@ -80,6 +80,7 @@ import {
   startStackManagerRemedy,
   withControlConnection,
   type ManagerReply,
+  type ManagerRequestReceipt,
 } from "@cotal-ai/workspace/control";
 import { spawnFlags, spawnModelRetry, spawnRerun } from "./spawn-flags.js";
 
@@ -121,6 +122,14 @@ async function refuseRuntimeHere(runtime: string, t: { space: string; root?: str
 }
 
 const channelList = (channels: readonly string[]): string => channels.length ? channels.join(", ") : "none";
+
+/** What a launch does for an agent that gets a sign-in of its own (spawn-own-sign-in.ts). */
+export interface OwnSignInLaunch {
+  /** Let the person sign in, once the launch has passed every check that needs nobody. */
+  signIn(): Promise<void>;
+  /** The manager accepted the launch. This never throws, because the launch goes on either way. */
+  accepted(receipt: ManagerRequestReceipt): void;
+}
 
 export interface ManagedLaunchObserver {
   /** A native joined receipt, not task completion. A composite command owns its one envelope. */
@@ -201,6 +210,7 @@ export async function launchManagedPersona(
   events: boolean | undefined,
   launchOptions: Record<string, string> | undefined,
   observer?: ManagedLaunchObserver,
+  ownSignIn?: OwnSignInLaunch,
 ): Promise<void> {
   // WHICH file the manager loads — the exact foreground precedence (`--config` > positional >
   // `COTAL_DEFAULT_PERSONA` > `default`). Identity is separate:
@@ -259,6 +269,7 @@ export async function launchManagedPersona(
     }
     if (resume.claim !== undefined) resumeClaim = { claim: resume.claim, agent };
   }
+  await ownSignIn?.signIn();
   // The report that answers names the mesh in its heading, so this block names it once, in a field.
   const toStdout = !observer && presentationOf(values) !== "json";
   (toStdout ? console.log : console.error)(renderReport({ sections: [{ title: "Managed launch", blocks: [{ kind: "fields", rows: [["Space", t.space], ["Manager selector", on ?? t.auth.managerInstanceId ?? "native class selection"], ["Persona", ref], ["File source", managerConfigRef ? `${managerConfigRef} · manager execution host` : "selected manager's persona catalog"], ["File transfer", "none"]] }, { kind: "lines", lines: [{ text: "The accepting manager validates its own visible file before allocation. No local file is uploaded, and a pin never selects a replacement manager.", tone: "hint" }] }] }] }, presentationOf(values) === "plain" ? "plain" : "rich", toStdout ? process.stdout : process.stderr));
@@ -298,7 +309,8 @@ export async function launchManagedPersona(
     // #159 B1: the manager replies only on a REAL outcome (presence join / process exit / ~30s
     // readiness backstop) — the start request must outlive that window, not the 5s op default.
     // `--on <instance>` pins the spawn to that exact manager instance (P2 item 3 multi-manager).
-  }, (args) => askManager(cliControl, t.space, t.server, "start", args, t.auth, "owner", START_TIMEOUT_MS, { instanceId: on }));
+  }, (args) => askManager(cliControl, t.space, t.server, "start", args, t.auth, "owner", START_TIMEOUT_MS,
+    { instanceId: on, ...(ownSignIn ? { journal: { beforeSubmit() {}, accepted: (receipt) => ownSignIn.accepted(receipt) } } : {}) }));
   // A refusal before execution launched nothing, so the launch is sent again once a name held by a
   // lifecycle that is not running is released. A name that runs is not launched a second time.
   let reply: Awaited<ReturnType<typeof start>>;

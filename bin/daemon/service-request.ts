@@ -10,6 +10,7 @@ import { pause, unlessStopped } from "./cancelled.js";
 import { missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import type { createHostedManagers } from "./manager.js";
 import { clearWithdrawal } from "./manager-withdrawal.js";
+import { endOwnSignInsOf } from "./own-sign-ins.js";
 import { reviewAgentRows } from "./logout-computer.js";
 import type { DaemonRequest, HostedManager, ReviewedServiceDisconnect, ServiceConnectionResult, ServiceDisconnectReview } from "./protocol.js";
 import type { createServiceConnections } from "./service.js";
@@ -150,8 +151,10 @@ export async function serviceRequest(request: Request, { home, services, manager
       }
       let disconnected: ServiceConnectionResult;
       reconciler.localRemoval(space);
-      try { await managers.disconnect(space); }
-      finally { disconnected = await removal!; }
+      try {
+        await managers.disconnect(space);
+        await endOwnSignInsOf(home, space);
+      } finally { disconnected = await removal!; }
       return noneToStop && disconnected.state === "disconnected" ? { ...disconnected, message: `${disconnected.message}. ${NONE_TO_STOP}` } : disconnected;
     }));
   };

@@ -1153,6 +1153,7 @@
   "cli:spawn--no-files": "current:spawn --no-files",
   "cli:spawn--on": "current:spawn --detach --on",
   "cli:spawn--opt": "current:spawn --opt",
+  "cli:spawn--own-sign-in": "current:spawn --own-sign-in",
   "cli:spawn--plain": "current:spawn --plain",
   "cli:spawn--prompt": "current:spawn --prompt",
   "cli:spawn--restart-window": "current:spawn --restarts --restart-window",

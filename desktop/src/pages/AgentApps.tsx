@@ -8,7 +8,7 @@ import { CommandLineIcon } from "@hugeicons/core-free-icons";
 import { cn } from "cn";
 import { useState } from "react";
 import { applicationName, shownAgentName } from "../agents";
-import { suggestedApp, usesUv, type AgentApp } from "../agent-apps-model";
+import { suggestedApp, usesUv, type AgentApp, type OwnSignIn } from "../agent-apps-model";
 import { Ask } from "../components/Ask";
 import { Copy } from "../components/Copy";
 import { FixCard } from "../components/FixCard";
@@ -79,6 +79,9 @@ function Command({ title, value, name }: { title: string; value: string; name: s
   );
 }
 
+/** What an agent needs to start where Windows keeps it from the person's own sign-in. */
+const OWN_SIGN_IN_PAGE = "https://docs.cotal.ai/docs/connect-codex/#own-sign-in";
+
 function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
   const app = useApp(), { replace, pages, choose, signedOut } = useStore(app.apps), operation = useOperation(appKey(item.name));
   useStore(app.facts);
@@ -90,11 +93,14 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
   const [more, setMore] = useState(false);
   const [reviewing, setReviewing] = useState<"sign-out" | "remove">();
   const [checkingReview, setCheckingReview] = useState(false);
+  const [leaving, setLeaving] = useState<string>();
   const checked = signedOut[name];
   const result = item.state === "signed-in" && !checked?.remaining.length ? undefined : checked;
   const visible = app.agents.inventory();
   const reviewed = reviewing === "remove" ? app.agents.review(applicationName(name)) : review;
-  const targets = reviewed?.agents.filter(agent => agent.application === applicationName(name) && agent.state === "running") ?? [];
+  const own = item.ownSignIns ?? [], ownAsked = own.find(({ id }) => id === leaving), serves = (one: OwnSignIn, agent: { space: string; lifecycleUid?: string }) => one.lifecycleUid !== undefined && agent.space === one.space && agent.lifecycleUid === one.lifecycleUid;
+  // An agent with a sign-in of its own goes on when the person signs out.
+  const targets = reviewed?.agents.filter(agent => agent.application === applicationName(name) && agent.state === "running" && !(reviewing === "sign-out" && own.some(one => serves(one, agent)))) ?? [];
   const reviewUnreadable = !reviewed || !reviewed.available || (reviewing === "remove" && phase !== "ready")
     || reviewed.unreadable.length > 0 || reviewed.starting.length > 0 || (reviewing === "sign-out" && targets.some(agent => !agent.lifecycleUid));
   const leftRunning = visible?.agents.filter(agent => result?.running.some(target => target.space === agent.space && target.lifecycleUid === agent.lifecycleUid)) ?? [];
@@ -105,7 +111,9 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
   const hasMore = offerSignOut || canUpdate || canRemove;
   const activeReview = reviewing === "remove" ? canRemove : reviewing === "sign-out" && offerSignOut;
   const controls = `app-${name}-actions`;
-  const closeMore = () => { setMore(false); setReviewing(undefined); setReview(undefined); };
+  const closeMore = () => { setMore(false); setReviewing(undefined); setReview(undefined); setLeaving(undefined); };
+  // Where nobody can say that the agent doesn't run, the question is the one about an agent that does.
+  const ownRuns = ownAsked?.lifecycleUid !== undefined && (!visible?.available || visible.unreadable.includes(ownAsked.space) || visible.agents.some(agent => agent.state === "running" && serves(ownAsked, agent)));
   const askSignOut = () => {
     setReviewing("sign-out");
     setReview(app.agents.review(applicationName(name)));
@@ -139,7 +147,13 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
         {hasMore && !activeReview && !operation && <Button size="sm" variant="ghost" aria-label={`More: ${title}`} aria-expanded={more} aria-controls={more ? controls : undefined} onClick={() => more ? closeMore() : setMore(true)}>More</Button>}
         {canSignOut && !activeReview && !operation && result && (result.remaining.length > 0 || result.inventoryUnknown || result.running.length > 0) && <Button size="sm" variant="outline" onClick={() => void app.apps.signOut(item)}>Check again</Button>}
       </>}
-      below={!operation && activeReview ? reviewUnreadable ? <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
+      below={!operation && ownAsked ? <Ask lead={`Sign out of ${title} for ${shownAgentName(ownAsked.agent)}?`} confirm={ownRuns ? "End the agent and sign out" : "Sign out"} onConfirm={() => {
+          closeMore();
+          void app.apps.signOutOwn(item, ownAsked);
+        }} onCancel={closeMore}>
+          {ownRuns ? `This ends ${shownAgentName(ownAsked.agent)} and its conversation for good.` : `${shownAgentName(ownAsked.agent)} isn't running now. Without this sign-in it can't go on with its conversation.`} Your own {title} sign-in stays.
+        </Ask>
+        : !operation && activeReview ? reviewUnreadable ? <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
           <p className="min-w-0 flex-1 basis-56">Cotal can't confirm which agents are running, so it can't {reviewing === "remove" ? `remove ${title}` : "sign out"} yet.</p>
           <div className="flex gap-2">
             <Button size="sm" variant="outline" disabled={checkingReview} onClick={() => void checkReview()}>{checkingReview ? "Checking…" : "Check again"}</Button>
@@ -181,6 +195,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
             <div className="min-w-0 flex-1 basis-56 space-y-1">
               <p>{blocked.reason}</p>
               <p className="text-muted-foreground">Developer Mode allows more than Cotal needs, and your organization may block this setting. Opening Settings changes nothing.</p>
+              {name === "codex" && <p>Or start an agent with a Codex sign-in of its own. <Button size="sm" variant="link" className="h-auto px-0" onClick={() => app.browse(OWN_SIGN_IN_PAGE)}>See how</Button></p>}
             </div>
             <Button size="sm" aria-label={`Open Windows Settings: ${title}`} onClick={() => app.apps.openDeveloperSettings()}>Open Windows Settings</Button>
           </div>
@@ -202,6 +217,13 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
             ))}
             {leftRunning.length < result.running.length && <p>An agent may still have the sign-in it already read. Check the agents on this computer.</p>}
           </div>}
+          {own.map(one => (
+            <div key={one.id} className="flex flex-wrap items-center gap-3">
+              <p className="min-w-0 flex-1 basis-56">{shownAgentName(one.agent)} in {one.space} has a {title} sign-in of its own.</p>
+              {!operation && one !== ownAsked && <Button size="sm" variant="outline" aria-label={`Sign out: ${title} for ${shownAgentName(one.agent)} in ${one.space}`} onClick={() => { closeMore(); setLeaving(one.id); }}>Sign out</Button>}
+            </div>
+          ))}
+          {item.unreadSignIns?.map(folder => <p key={folder} className="break-words">Cotal can't tell which agent the {title} sign-in in {folder} belongs to, so no agent can use it. If you don't need it, delete that folder.</p>)}
           {[result && !result.remaining.length && !result.running.length && !result.inventoryUnknown ? undefined : text, copy, blocked ? undefined : obstacle?.reason, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line} className="break-words">{line}</p>)}
         </div>
       </div>

@@ -25,7 +25,7 @@ import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 import type { ManagerStartStep } from "./manager-start-progress.js";
 import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
-import { signOutTargets } from "./agent-app-sign-out.js";
+import { isOwnSignInId, signOutTargets } from "./agent-app-sign-out.js";
 import { parseHostedAccountRequest, type AppAccountAnswer, type HostedAccountRequest } from "./remote-agent-app-account-contract.js";
 import { parseHostedAppRequest, type AppManagementAnswer, type HostedAppRequest } from "./remote-agent-app-contract.js";
 import type { AppOperationCaller } from "./remote-agent-app-journal.js";
@@ -50,7 +50,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "agent-app-update": { required: ["appVersion", "name"], optional: [] },
   "agent-app-remove": { required: ["appVersion", "name"], optional: [] },
   "agent-app-sign-in": { required: ["appVersion", "name"], optional: ["elsewhere"] },
-  "agent-app-sign-out": { required: ["appVersion", "name"], optional: ["check", "stop"] },
+  "agent-app-sign-out": { required: ["appVersion", "name"], optional: ["check", "stop", "own"] },
   "agent-app-sign-in-cancel": { required: ["appVersion", "attempt"], optional: [] },
   "agent-app-setup": { required: ["appVersion", "name"], optional: ["space"] },
   "update-settings": { required: [], optional: ["auto", "notify"] },
@@ -558,8 +558,9 @@ function parseAgentAppOp(obj: Record<string, unknown>, op: AgentAppOp, id: strin
   }
   const appVersion = typeof obj.appVersion === "string" && /^[A-Za-z0-9.+-]{1,80}$/.test(obj.appVersion) ? obj.appVersion : undefined;
   if (op === "agent-app-sign-out") {
-    const { name, check, stop } = obj;
+    const { name, check, stop, own } = obj;
     if (!appVersion || (name !== "claude" && name !== "codex")) return bad(id, "invalid application sign-out");
+    if (own !== undefined) return check === undefined && stop === undefined && isOwnSignInId(own) ? { ok: true, request: { v, id, op, appVersion, name, own } } : bad(id, "invalid sign-out confirmation");
     if (check === true && stop === undefined) return { ok: true, request: { v, id, op, appVersion, name, check } };
     if (check === undefined && signOutTargets(stop)) return { ok: true, request: { v, id, op, appVersion, name, stop } };
     return bad(id, "invalid sign-out confirmation");

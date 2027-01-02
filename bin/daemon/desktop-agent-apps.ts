@@ -12,11 +12,12 @@ import { stripVTControlCharacters } from "node:util";
 import { registry, type Connector, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller, type LaunchObstacle } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
-import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, desktopAppCopy, desktopAppOf, extensionConnectors, extensionsManifestPath, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, unmanagedLimit, verifiedCodexReplacementVersion, windowsCodexSelection, type DesktopAppCopy } from "@cotal-ai/workspace";
+import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, desktopAppCopy, desktopAppOf, extensionConnectors, extensionsManifestPath, findMesh, homeCotalDir, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, unmanagedLimit, verifiedCodexReplacementVersion, windowsCodexSelection, type DesktopAppCopy } from "@cotal-ai/workspace";
 import { giveAppKey } from "./agent-app-key.js";
 import { installedVersion, statusReading, type AccountReading } from "./agent-app-status.js";
-import { appSignOutRunning, appSignOutState, readSignOutInventory, stopReviewedAppAgents, type AppSignOutAgents, type AppSignOutRequest, type AppSignOutResult } from "./agent-app-sign-out.js";
+import { appSignOutRunning, appSignOutState, ownSignInLives, readSignOutInventory, stopReviewedAppAgents, type AppSignOutAgents, type AppSignOutRequest, type AppSignOutResult } from "./agent-app-sign-out.js";
 import { providerKeysFor } from "./agent-app-provider-keys.js";
+import { ownSignIns, signOutOwnSignIn, type OwnSignIn } from "./own-sign-ins.js";
 import { appCopyIdentity, maintainAgentApp, maintenanceOffers, recordAgentAppInstall } from "./agent-app-maintenance.js";
 import { withPathChange } from "./agent-app-admission.js";
 import { cancelled, stopIfCancelled } from "./cancelled.js";
@@ -64,6 +65,10 @@ export interface AgentApp {
   /** Cotal installed this copy, but it has another version now, as when the app updated itself. An update through Cotal brings Remove back. */
   readonly removeAfterUpdate?: true;
   readonly signOut?: true;
+  /** Agents that don't use this sign-in and have one for themselves. */
+  readonly ownSignIns?: readonly OwnSignIn[];
+  /** The folders of such sign-ins whose agent Cotal can't tell. */
+  readonly unreadSignIns?: readonly string[];
   /** The npm package of a connector that is not Cotal's own, so the person sees who declared the
    *  installer before choosing Install. Absent for an official connector. */
   readonly package?: string;
@@ -143,7 +148,7 @@ function declared(name: string): Declared {
 }
 
 /** Use the same seeded installer directories as the background service. */
-async function accountPath(): Promise<string> {
+export async function accountPath(): Promise<string> {
   const { path } = await discoverDesktopApplicationPath();
   return process.platform === "win32" ? path : serviceApplicationPath(path);
 }
@@ -341,8 +346,9 @@ async function row(app: Declared, path: string, { verifiedCodexVersion, copy = a
   const pending = !selected?.updated && canReplaceCodex(app, installer) && win32.isAbsolute(process.env.LOCALAPPDATA ?? "")
     ? pendingCodexReplacement(folder(installer.binDir)) : undefined;
   const needs = installer?.needs?.filter(command => !resolveOnPath(command, env));
-  const unmanaged = unmanagedLimit(app);
+  const unmanaged = unmanagedLimit(app), own = await ownSignIns(homeCotalDir(), app.name).catch(() => ({ list: [], unread: [] }));
   const base = {
+    ...(own.list.length ? { ownSignIns: own.list } : {}), ...(own.unread.length ? { unreadSignIns: own.unread } : {}),
     ...(unmanaged ? { unmanaged } : {}),
     name: app.name, title: app.install?.title ?? app.name, ...(app.install ? { maker: app.install.maker } : {}),
     ...(selected?.updated ? { selectedByUpdate: true as const } : {}),
@@ -891,6 +897,12 @@ function signOutTarget(app: Declared, path: string, copy: DesktopAppCopy) {
 async function signOutAgentApp(req: AppSignOutRequest, progress: Emit, mutation?: AgentAppMutationContext): Promise<AgentAppResult> {
   const agents = mutation?.signOutAgents, signal = mutation?.signal;
   const app = declared(req.name), path = await accountPath(), copy = appCopy(app, path), target = signOutTarget(app, path, copy);
+  if ("own" in req) {
+    stopIfCancelled(signal);
+    progress("Signing out…");
+    await signOutOwnSignIn(app.name, req.own, { home: agents?.home ?? homeCotalDir(), path: async () => path, stop: agents?.stop });
+    return { app: await row(app, path, { copy, paths: mutation?.paths }) };
+  }
   if (!agents || !target) throw new CommandFailure("refused", "UNSUPPORTED", "Cotal can't sign out this copy of the agent app. Use its own sign-out.");
   const { argv, status, program } = target;
   const profileKey = req.name === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
@@ -931,7 +943,7 @@ async function signOutAgentApp(req: AppSignOutRequest, progress: Emit, mutation?
   const updated = await row(app, path, { copy, paths: mutation?.paths });
   const terminalOut = !signOut.remaining.includes("your terminal sign-in");
   const finalRows = await readSignOutInventory(agents);
-  const final = appSignOutRunning(req.name, finalRows.rows);
+  const final = appSignOutRunning(req.name, finalRows.rows, await ownSignInLives(agents.home, app.name));
   const state = updated.state === "missing" ? updated.state : terminalOut && updated.state !== "signed-in" ? "signed-out" : updated.state === "signed-out" ? "auth-unknown" : updated.state;
   const remaining = terminalOut && state === "signed-in" ? ["your terminal sign-in", ...signOut.remaining] : signOut.remaining;
   return { app: { ...updated, state }, signOut: { remaining, ...final, ...(finalRows.notice ? { inventoryNotice: finalRows.notice } : {}) } };

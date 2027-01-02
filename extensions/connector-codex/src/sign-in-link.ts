@@ -12,6 +12,7 @@ import type { LaunchObstacle } from "@cotal-ai/core";
 const NEEDS_DEVELOPER_MODE =
   "Codex agents can't run on this computer yet. Windows doesn't let this account make the link they need for the sign-in. " +
   "It allows that when Developer Mode is on, a setting for the whole computer that an administrator can change in Windows Settings.";
+const OWN_SIGN_IN = "An agent can also have a Codex sign-in of its own instead: https://docs.cotal.ai/docs/connect-codex/#own-sign-in";
 const UNCLEAR = "Cotal couldn't check whether Windows lets Codex agents use your sign-in. The next agent you start shows it.";
 const CURRENT_VERSION = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion", UNLOCK = `${CURRENT_VERSION}\\AppModelUnlock`;
 
@@ -78,7 +79,7 @@ function holdsLinkRight(): boolean | undefined {
 }
 
 /** Whether this account may make a link: no only when Windows itself said so about both, and undefined when it isn't clear. */
-function mayLink(): boolean | undefined {
+export function mayLink(): boolean | undefined {
   if (process.platform !== "win32") return true;
   const mode = developerMode();
   if (mode) return true;
@@ -103,7 +104,7 @@ export function signInLinkObstacle(): LaunchObstacle | undefined {
 /** Why an agent that this process starts can't get its link, or undefined when that isn't certain. */
 export function signInLinkRefusal(): string | undefined {
   const found = linksTheSame() ? signInLinkObstacle() : undefined;
-  return found?.setting && found.reason;
+  return found?.setting && `${found.reason} ${OWN_SIGN_IN}`;
 }
 
 /** Link the sign-in in `operatorHome` into `agentHome`. Without a sign-in there is nothing to link, and Codex says so itself. */

@@ -47,6 +47,7 @@ const CASES: Readonly<Record<string, Case>> = {
   "remove an app": { op: "agent-app-remove", key: "app:codex", looks: "agent-apps", given: maintenance, press: it => it.app.apps.maintain(CODEX, "remove") },
   "sign in to an app": { op: "agent-app-sign-in", key: "app:claude", looks: "agent-apps", press: it => it.app.apps.signIn(app("signed-out") as never) },
   "sign out of an app": { op: "agent-app-sign-out", key: "app:claude", looks: "agent-app-sign-out", press: it => it.app.apps.signOut(app("signed-in") as never, []), sends: { op: "agent-app-sign-out", name: "claude", stop: [] } },
+  "sign out what one agent has for itself": { op: "agent-app-sign-out", key: "app:codex", looks: "agent-apps", given: maintenance, press: it => it.app.apps.signOutOwn(CODEX, { id: "acme-writer-0123456789ab", space: "acme", agent: "writer" }), sends: { op: "agent-app-sign-out", name: "codex", own: "acme-writer-0123456789ab" } },
   "set up an app's chats": { op: "agent-app-setup", key: "app:claude", looks: "agent-apps", given: it => { it.replies["agent-apps"] = { management: "service", apps: [CHATS] }; }, press: it => it.app.apps.setUpChats(CHATS as never) },
   "name this computer": { op: "name", key: "name", looks: "status", press: it => it.app.rename("studio") },
   "choose how updates install": { op: "update-policy", key: "update-policy", looks: "update-policy", given: it => { it.replies["update-policy"] = body => "notify" in body || "auto" in body ? UNSEEN : { auto: true, notify: true }; }, press: it => it.app.updates.setPolicy(false) },

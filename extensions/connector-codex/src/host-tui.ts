@@ -5,6 +5,8 @@ import type { RemoteEndpoint } from "./app-server.js";
 interface TuiHost {
   enabled: boolean;
   codexHome: string;
+  /** `-c key=value` settings for the terminal's own Codex process. */
+  config: readonly (readonly [string, string])[];
   bin: string | undefined;
   ready(): { remote: RemoteEndpoint; threadId: string } | undefined;
   handoff(remote: RemoteEndpoint, threadId: string): void;
@@ -27,7 +29,7 @@ export function codexHostTui(host: TuiHost) {
     if (!ready) return;
     const { remote, threadId } = ready;
     host.handoff(remote, threadId);
-    const tui = launchTui({ url: remote.url, token: remote.token, threadId, codexHome: host.codexHome, cwd: process.cwd(), bin: host.bin });
+    const tui = launchTui({ url: remote.url, token: remote.token, threadId, codexHome: host.codexHome, config: host.config, cwd: process.cwd(), bin: host.bin });
     child = tui;
     tui.on("error", host.error);
     tui.once("close", (code) => {

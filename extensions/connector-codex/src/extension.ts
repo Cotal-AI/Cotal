@@ -14,11 +14,11 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
-import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
+import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSeat, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
 import { skillsEnv, aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { askAppServer } from "./app-server-once.js";
 import { approvedCodexForkLaunch } from "./approved-fork.js";
-import { codexProgram } from "./codex-program.js";
+import { codexBin, discoveryEnv } from "./codex-program.js";
 import { CODEX_FORK_FILE_ENV, FORK_FILE_NAME, CODEX_FORK_REVISION_ENV } from "./fork-bundle.js";
 import { captureCodexSavedSession, listCodexSavedSessions } from "./saved-sessions.js";
 import type { CodexSkill } from "./app-server.js";
@@ -26,6 +26,7 @@ import { codexSkillEntries } from "./skills.js";
 import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-options.js";
 import { codexSessionEnv, prepareCodexSessionState } from "./session.js";
 import { signInLinkObstacle, signInLinkRefusal } from "./sign-in-link.js";
+import { codexOwnSignIn, mayHaveOwnSignIn, withoutOwnSignIn } from "./own-sign-in.js";
 import { linkCodexSkills } from "./seat-skills.js";
 import { checkLinuxSandbox, linuxSandboxObstacle } from "./linux-sandbox.js";
 import { checkWindowsSandbox } from "./windows-sandbox-preflight.js";
@@ -41,17 +42,6 @@ const HOST_COMMAND = FROM_BUILD
 
 /** API-key auth and an explicit operator Codex home are the ambient inputs this host supports. */
 const CODEX_ENV_KEYS = ["OPENAI_API_KEY", "CODEX_HOME"] as const;
-
-/** Discovery env for `listModels`: the operator's own codex (their CODEX_HOME/auth), with the
- *  mesh identity scrubbed so a catalog probe can never look like a managed session. */
-function discoveryEnv(path?: string): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  for (const k of Object.keys(env)) if (k.startsWith("COTAL_")) delete env[k];
-  // The PATH Codex was found on, under the name this process already uses for it, when the Manager names one.
-  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === "path");
-  if (path !== undefined && pathKey !== undefined) env[pathKey] = path;
-  return env;
-}
 
 interface CodexModelEntry {
   id?: string;
@@ -75,13 +65,6 @@ const TIER_CONFLICT =
   'codex connector: mode "fast" and launch option "service_tier" both set Codex\'s service tier, so ' +
   "one would silently override the other. Use --mode fast=true or fast=false for the Fast or " +
   "standard tier, or --opt service_tier=... alone for another tier, not both.";
-
-/** The file a launch runs: the operator pin, then the path boot resolved, then the bare name. The
- *  pin is read here because discoveryEnv strips every COTAL_* key, which is what keeps a catalog
- *  probe from looking like a managed seat. A later PATH change cannot pick a different file. */
-function codexBin(resolved: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv): string {
-  return codexProgram(process.env.COTAL_CODEX_BIN?.trim() || resolved?.codex || "codex", env);
-}
 
 /** Query the model catalog over a short-lived `codex app-server` (`model/list` — there is no
  *  `codex models` subcommand). Times out rather than hanging the manager's selector UI. */
@@ -152,6 +135,9 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
   }
 }
 
+/** Why this agent can't get its sign-in. One with a sign-in of its own needs no link, and one that lost it gets no other. */
+const startRefusal = (seat?: LaunchSeat): string | undefined => seat && mayHaveOwnSignIn(seat) ? undefined : (seat && withoutOwnSignIn(seat)) ?? signInLinkRefusal();
+
 /** Refuse a launch this connector cannot honour, before anything is written. */
 function refuseUnsupported(opts: LaunchOpts): void {
   // Only a live seat's snapshot that the Manager approved can be forked (approved-fork.ts).
@@ -166,7 +152,7 @@ function refuseUnsupported(opts: LaunchOpts): void {
   const outsideSet = launchRefusal(opts.fixedOptions, launchedWidening(opts.launchOptions, opts.askPermissions === true));
   if (outsideSet) throw new Error(outsideSet);
   // Asked again here, because a cached resume comes straight to its launch.
-  const unlinked = signInLinkRefusal();
+  const unlinked = startRefusal({ root: opts.workspaceRoot ?? process.cwd(), space: opts.space, name: opts.name, lifecycleUid: opts.lifecycleUid });
   if (unlinked) throw new Error(unlinked);
 }
 
@@ -245,7 +231,8 @@ export const codexConnector: Connector = {
   preflightLaunch: (opts, cwd) => (process.platform === "win32" ? checkWindowsSandbox : checkLinuxSandbox)(opts, cwd,
     () => codexConnector.buildLaunch({ ...opts, validateOnly: true }).env ?? {}),
   // `cotal setup` asks without a launch. It sets up the plugin for the person's own conversations, which need no link.
-  launchUnavailable: (opts) => opts && signInLinkRefusal(),
+  launchUnavailable: (opts) => opts && startRefusal(opts.seat),
+  ownSignIn: codexOwnSignIn,
   launchObstacle: found => process.platform === "linux" ? linuxSandboxObstacle(found) : signInLinkObstacle(),
   // A live seat can be forked into a new one through the Manager (fork-source.ts, approved-fork.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),

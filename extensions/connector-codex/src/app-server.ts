@@ -176,6 +176,8 @@ interface DriverOpts {
   /** The seat keeps MCP sign-ins in its own home for this lifecycle only (mcp-credentials.ts).
    *  Without it, the native controls offer no MCP sign-in. */
   mcpSignIn?: boolean;
+  /** What to say when Codex refuses the sign-in of a seat that has one of its own. */
+  signInRefused?: string;
   log?: (m: string) => void;
   /** Takes a server request to answer later with {@link AppServerDriver.respond}, returning true,
    *  or returns false and the driver declines it at once. */
@@ -1453,7 +1455,8 @@ export class AppServerDriver extends EventEmitter {
           turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted"
             ? turn.status
             : "unknown";
-        const condition = status === "failed" ? codexCondition(turn.error) : undefined;
+        const reported = status === "failed" ? codexCondition(turn.error) : undefined;
+        const condition = reported?.code === "auth" && this.opts.signInRefused ? { ...reported, message: this.opts.signInRefused } : reported;
         if (condition) this.log(`turn ${turn.id} failed: ${JSON.stringify(turn.error)}`);
         if (!wasOwned) this.unmarkedEnd(turn.id, status);
         this.compactionTurns.delete(turn.id);

@@ -1,5 +1,5 @@
 import { rmSync } from "node:fs";
-import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rejectionText, removeSeatStore, seatCapRefused, spawnNameError, type EpEnvelopeError, type Presence } from "@cotal-ai/core";
+import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rejectionText, seatCapRefused, spawnNameError, type EpEnvelopeError, type Presence } from "@cotal-ai/core";
 import { SEAT_CAP_UNLIMITED } from "@cotal-ai/workspace";
 import { keepsLaunchFile } from "./claude-permission-mode.js";
 import type { ManagedAgent, FreeSlotCause, StartAgentOpts } from "./manager.js";
@@ -9,6 +9,7 @@ import type { AttachEndReason } from "./session/index.js";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
+import { seatLifeEnded } from "./seat-life-end.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 type FreeSlotStopCause = Extract<FreeSlotCause, { kind: string }>;
@@ -121,7 +122,7 @@ export class NamesCapacity {
    *  count-only, lazily-pruned recycle floor (P4c). Pruned + summed into the ceiling gate. */
   private cooling: number[] = [];
 
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: NamesCapacityDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "seatStop">) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: NamesCapacityDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "harnessResolution" | "seatStop">) {}
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
   private get userMode() { return this.state.userMode; }
 
@@ -324,8 +325,8 @@ export class NamesCapacity {
       // Settled means the file is gone or the seat never had one. A removal that failed is left to
       // the teardown, which retries it and reports what it could not remove.
       if (!keepsLaunchFile(a.launch) || this.deps.dropInlineSnapshot(a.name, a.lifecycleUid, a.launch)) target.snapshotSettled = true;
-      // The seat's harness store goes with it the same way, since nothing else removes it.
-      removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
+      // The seat's harness store and its own sign-in go with it the same way, since nothing else removes them.
+      seatLifeEnded(this.config.workspaceRoot, a.lifecycleUid, this.parts);
       this.deps.trackDeprovision(target);
     }
   }

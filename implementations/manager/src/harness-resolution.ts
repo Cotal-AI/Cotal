@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, rejectionText, spawnEnvAllow } from "@cotal-ai/core";
-import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
+import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, LaunchSeat, ModelCatalog } from "@cotal-ai/core";
 import { chatNode, ChatNodeRefused, desktopAppCopy, openFolderWriterGap, preferredWindowsCodex, resolveOnPath, unreadDesktopApp, type DesktopApp } from "@cotal-ai/workspace";
 import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
@@ -154,6 +154,9 @@ export class HarnessResolution {
   resolveConnector(name: string, localLaunch = false): Promise<ExecutionConnector> {
     return resolveExecutionConnector(name, this.installedExtensions, this.config.expectedConnectorGeneration, localLaunch);
   }
+
+  /** Whose start {@link Connector.launchUnavailable} is asked about, with the life that goes on, if one does. */
+  launchSeat(name: string, lifecycleUid?: string): LaunchSeat { return { root: this.config.workspaceRoot, space: this.config.space, name, ...(lifecycleUid ? { lifecycleUid } : {}) }; }
 
   /** The harness binaries a managed launch runs, or the refusal naming what is missing. Spawn, resume,
    *  command listing and the model catalog refresh the named connector row first and read its outcome

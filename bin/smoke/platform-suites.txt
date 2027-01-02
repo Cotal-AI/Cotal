@@ -11,6 +11,8 @@ smoke:list-dir-native
 smoke:codex-parent-binary
 smoke:jcode-private-state
 smoke:codex-sign-in-link
+smoke:codex-own-sign-in
+smoke:daemon-own-sign-ins
 smoke:daemon-full-access
 smoke:program-compile-cache
 smoke:desktop-waiting-bridge

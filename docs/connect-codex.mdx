@@ -15,7 +15,7 @@ If you have the ChatGPT desktop app on macOS or Linux, installed for all users, 
 
 Run `codex login` on that computer with [file-based sign-in storage](https://developers.openai.com/codex/auth/). To use an API key, save it with `printenv OPENAI_API_KEY | codex login --with-api-key`. Codex doesn't read `OPENAI_API_KEY` from the environment, so setting the variable alone doesn't sign it in. Cotal can't use credentials stored only in the system keychain.
 
-A managed agent gets your saved Codex sign-in through a symbolic link. Windows must allow the launch process to create symbolic links. For most accounts that requires [Developer Mode](https://learn.microsoft.com/windows/apps/get-started/enable-your-device-for-development). That setting applies to the whole computer, allows more than this link, and takes an administrator to change. When Windows doesn't allow the link, the agent doesn't start, and Cotal says why. The [Codex plugin](#personal) for your own conversations needs no link.
+A managed agent gets your saved Codex sign-in through a symbolic link. Windows must allow the launch process to create symbolic links. For most accounts that requires [Developer Mode](https://learn.microsoft.com/windows/apps/get-started/enable-your-device-for-development). That setting applies to the whole computer, allows more than this link, and takes an administrator to change. When Windows doesn't allow the link, the agent doesn't start, and Cotal says why. You can then [sign in for one agent](#own-sign-in) instead. The [Codex plugin](#personal) for your own conversations needs no link.
 
 A newer Codex release can still need a connector update.
 The Cotal CLI seeds `@cotal-ai/connector-codex` automatically.
@@ -31,6 +31,26 @@ Setup, status and updates check the plugin with `codex plugin list --marketplace
 `cotal status` reports a disabled plugin as disabled, even at the current version, and leaves the setting unchanged.
 If the plugin is missing or stale, the status row recommends `cotal setup` in a terminal and points to `cotal setup --help` for scripts.
 Do not copy the Claude Code plugin into Codex.
+
+## Sign in for one agent [#own-sign-in]
+
+Where Windows doesn't allow the link, one agent can have a Codex sign-in of its own. It needs no administrator and no Windows setting. [Connect the computer](computers.mdx) to the space first, then run this in a terminal on that computer. Replace `reviewer` and `SPACE`:
+
+```powershell
+cotal spawn --harness codex --name reviewer --space SPACE --own-sign-in
+```
+
+Codex opens its own sign-in. When you've finished it, Cotal starts the agent and shows it in the terminal. Add `--detach` to start it without showing it. The agent runs in the background service, so you can close the terminal.
+
+- **How long it lasts.** The sign-in belongs to this one agent, and stays through restarts, sleep and wake. It goes when you end the agent for good or remove the space from this computer. Cotal then runs Codex's own sign-out for it and deletes it from the computer. Cotal can't tell whether OpenAI has ended it too.
+- **It can't be renewed.** If Codex stops accepting it, end the agent, which also ends its conversation, and start a new one.
+- **If the agent doesn't start,** Cotal deletes the sign-in again. If it can't do that at once, the background service does it later.
+- **Sign out earlier.** **Agent apps** in the Cotal app lists every agent that has its own sign-in. **Sign out** there ends the agent and its conversation. An agent that sleeps can't go on afterwards, also not with your own sign-in. If Cotal can't read which agent a sign-in belongs to, the list shows its folder, and no agent can use it.
+- **Your own sign-in** in Codex isn't used or changed.
+
+The option works in spaces that people sign in to and that the background service connects this computer to. A space that you started with `cotal up` isn't one of them. On a computer where agents can use your own sign-in, Cotal refuses the option and says so.
+
+The sign-in is a file in the agent's private Codex folder. Your account on this computer and its administrators can read it, and so can every program that runs in your account, as with your own sign-in. Cotal refuses the option inside an agent's session so that an agent doesn't start it by mistake. That doesn't protect the file from such programs.
 
 ## Launch from Cotal Cloud
 

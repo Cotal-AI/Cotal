@@ -367,6 +367,8 @@ async function changeApp(target: Target, req: Exclude<AgentAppRequest, { op: "ag
       if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-out" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
     } finally { selected.socket.destroy(); }
   }
+  // Whether the one agent that has a sign-in of its own still runs can be told beside that sign-in.
+  if (req.op === "agent-app-sign-out" && "own" in req && selected.management === "local") return changeHere(target, req, progress, signal);
   // Agents can go on without the service, and only the service can say which ones use the app.
   if (req.op === "agent-app-sign-out" || req.op === "agent-app-remove") {
     if (selected.management !== "service" && selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);

@@ -1,0 +1,3 @@
+# A Codex sign-in of one agent: who may use it, how it goes, the connector in the agent's folder and the agent's own
+# program. Codex is a stand-in and every sign-in is made up.
+smoke:codex-own-sign-in

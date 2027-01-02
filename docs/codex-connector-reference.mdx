@@ -125,10 +125,17 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   The check is an early answer and no permission. The launch goes on when Windows gives no clear
   answer, when `CODEX_HOME` is a relative path or an agent's own folder, and when the agent starts on
   another computer. A link that then fails stops it with the reason. Cotal never copies `auth.json`
-  instead, because a copy would fork the token and break plan refreshes. `cotal setup` is not affected.
+  instead, because a copy would fork the token and break plan refreshes. One agent can have
+  [a sign-in of its own](connect-codex.mdx#own-sign-in) instead. `cotal setup` is not affected.
   The Cotal app shows the same answer on the Codex row of **Agent apps** before you start an agent. When
   both are a clear no, the row offers **Open Windows Settings**, which opens the page with Developer Mode
   and changes nothing. When Windows gives no clear answer, the row says so and offers no setting.
+- **A sign-in for one agent.** With `cotal spawn --own-sign-in`, Codex signs in inside the agent's own
+  `CODEX_HOME`. Sign-in, launch and sign-out all set `cli_auth_credentials_store` to `file` for that
+  folder, and leave out `CODEX_ACCESS_TOKEN` and `CODEX_API_KEY`. A mark beside the file names the one
+  life of the agent that may use it. Another agent with the same name doesn't start as long as the mark
+  is there, and neither does one whose mark can't be read. An agent whose sign-in is gone doesn't go on
+  with yours. A forked conversation takes neither the file nor the mark along.
 - **Autonomy defaults.** Spawned agents run `approval_policy=never` unless asked otherwise,
   `sandbox_mode=workspace-write`, and `sandbox_workspace_write={network_access=true}`.
   See [Sandbox autonomy](#sandbox-options) for what each one means and how to

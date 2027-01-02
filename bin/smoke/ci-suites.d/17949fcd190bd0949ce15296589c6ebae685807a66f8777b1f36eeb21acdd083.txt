@@ -1,0 +1,2 @@
+# What `cotal spawn --own-sign-in` refuses before anybody signs in.
+smoke:spawn-own-sign-in

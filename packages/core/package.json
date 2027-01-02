@@ -84,6 +84,10 @@
       "types": "./dist/seat-store.d.ts",
       "import": "./dist/seat-store.js"
     },
+    "./seat-sign-in": {
+      "types": "./dist/seat-sign-in.d.ts",
+      "import": "./dist/seat-sign-in.js"
+    },
     "./browser-control": {
       "types": "./dist/browser-control.d.ts",
       "import": "./dist/browser-control.js"

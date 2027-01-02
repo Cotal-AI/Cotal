@@ -25,13 +25,14 @@ import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { logoutConsentRefusal, readDaemonLogoutReview, repairLogoutAccess, runDaemonLogout } from "./logout-computer.js";
-import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
+import { accountPath, agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { APP_CHANGE_RUNNING, AppChangeRunning, withAppChange } from "./agent-app-admission.js";
 import { createSignInAttempts, watchSignInDisconnect } from "./agent-app-sign-in-attempts.js";
 import { isCancelled } from "./cancelled.js";
 import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 import { readSignOutInventory, type AppSignOutAgents } from "./agent-app-sign-out.js";
+import { watchOwnSignIns } from "./own-sign-ins.js";
 import type { AppAccountAnswer } from "./remote-agent-app-account-contract.js";
 import type { AppManagementAnswer } from "./remote-agent-app-contract.js";
 import { manageHostedAgentApp, serveHostedAppAccount, type HostedAppChanges } from "./remote-agent-app-host.js";
@@ -582,8 +583,10 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
 
   let attached: Promise<void>;
   let resumed: Promise<void>;
+  let ownSignIns: ReturnType<typeof watchOwnSignIns> | undefined;
   function start(isClosed: () => boolean, resumeServices: (progress?: (completed: number, total: number) => void) => Promise<void>): void {
     attached ??= managers.attachUnits();
+    ownSignIns ??= watchOwnSignIns(machineHome, accountPath, log);
     // Also where nobody asks for it from Cotal Cloud again.
     endLeftSignIns(opts.paths.state).catch((error: unknown) => log(`daemon: an agent app's sign-in from before this start could not be looked for: ${String(error)}`));
     resumed = attached.then(() => account.start()).then(() => reconciler.serial(async () => {
@@ -599,6 +602,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   }
 
   async function close(retainManagers: () => boolean, _committedHandover?: boolean, requested?: boolean): Promise<void> {
+    ownSignIns?.close();
     await Promise.all([attached, endOpenSignIns()]);
     const managersClosed = managers.close(retainManagers, requested);
     // The owner cancels service work before awaiting the account, then login's stock fence settles.

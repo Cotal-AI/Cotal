@@ -622,6 +622,28 @@ export interface ConnectorModelCatalog extends ModelCatalog {
   error?: string;
 }
 
+/** Which agent a launch is for, and the folder that its Manager keeps its agents' homes in. */
+export interface LaunchSeat {
+  readonly root: string;
+  readonly space: string;
+  readonly name: string;
+  /** The life that goes on with this launch, at a restart, a wake or a resume. Absent for a new agent. */
+  readonly lifecycleUid?: string;
+}
+
+/** How one agent gets a sign-in of its own. It lies in the agent's seat home, under `<root>/.cotal/<connector's name>/`, and the mark in
+ *  seat-sign-in.ts says which agent may use it. None of these reads, returns or reports anything that the harness prints. */
+export interface SeatOwnSignIn {
+  /** The file in the seat home that the harness keeps its sign-in in. */
+  readonly credentials: string;
+  /** Why no agent can have one on this computer, in whole sentences, or undefined when one can. It changes nothing. */
+  unavailable(): string | undefined;
+  /** Let the person sign in. The harness gets this process's terminal directly. Throws unless its sign-in lies in `home` afterwards. */
+  signIn(home: string, programs: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath">): Promise<void>;
+  /** The harness's own sign-out, for this `home` only. It ends within seconds, whatever the maker's server answers. */
+  signOut(home: string, programs: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath">): Promise<void>;
+}
+
 /** Why agents of one type can't start on this computer, or may not. */
 export interface LaunchObstacle {
   /** What to tell the person, in whole sentences. */
@@ -722,7 +744,9 @@ export interface Connector extends Extension {
   readonly unmanagedOn?: Readonly<Partial<Record<"darwin" | "linux" | "win32", "never" | "terminal">>>;
   /** Return a host-specific refusal without taking action or writing anything. A defined `cwd`
    *  means a supervised Manager launch. `buildLaunch` must refuse the same conditions itself. */
-  launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume">): string | undefined;
+  launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume"> & { readonly seat?: LaunchSeat }): string | undefined;
+  /** A sign-in that one agent has for itself, where the person's own can't be used. Absent: agents of this type never have one. */
+  readonly ownSignIn?: SeatOwnSignIn;
   /** What on this computer keeps agents of this type from starting here with the options that Cotal starts them with by itself. The desktop
    *  app shows it before one is started. It asks only a connector that declares {@link setup}, once Cotal has set up its connectors, and
    *  names the programs it found. It speaks only of this process's own account and environment, and reads without changing anything. No

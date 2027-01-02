@@ -75,9 +75,11 @@ export function callerHarness(space: string): string | undefined {
   return winner && winner.source !== "default" ? winner.value : undefined;
 }
 
-/** Whether a spawn runs through a manager: only when the caller asks for one with `--detach` or
- *  `--on`. Any other spawn runs the application in this terminal, on every kind of mesh. */
-export const spawnUsesManager = (values: { detach?: boolean; on?: string }): boolean => values.detach === true || values.on !== undefined;
+/** Whether a spawn runs through a manager: only when the caller asks for one with `--detach` or `--on`, or for
+ *  `--own-sign-in`, which a manager has to end with the agent. Any other spawn runs the application in this terminal, on every
+ *  kind of mesh. */
+export const spawnUsesManager = (values: { detach?: boolean; on?: string; "own-sign-in"?: boolean }): boolean =>
+  values.detach === true || values.on !== undefined || values["own-sign-in"] === true;
 
 /** Only a static mesh's seat carries an issuance whose expiry the caller sets. */
 export function checkSpawnExpiryTarget(values: { "expires-in"?: string; "expires-at"?: string }, target: Pick<MeshTarget, "space" | "mode" | "auth">): void {

@@ -226,6 +226,9 @@ pub enum DesktopRequest {
         check: Option<bool>,
         #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
         stop: Option<Vec<AppSignOutTarget>>,
+        /// The sign-in that one agent has for itself, by the name its list gave.
+        #[serde(default, deserialize_with = "deserialize_present", skip_serializing_if = "Option::is_none")]
+        own: Option<String>,
     },
     /// Cancels a waiting service sign-in by the attempt the service named on its first progress frame.
     #[serde(rename = "agent-app-sign-in-cancel")]
@@ -602,8 +605,11 @@ impl DesktopRequest {
         if let Self::AgentAppSetup { space: Some(space), .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
         }
-        if let Self::AgentAppSignOut { name, check, stop } = self {
-            if !matches!(name.as_str(), "claude" | "codex") || !matches!((check, stop), (Some(true), None) | (None, Some(_))) {
+        if let Self::AgentAppSignOut { name, check, stop, own } = self {
+            if !matches!(name.as_str(), "claude" | "codex") || !matches!((check, stop, own), (Some(true), None, None) | (None, Some(_), None) | (None, None, Some(_))) {
+                return Err("Invalid application sign-out.".into());
+            }
+            if own.as_ref().is_some_and(|id| id.is_empty() || id.len() > 80 || !id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_')) {
                 return Err("Invalid application sign-out.".into());
             }
             if serde_json::to_vec(self).map_err(|_| "The sign-out request could not be encoded.")?.len() >= 64 * 1024 {
@@ -761,7 +767,7 @@ mod tests {
 
     #[test]
     fn agent_app_sign_out_refuses_either_agent_session_marker() {
-        let req = DesktopRequest::AgentAppSignOut { name: "claude".into(), check: None, stop: Some(vec![]) };
+        let req = DesktopRequest::AgentAppSignOut { name: "claude".into(), check: None, stop: Some(vec![]), own: None };
         for marker in ["COTAL_LIFECYCLE_UID", "COTAL_MANAGER_INSTANCE"] {
             assert!(req.check_window("main", |key| (key == marker).then(|| "fixture".into())).unwrap_err().contains("agent's session"), "{marker}");
         }
@@ -775,6 +781,7 @@ mod tests {
             r#"{"op":"agent-app-sign-out","name":"claude","check":true}"#,
             r#"{"op":"agent-app-sign-out","name":"codex","stop":[]}"#,
             r#"{"op":"agent-app-sign-out","name":"codex","stop":[{"space":"team","lifecycleUid":"uid-writer"}]}"#,
+            r#"{"op":"agent-app-sign-out","name":"codex","own":"team-writer-0123456789ab"}"#,
         ] {
             let request = serde_json::from_str::<DesktopRequest>(input).unwrap();
             assert!(request.validate().is_ok(), "{input}");
@@ -787,6 +794,9 @@ mod tests {
             r#"{"op":"agent-app-sign-out","name":"claude"}"#.to_string(),
             r#"{"op":"agent-app-sign-out","name":"claude","check":true,"stop":null}"#.to_string(),
             r#"{"op":"agent-app-sign-out","name":"claude","stop":null}"#.to_string(),
+            r#"{"op":"agent-app-sign-out","name":"codex","own":null}"#.to_string(),
+            r#"{"op":"agent-app-sign-out","name":"codex","own":"../other"}"#.to_string(),
+            r#"{"op":"agent-app-sign-out","name":"codex","own":"team-writer-0123456789ab","stop":[]}"#.to_string(),
             stop(""), stop("a/b"), stop("a b"), stop(&"a".repeat(129)),
             plain("agent-stop", ""), plain("agent-stop", "a/b"), plain("agent-terminal", &"a".repeat(129)),
         ] {

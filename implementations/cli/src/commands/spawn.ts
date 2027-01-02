@@ -117,6 +117,7 @@ import {
 } from "./spawn-enrollment.js";
 import { checkPromptSupport, refuseDirectSpawnName, spawnFlags, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
 import { connectorListed, launchManagedPersona, reportAlreadyRunning } from "./spawn-managed-launch.js";
+import { checkOwnSignIn, spawnWithOwnSignIn } from "./spawn-own-sign-in.js";
 import { uniqueMeshName, provisionFreshForeground, provisionRemoteUserForeground, provisionUserForeground } from "./spawn-foreground.js";
 export { runBearerPreflight } from "./spawn-foreground.js";
 export { launchServedHere, managedLaunchView, launchManagedPersona } from "./spawn-managed-launch.js";
@@ -207,6 +208,7 @@ export function validateSpawnArguments(args: ParsedArgs) {
   const internal = holdsManagedHandoff() || Boolean(process.env[ENROLLMENT_URL_ENV] || process.env[ENROLLMENT_FILE_ENV]);
   if (!holdsManagedHandoff() && (values["expect-owner"] !== undefined || values["expect-lifecycle-uid"] !== undefined))
     throw new CommandFailure("refused", "USAGE_INVALID", `--expect-owner and --expect-lifecycle-uid apply only with ${MANAGED_HANDOFF_FILE_ENV}`);
+  checkOwnSignIn(values);
   const direct = values.foreground === true || internal || !spawnUsesManager(values);
   const directOnly = internal || values["enrollment-file"] !== undefined || values["live-only"] || values["expires-in"] !== undefined || values["expires-at"] !== undefined;
   if (values.file !== undefined && (args.positionals.length || values.config !== undefined)) throw new CommandFailure("refused", "USAGE_INVALID", "choose one positional persona or --file/-f, not multiple explicit persona sources");
@@ -500,7 +502,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
 
   // A manager runs it only with --detach or --on, and the persona then stays on the manager's
   // execution host. Every other spawn keeps the native custody path below, in this terminal.
-  if (!direct) return launchManagedPersona(values, positionals, events, cliLaunchOptions);
+  if (!direct) return (values["own-sign-in"] ? spawnWithOwnSignIn : launchManagedPersona)(values, positionals, events, cliLaunchOptions);
   // A foreground launch provisions its own credential; never ignore a file override.
   if (values.creds) {
     stderrLine("✗ ", "a foreground spawn does not take --creds; omit it to launch in this terminal", c.red);

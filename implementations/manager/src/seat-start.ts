@@ -12,7 +12,7 @@ import type { LaunchCaller } from "./full-access.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
 import { otherPerson } from "./other-person.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
-import { removeSeatStore } from "@cotal-ai/core/seat-store";
+import { seatLifeEnded } from "./seat-life-end.js";
 import { awaitControlWakeStatus, awaitSeatOver, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
@@ -435,7 +435,7 @@ export class SeatStart {
       return { ok: false, error };
     }
     // The connector speaks of this computer. Where the runtime starts the agent on another one, that one asks its own.
-    const connectorLaunchRestriction = runtime.spawnDelegated ? undefined : await connector.launchUnavailable?.({ cwd: this.config.workspaceRoot, resume: opts.resume });
+    const connectorLaunchRestriction = runtime.spawnDelegated ? undefined : await connector.launchUnavailable?.({ cwd: this.config.workspaceRoot, resume: opts.resume, seat: opts.identity === undefined ? undefined : this.parts.harnessResolution.launchSeat(opts.identity) });
     if (connectorLaunchRestriction) {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", connectorLaunchRestriction, undefined, "not-executed");
       return { ok: false, error: connectorLaunchRestriction };
@@ -1442,7 +1442,7 @@ export class SeatStart {
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });
       // A failed removal is logged, never thrown, so the grant's teardown below is still scheduled.
       const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid, { unresolvedLaunchOptionKeys });
-      if (skillStoreUid) removeSeatStore(this.config.workspaceRoot, skillStoreUid);
+      if (skillStoreUid) seatLifeEnded(this.config.workspaceRoot, skillStoreUid, this.parts);
       // Minted but never handed to a live slot (buildLaunch / runtime.spawn threw after mint) → tear the
       // orphan down (detached, fail-loud) so a failed spawn leaves no creds/durables behind (#159 B).
       if (provisioned) {

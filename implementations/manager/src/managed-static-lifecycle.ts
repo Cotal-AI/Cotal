@@ -1,4 +1,4 @@
-import { drainAndClose, removeSeatStore } from "@cotal-ai/core";
+import { drainAndClose } from "@cotal-ai/core";
 import { rmSync } from "node:fs";
 import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows, epRequestGrantRows } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, heldSeatRecordRemedies, materializeSecretToFile } from "@cotal-ai/workspace";
@@ -24,6 +24,7 @@ import { foreignEventChannels } from "./seat-launch.js";
 import { issuedWithPluginChannels, readChannelMode } from "./plugin-channel-mode.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
+import { seatLifeEnded } from "./seat-life-end.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 
@@ -149,7 +150,7 @@ export class ManagedStaticLifecycle {
   startupRecovery: Promise<void> | undefined;
   private staticReconcileDrainWaiters: Array<() => void> = [];
   private staticReconcileStopping = false;
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: ManagedStaticLifecycleDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "brokerTransport" | "seatLaunch">) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: ManagedStaticLifecycleDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "brokerTransport" | "harnessResolution" | "seatLaunch">) {}
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
   private get auth() { return this.state.auth; }
   private get userMode() { return this.state.userMode; }
@@ -237,7 +238,7 @@ export class ManagedStaticLifecycle {
     // The process goes before its footprint: reap the orphan seat by reference, then tear down.
     const reapThenCleanup = async (): Promise<void> => {
       await this.deps.reapOrphanSeat(a);
-      removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
+      seatLifeEnded(this.config.workspaceRoot, a.lifecycleUid, this.parts);
       await cleanup();
     };
     try {

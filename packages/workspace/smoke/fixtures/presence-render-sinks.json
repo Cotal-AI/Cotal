@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1358,
+    "total": 1360,
     "honest-text": 78,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1107
+    "non-render/control": 1109
   },
   "grantOutputs": {
     "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
@@ -9628,6 +9628,20 @@
       "anchor": "\"offline\"",
       "class": "non-render/control",
       "rationale": "An offline roster entry does not confirm that an accepted spawn joined."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-own-sign-in.ts",
+      "kind": "status-token",
+      "anchor": "  let taken: \"online\" | \"asleep\" | undefined;\n  try { ta",
+      "class": "non-render/control",
+      "rationale": "Spawn name check before a sign-in: whether the chosen name is held, running or asleep; not work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-own-sign-in.ts",
+      "kind": "status-token",
+      "anchor": "d \"${name}\" ${taken === \"asleep\" ? \"is asleep and still ",
+      "class": "non-render/control",
+      "rationale": "Spawn refusal text: says that an agent already holds the chosen name, running or asleep; not work progress."
     }
   ]
 }

@@ -447,7 +447,7 @@ export class SessionRecovery {
         if (!stillWanted()) return;
         const connector = await this.deps.resolveConnector(a.agent);
         if (!stillWanted()) return;
-        const unavailable = await connector.launchUnavailable?.({ cwd: a.launch.cwd });
+        const unavailable = await connector.launchUnavailable?.({ cwd: a.launch.cwd, seat: this.parts.harnessResolution.launchSeat(a.name, a.lifecycleUid) });
         if (unavailable !== undefined) throw new Error(unavailable);
         await this.parts.connectorInventory.refreshConnectors(connector.name, true);
         if (!stillWanted()) return;

@@ -46,6 +46,9 @@ const openFolder = { step: "folder-permissions", outcome: "fix", consent: "fix-f
 const twoOpenFolders = { step: "cotal-home", outcome: "needs-you", found: "/home/ada/.config/systemd gives everybody on this computer write access. /home/ada/.config/cotal gives everybody on this computer write access. Cotal can't start its background service or agent apps until that is changed. Run in a terminal:\nchmod go-w /home/ada/.config/systemd /home/ada/.config/cotal" };
 
 const signOutApp = { ...apps[0], signOut: true, signIn: true };
+/** Two agents that have a Codex sign-in for themselves. One runs, and the other one doesn't. */
+const ownSignInApp = { ...apps[1], ownSignIns: [{ id: "acme-release-notes-0123456789ab", space: "acme", agent: "release-notes", lifecycleUid: "uid-release-notes" }, { id: "acme-triage-0123456789ab", space: "acme", agent: "triage", lifecycleUid: "uid-triage" }] };
+const ownSignIns = { ...working, platform: "win32", apps: [apps[0], ownSignInApp, ...missing] };
 const signOutHome = { ...working, apps: [signOutApp, ...apps.slice(1)] };
 const maintained = { ...apps[1], signOut: true, update: true, remove: true };
 const maintenance = { ...working, status: { ...working.status, agents: [] }, apps: [signOutApp, maintained, ...missing] };
@@ -92,6 +95,7 @@ const turn = label => press("switch", `Use ${label} on this computer`);
 const steps = (...all) => async page => { for (const step of all) { await step(page); await page.waitForTimeout(60); } };
 const apps_ = press("button", /^Agent apps/), settings = press("button", /^Settings/);
 const moreClaude = press("button", "More: Claude Code"), moreCodex = press("button", "More: Codex");
+const signOutOwn = agent => press("button", `Sign out: Codex for ${agent} in acme`);
 const removeCodex = press("button", "Remove: Codex"), updateCodex = press("button", "Update: Codex");
 /** The person stopped the service somewhere else, while the window was open. */
 const stopped = page => page.evaluate(() => window.__lose({ code: "NOT_RUNNING", message: "The background service did not answer.", detail: { installed: true, stopped: "by-you" } }));
@@ -270,6 +274,19 @@ export const scenes = [
   { name: "app-sign-out-reviewed-after-check", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ space: "acme", state: "unreadable" }] } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code"),
     page => page.evaluate(fresh => { window.__scene.status.agents = fresh; }, agents), page => page.locator('[data-row="Claude Code"]').getByRole("button", { name: "Check again" }).click()),
     expect: waitForText(/To use another account, sign in again afterwards/), waits: true },
+  { name: "app-own-sign-in", native: ownSignIns, act: apps_, expect: waitForText("release-notes in acme has a Codex sign-in of its own.") },
+  { name: "app-own-sign-in-unread", native: { ...ownSignIns, apps: [apps[0], { ...ownSignInApp, unreadSignIns: ["C:\\Users\\Ada\\AppData\\Local\\Cotal\\daemon\\acme\\manager\\.cotal\\codex\\acme-docs-0123456789ab"] }, ...missing] }, act: apps_, expect: waitForText("If you don't need it, delete that folder.") },
+  { name: "app-own-sign-in-asks", native: ownSignIns, act: steps(apps_, signOutOwn("release-notes")), expect: waitForText("This ends release-notes and its conversation for good. Your own Codex sign-in stays."), waits: true },
+  { name: "app-own-sign-in-asleep", native: ownSignIns, act: steps(apps_, signOutOwn("triage")), expect: waitForText("triage isn't running now. Without this sign-in it can't go on with its conversation. Your own Codex sign-in stays."), waits: true },
+  { name: "app-own-sign-in-ended", native: { ...ownSignIns, replies: { "agent-app-sign-out": { app: { ...ownSignInApp, ownSignIns: ownSignInApp.ownSignIns.slice(1) } } } }, act: steps(apps_, signOutOwn("release-notes"), press("button", "End the agent and sign out")), expect: async page => {
+    await page.getByRole("button", { name: "Sign out: Codex for release-notes in acme" }).waitFor({ state: "detached" });
+    await waitForText("triage in acme has a Codex sign-in of its own.")(page);
+  } },
+  { name: "app-own-sign-in-left", native: { ...ownSignIns, refusals: { "agent-app-sign-out": { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "No agent can start with this sign-in any more, but it is still on this computer, because release-notes may still be running. It goes when that agent has ended." } } }, act: steps(apps_, signOutOwn("release-notes"), press("button", "End the agent and sign out")), expect: waitForText("No agent can start with this sign-in any more") },
+  { name: "app-sign-out-leaves-own", native: { ...ownSignIns, apps: [apps[0], { ...ownSignInApp, signOut: true }, ...missing] }, act: steps(apps_, moreCodex, press("button", "Sign out: Codex")), expect: async page => {
+    await page.getByRole("button", { name: "Sign out", exact: true }).first().waitFor();
+    if (await page.getByText("Cotal will stop release-notes").count()) throw new Error("an agent with a sign-in of its own would be stopped");
+  }, waits: true },
   { name: "apps-three-at-once", native: { ...working, apps: none, hold: ["agent-app-install"], events: { "agent-app-install": [{ event: "agent-app-progress", line: "Downloading the installer from its maker" }] } }, act: steps(apps_, press("button", "Install: Claude Code"), press("button", "Install: Codex"), press("button", "Install: pi")) },
   { name: "app-install-failed", native: { ...working, apps: none, refusals: { "agent-app-install": { code: "OPERATION_FAILED", message: "the installer stopped with exit code 1", native: { code: "INSTALLER_FAILED", detail: "curl: (56) Recv failure: Connection reset by peer\nerror: the download did not finish" } } } }, act: steps(apps_, press("button", "Install: Claude Code")), expect: waitForText("Claude Code wasn't installed") },
   { name: "app-end-unseen", native: { ...working, apps: none, refusals: { "agent-app-install": { code: "OPERATION_UNKNOWN", message: "Cotal stopped waiting, and can't tell whether this finished." } } }, act: steps(apps_, press("button", "Install: Claude Code")), expect: waitForText("This may not have finished") },

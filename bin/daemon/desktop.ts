@@ -10,7 +10,7 @@ import { CommandFailure, computerRecordNotice, homeCotalDir, isDiskFull, lookBef
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonAnswers, daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
-import { signOutTargets, type AppSignOutRequest } from "./agent-app-sign-out.js";
+import { isOwnSignInId, signOutTargets, type AppSignOutRequest } from "./agent-app-sign-out.js";
 import { inAgentSession } from "./agent-session.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonPresence, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
@@ -89,10 +89,11 @@ function parseHandover(value: unknown): { handover?: RepairHandover } {
 
 /** No renderer-supplied command, path, credentials or arbitrary arguments cross this boundary. */
 function parseAppSignOutRequest(o: Record<string, unknown>): AppSignOutRequest {
-  const { name, check, stop } = o;
+  const { name, check, stop, own } = o;
   if ((name !== "claude" && name !== "codex") || Object.keys(o).length !== 3) throw new Error("invalid application sign-out");
   if (check === true && stop === undefined) return { op: "agent-app-sign-out", name, check };
   if (check === undefined && signOutTargets(stop)) return { op: "agent-app-sign-out", name, stop };
+  if (isOwnSignInId(own)) return { op: "agent-app-sign-out", name, own };
   throw new Error("invalid sign-out confirmation");
 }
 

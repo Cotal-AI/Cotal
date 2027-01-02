@@ -19,6 +19,9 @@ export interface AgentApp {
   obstacle?: { reason: string; setting?: "windows-developer-mode"; command?: { run: string; effect: string; undo: string } };
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   signOut?: true;
+  ownSignIns?: readonly OwnSignIn[];
+  /** The folders of such sign-ins whose agent Cotal can't tell. */
+  unreadSignIns?: readonly string[];
   update?: true;
   remove?: true;
   /** This copy changed since Cotal installed it. An update here brings Remove back. */
@@ -28,6 +31,8 @@ export interface AgentApp {
   /** The connector's own setup provider: its words and status rows. Absent when the connector declares none. */
   chats?: { title: string; explain?: string; rows?: ChatRow[]; setup?: true };
 }
+/** A sign-in that one agent has for itself, beside the person's own. `lifecycleUid` is the agent's run that it belongs to, once it has one. */
+export interface OwnSignIn { readonly id: string; readonly space: string; readonly agent: string; readonly lifecycleUid?: string }
 /** An agent that runs with an app's sign-in, by the space it is in and the id of its run. */
 export interface SignInAgent { readonly space: string; readonly lifecycleUid: string }
 /** What the service found after a sign-out: what still has the sign-in, and the agents that may keep what they already read. */

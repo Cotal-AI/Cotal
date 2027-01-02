@@ -15,3 +15,21 @@ export function npmCodex(file: string, platform = process.platform): string | un
 export function codexProgram(named: string, env: NodeJS.ProcessEnv, platform = process.platform): string {
   return npmProgram(named, env, file => /\.js$/i.test(file) ? npmCodex(file, platform) : file, platform);
 }
+
+/** The environment of a Codex that no agent runs: the operator's own (their CODEX_HOME/auth), with the
+ *  mesh identity scrubbed so a catalog probe can never look like a managed session. */
+export function discoveryEnv(path?: string): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (k.startsWith("COTAL_")) delete env[k];
+  // The PATH Codex was found on, under the name this process already uses for it, when the Manager names one.
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === "path");
+  if (path !== undefined && pathKey !== undefined) env[pathKey] = path;
+  return env;
+}
+
+/** The file a launch runs: the operator pin, then the path boot resolved, then the bare name. The
+ *  pin is read here because discoveryEnv strips every COTAL_* key, which is what keeps a catalog
+ *  probe from looking like a managed seat. A later PATH change cannot pick a different file. */
+export function codexBin(resolved: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv): string {
+  return codexProgram(process.env.COTAL_CODEX_BIN?.trim() || resolved?.codex || "codex", env);
+}

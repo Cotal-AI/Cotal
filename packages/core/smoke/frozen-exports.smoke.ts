@@ -114,6 +114,7 @@ c(`every exported array (${arrays}) and plain-object (${objects}) collection in 
 // would otherwise bundle the barrel.
 // "./seat-store" is the per-lifecycle harness store directory helper the OpenCode launcher bundles
 // without pulling in the barrel.
+// "./seat-sign-in" is the mark on a sign-in that one agent has for itself, which the background service reads without the barrel.
 // "./contract-validator" is the interpreter a generated validator module imports at run time; a
 // browser target loads that module without the barrel, so its one function lives only there.
 // "./agent-contract" is the node-free reader surface of the agent endpoint for a browser: names,
@@ -133,6 +134,7 @@ c(`every exported array (${arrays}) and plain-object (${objects}) collection in 
     ["./subjects", { module: "subjects", additions: [] }],
     ["./advisory-lock", { module: "advisory-lock", additions: [] }],
     ["./seat-store", { module: "seat-store", additions: [] }],
+    ["./seat-sign-in", { module: "seat-sign-in", additions: [] }],
     ["./presence-ages", { module: "presence-ages", additions: [] }],
     ["./browser-control", { module: "browser-control", additions: ["browserServiceSurface", "openBrowserEndpointCaller", "openBrowserManagerCaller", "verifyGoalResultFact"] }],
     ["./browser-validators-build", { module: "browser-validators-build", additions: ["generateBrowserContracts"] }],

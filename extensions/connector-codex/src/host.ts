@@ -31,6 +31,7 @@ import { claimMcpCredentials, dropMcpCredentials, MCP_FILE_STORE_OVERRIDE } from
 import { codexSeatHome, codexSessionCheckpoint, codexSessionTarget, persistCodexSession } from "./session.js";
 import { watchCodexSkills } from "./seat-skills.js";
 import { linkSignIn, operatorCodexHome } from "./sign-in-link.js";
+import { OWN_SIGN_IN_REFUSED, SIGN_IN_FILE_STORE, usesOwnSignIn } from "./own-sign-in.js";
 import { deriveOwnAnchor, loadInitialWorker, type LoadedCodexWorker } from "./worker-loader.js";
 
 const RESTART_WINDOW_MS = 120_000;
@@ -94,18 +95,20 @@ function leadsToAgentHome(operatorHome: string, agentHome: string): boolean {
   return found === realpathSync.native(agentHome);
 }
 
-function prepareCodexHome(space: string, name: string): string {
+/** `ownSignIn` is set for the agent that someone signed in to Codex for. Every other one uses the person's own sign-in. */
+async function prepareCodexHome(space: string, name: string, lifecycleUid: string | undefined): Promise<{ codexHome: string; ownSignIn: boolean }> {
   const dataRoot = process.env.COTAL_CODEX_HOME?.trim();
   if (!dataRoot) throw new Error("COTAL_CODEX_HOME is not set — the connector must pin the agent's data root");
   const agentHome = codexSeatHome(dataRoot, space, name);
   mkdirSync(agentHome, { recursive: true });
   hardenPrivate(agentHome, "dir");
+  if (await usesOwnSignIn(agentHome, lifecycleUid)) return { codexHome: agentHome, ownSignIn: true };
   const operatorHome = operatorCodexHome();
   if (!leadsToAgentHome(operatorHome, agentHome)) {
     rmSync(join(agentHome, "auth.json"), { force: true });
     linkSignIn(operatorHome, agentHome);
   }
-  return agentHome;
+  return { codexHome: agentHome, ownSignIn: false };
 }
 
 async function requireCodexProgram(
@@ -129,6 +132,7 @@ function createSupervisorDriver(o: {
   baseOverrides: [string, string][];
   mcp: DelegatedCotalMcpEndpoint;
   mcpSignIn: boolean;
+  ownSignIn: boolean;
   requirePrimer: boolean;
   log: (msg: string) => void;
   hold: (request: import("./app-server.js").ServerRequest) => boolean;
@@ -142,6 +146,7 @@ function createSupervisorDriver(o: {
     codexHome,
     configOverrides: [...baseOverrides, ...mcpOverrides(mcp), MCP_FILE_STORE_OVERRIDE],
     mcpSignIn: o.mcpSignIn,
+    signInRefused: o.ownSignIn ? OWN_SIGN_IN_REFUSED : undefined,
     developerInstructions: developerInstructions(config, persona),
     threadSettings: config.askPermissions ? ASKING_THREAD : undefined,
     requirePrimer: o.requirePrimer,
@@ -157,11 +162,12 @@ function createSupervisorDriver(o: {
   return driver;
 }
 
-async function probeCodexAccount(driver: AppServerDriver, log: (msg: string) => void): Promise<void> {
+async function probeCodexAccount(driver: AppServerDriver, ownSignIn: boolean, log: (msg: string) => void): Promise<void> {
   try {
     const acct = await driver.readAccount();
     // Codex's app-server reads no API key from the environment; only a saved login counts.
     if (acct.requiresOpenaiAuth !== false && !acct.account) {
+      if (ownSignIn) throw new Error(`codex reports no credentials. ${OWN_SIGN_IN_REFUSED}`);
       throw new Error(
         "codex reports no credentials (account/read: none) — run `codex login` (file-backed store), " +
         "or save an API key with `printenv OPENAI_API_KEY | codex login --with-api-key`; " +
@@ -180,7 +186,7 @@ export async function runCodexHost(): Promise<void> {
   config.connector = "codex";
   const def = process.env.COTAL_AGENT_FILE?.trim() ? loadAgentFile(process.env.COTAL_AGENT_FILE.trim()) : undefined;
   const persona = def?.persona || undefined;
-  const codexHome = prepareCodexHome(config.space, config.name);
+  const { codexHome, ownSignIn } = await prepareCodexHome(config.space, config.name, config.lifecycleUid);
   // Before Codex starts: MCP sign-in tokens of another lifecycle of this name go, or the seat does
   // not start (mcp-credentials.ts).
   const mcpSignIn = claimMcpCredentials(codexHome, config.lifecycleUid, out.log);
@@ -189,7 +195,8 @@ export async function runCodexHost(): Promise<void> {
   const forkBundle = takeApprovedCodexFork();
   if (forkBundle && exactTarget) throw new Error("codex connector: an approved fork starts a new session, not a continued one");
   const codexBin = codexProgram(process.env.COTAL_CODEX_BIN?.trim() || process.env.COTAL_CODEX_RESOLVED_BIN?.trim() || "codex", process.env);
-  const baseOverrides = seatOverrides(config, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined, codexHome);
+  const signInStore = ownSignIn ? [SIGN_IN_FILE_STORE] : [];
+  const baseOverrides = [...seatOverrides(config, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined, codexHome), ...signInStore];
   const launchPrompt = process.env.COTAL_CODEX_PROMPT?.trim();
   const tuiEnabled = envFlag(process.env, "COTAL_CODEX_TUI") ?? process.stdout.isTTY === true;
   const control = controlFromEnv();
@@ -213,7 +220,7 @@ export async function runCodexHost(): Promise<void> {
     () => activeWorker?.boundThread(),
   );
   const driver = createSupervisorDriver({
-    config, persona, codexHome, codexBin, baseOverrides, mcp, mcpSignIn,
+    config, persona, codexHome, codexBin, baseOverrides, mcp, mcpSignIn, ownSignIn,
     requirePrimer: checkpoint !== undefined,
     log: out.log,
     hold: (request) => activeWorker?.holdRequest(request) ?? false,
@@ -223,7 +230,7 @@ export async function runCodexHost(): Promise<void> {
   const tui = codexHostTui({
     enabled: tuiEnabled,
     codexHome,
-    bin: codexBin,
+    config: signInStore, bin: codexBin,
     ready: () => activeWorker?.isTuiReady() && driver.remote && driver.thread ? { remote: driver.remote, threadId: driver.thread } : undefined,
     handoff: (remote, threadId) => out.handoffTerminal(logPath, remote.url, threadId),
     error: (e) => out.tellOperator(`codex TUI failed to launch: ${e.message} (host log: ${logPath})`),
@@ -397,7 +404,7 @@ export async function runCodexHost(): Promise<void> {
     const threadId = await launch;
     if (superseded(gen)) return;
     establishedThread = threadId;
-    await probeCodexAccount(driver, out.log);
+    await probeCodexAccount(driver, ownSignIn, out.log);
     await driver.awaitMcpReady(MCP_SERVER_NAME, gen);
     await activeWorker.comeOnline(threadId, gen);
     if (superseded(gen)) return;

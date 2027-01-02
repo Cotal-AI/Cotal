@@ -1,16 +1,21 @@
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { hasSeatSignIn, readSeatSignIn } from "@cotal-ai/core/seat-sign-in";
 import { namedSeatHomeDir } from "@cotal-ai/core/seat-store";
 import { CommandFailure, commandIsCotalSupervisor, localProcessPathCandidates, MANAGER_PIDFILE, probeLiveness, readContainedRecord, readMeshRegistry, readProcessCommand, readProcessRecord, verifyIdentityPin } from "@cotal-ai/workspace";
 import { stopIfCancelled } from "./cancelled.js";
 import { withScopedCotalHome } from "./logout-local-inputs.js";
 import { daemonManagerRoots } from "./manager-root.js";
+import { ownSignIns } from "./own-sign-ins.js";
 import type { HostedAgents } from "./protocol.js";
 
 export type AppSignOutTarget = { readonly space: string; readonly lifecycleUid: string };
 export type AppSignOutResult = { readonly remaining: readonly string[]; readonly running: readonly AppSignOutTarget[]; readonly inventoryUnknown: boolean; readonly inventoryNotice?: string };
 export type AppSignOutRequest = { readonly op: "agent-app-sign-out"; readonly name: "claude" | "codex" } &
-  ({ readonly check: true } | { readonly stop: readonly AppSignOutTarget[] });
+  ({ readonly check: true } | { readonly stop: readonly AppSignOutTarget[] } | { readonly own: string });
+
+/** The name of the folder in which an agent keeps a sign-in of its own, as the list of them gives it. It is only compared, never opened. */
+export const isOwnSignInId = (value: unknown): value is string => typeof value === "string" && /^[a-z0-9_-]{1,80}$/.test(value);
 
 export type AppSignOutAgents = {
   /** The folder in which this service lists its spaces and runs their Managers. */
@@ -35,20 +40,28 @@ function matchesApp(application: string, app: string): boolean {
   return application === app || (app === "claude" && application === "claude-code");
 }
 
-/** The running agents that use an app, or nothing where one of them can't be told. */
-export function runningAppAgents(rows: readonly HostedAgents[] | undefined, app: string): (AppSignOutTarget & { readonly id?: string })[] | undefined {
+/** The lives of the agents that don't use the person's own sign-in of an app, or nothing where that can't be told. Signing out of that one
+ *  leaves them as they are. */
+export async function ownSignInLives(home: string, app: string): Promise<ReadonlySet<string> | undefined> {
+  try { return new Set((await ownSignIns(home, app)).list.flatMap(({ lifecycleUid }) => lifecycleUid ?? [])); }
+  catch { return undefined; }
+}
+
+/** The running agents that use an app, or nothing where one of them can't be told. Those in `but` are left out. */
+export function runningAppAgents(rows: readonly HostedAgents[] | undefined, app: string, but?: ReadonlySet<string>): (AppSignOutTarget & { readonly id?: string })[] | undefined {
   if (!rows || rows.some(row => row.state !== "read" || !Array.isArray(row.agents))) return undefined;
   const found: (AppSignOutTarget & { readonly id?: string })[] = [];
   for (const row of rows) if (row.state === "read") for (const agent of row.agents) {
     if (!matchesApp(agent.application, app) || agent.state !== "running") continue;
     if (!agent.lifecycleUid) return undefined;
+    if (but?.has(agent.lifecycleUid)) continue;
     found.push({ space: row.space, lifecycleUid: agent.lifecycleUid, ...(agent.id ? { id: agent.id } : {}) });
   }
   return found;
 }
 
-const running = (rows: readonly HostedAgents[] | undefined, app: string): AppSignOutTarget[] | undefined =>
-  runningAppAgents(rows, app)?.map(({ space, lifecycleUid }) => ({ space, lifecycleUid }));
+const running = (rows: readonly HostedAgents[] | undefined, app: string, own: ReadonlySet<string> | undefined): AppSignOutTarget[] | undefined =>
+  (own && runningAppAgents(rows, app, own))?.map(({ space, lifecycleUid }) => ({ space, lifecycleUid }));
 
 type SignOutInventory = { readonly rows?: readonly HostedAgents[]; readonly notice?: string };
 
@@ -78,8 +91,8 @@ export async function readSignOutInventory(agents: Pick<AppSignOutAgents, "home"
 }
 
 export async function stopReviewedAppAgents(req: AppSignOutRequest & { stop: readonly AppSignOutTarget[] }, agents: AppSignOutAgents, signal?: AbortSignal): Promise<void> {
-  const before = await readSignOutInventory(agents);
-  const current = running(before.rows, req.name);
+  const before = await readSignOutInventory(agents), own = await ownSignInLives(agents.home, req.name);
+  const current = running(before.rows, req.name, own);
   stopIfCancelled(signal);
   if (!current) throw inventoryRefusal(before.notice ?? "Cotal can't confirm which agents are running. No sign-out was started. Choose Check again.");
   const reviewed = new Set(req.stop.map(agent => `${agent.space}\0${agent.lifecycleUid}`));
@@ -91,7 +104,7 @@ export async function stopReviewedAppAgents(req: AppSignOutRequest & { stop: rea
     catch { throw inventoryRefusal("Cotal could not confirm Stop with your current permissions. No sign-out was started. Choose Check again."); }
   }
   const after = await readSignOutInventory(agents);
-  const left = running(after.rows, req.name);
+  const left = running(after.rows, req.name, own);
   stopIfCancelled(signal);
   if (!left || left.length) throw inventoryRefusal(after.notice ?? "Cotal can't confirm that all affected agents have stopped. No sign-out was started. Choose Check again.");
 }
@@ -119,6 +132,14 @@ export type AppSignOutLook = {
   readonly signal?: AbortSignal;
 };
 
+function ownLabel(agentHome: string): string {
+  try {
+    const found = readSeatSignIn(agentHome);
+    if (found) return `${found.name}, which has a Codex sign-in of its own`;
+  } catch { /* It can't be read whose it is. */ }
+  return UNKNOWN_PROFILE;
+}
+
 async function codexCopies({ rows, home, signedOut, signal }: AppSignOutLook): Promise<string[]> {
   let registry: ReturnType<typeof readMeshRegistry>;
   try { registry = spacesOf(home); } catch { return [UNREAD_SPACES]; }
@@ -140,6 +161,7 @@ async function codexCopies({ rows, home, signedOut, signal }: AppSignOutLook): P
       for (const item of await readdir(folder, { withFileTypes: true })) {
         if (!item.isDirectory() && !item.isSymbolicLink()) continue;
         const actual = item.isDirectory() ? await realpath(join(folder, item.name)).catch(() => undefined) : undefined;
+        if (actual && hasSeatSignIn(actual)) { remaining.add(ownLabel(actual)); continue; }
         // A link isn't followed, so nobody knows whose profile it is.
         const label = actual && (known.get(actual) ?? (allRead ? "a Codex agent profile that no running Codex agent uses" : undefined)) || UNKNOWN_PROFILE;
         if (actual) checks.push({ home: actual, label });
@@ -165,10 +187,10 @@ export async function appSignOutState(app: "claude" | "codex", look: AppSignOutL
   if (app === "claude" && look.envSignIn) remaining.push(ENVIRONMENT_SIGN_IN);
   if (app === "codex") remaining.push(...await codexCopies(look));
   stopIfCancelled(look.signal);
-  return { remaining, ...appSignOutRunning(app, look.rows) };
+  return { remaining, ...appSignOutRunning(app, look.rows, await ownSignInLives(look.home, app)) };
 }
 
-export function appSignOutRunning(app: string, rows: readonly HostedAgents[] | undefined): Pick<AppSignOutResult, "running" | "inventoryUnknown"> {
-  const live = running(rows, app);
+export function appSignOutRunning(app: string, rows: readonly HostedAgents[] | undefined, own: ReadonlySet<string> | undefined): Pick<AppSignOutResult, "running" | "inventoryUnknown"> {
+  const live = running(rows, app, own);
   return { running: live ?? [], inventoryUnknown: live === undefined };
 }

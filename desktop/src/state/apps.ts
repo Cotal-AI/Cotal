@@ -1,4 +1,5 @@
-import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DOWNLOADS, finishedMessage, installerLine, orderedApps, otherCopyMessage, parseApps, serviceOwnerOf, signInUrl, type AgentApp, type AppManagement, type AppStatus, type Done, type ServiceOwner, type SignInAgent, type SignOutResult } from "../agent-apps-model";
+import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DOWNLOADS, finishedMessage, installerLine, orderedApps, otherCopyMessage, parseApps, serviceOwnerOf, signInUrl, type AgentApp, type AppManagement, type AppStatus, type Done, type OwnSignIn, type ServiceOwner, type SignInAgent, type SignOutResult } from "../agent-apps-model";
+import { shownAgentName } from "../agents";
 import { uncertain, type Answer } from "../lib/bridge";
 import type { Handle, Operation, Start } from "../lib/operations";
 import { Store } from "../lib/store";
@@ -310,6 +311,16 @@ export class Apps extends Store<AppsState> {
         throw new DaemonRefusal("OPERATION_UNKNOWN", "Cotal couldn't confirm the sign-out. Choose Check again.");
       this.row(answer);
       this.set({ signedOut: { ...this.get().signedOut, [app.name]: result } });
+    });
+  }
+
+  /** Sign out of what one agent has for itself. The service ends that agent first, and goes on with it when nobody waits any more. */
+  signOutOwn(app: AgentApp, own: OwnSignIn): Promise<void> {
+    const agent = shownAgentName(own.agent);
+    return this.app.operations.run(appKey(app.name), { label: `Signing out of ${app.title} for ${agent}…`, failure: `The ${app.title} sign-in of ${agent} is still there`, way: "leave",
+      again: error => looksOnly(error) ? void this.recheck(app) : void this.signOutOwn(app, own) }, async handle => {
+      this.row(await this.change({ op: "agent-app-sign-out", name: app.name, own: own.id }, handle));
+      await this.service.read();
     });
   }
 
