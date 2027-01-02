@@ -400,9 +400,12 @@ export async function upCommand(args: ParsedArgs): Promise<void> {
   } catch (error) {
     throw seedMovedFailure(error);
   }
-  const root = args.values.root === undefined ? cotalRoot() : preparedUpRoot(String(args.values.root));
-  if (args.values.foreground !== true && recordedLocalProcessPaths(REST_RECORD, root).length > 0)
-    await (await import("./update-legacy-cutover-live.js")).wakeAfterUp(root, cliVersion(), (line) => console.error(line));
+  // A foreground run returns when its stack has ended, and its folder may be gone by then.
+  if (args.values.foreground !== true) {
+    const root = args.values.root === undefined ? cotalRoot() : preparedUpRoot(String(args.values.root));
+    if (recordedLocalProcessPaths(REST_RECORD, root).length > 0)
+      await (await import("./update-legacy-cutover-live.js")).wakeAfterUp(root, cliVersion(), (line) => console.error(line));
+  }
   const warning = upSystemdSupervisionWarning(args.values);
   if (warning) console.error(c.yellow(warning));
 }
