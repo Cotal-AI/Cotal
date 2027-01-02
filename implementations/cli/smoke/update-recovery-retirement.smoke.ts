@@ -175,6 +175,25 @@ for (const shape of ["absent", "missing", "file", "symlink", "reused-owner"] as 
   assert.deepEqual(c.retained(), []);
 }
 
+{
+  // The Windows service starts this for an update that was cut off. Two failed attempts don't hold it up, because it installs nothing new.
+  const c = cell("windows-restore-only");
+  const local = join(c.env.XDG_CONFIG_HOME, "cotal/.update-snapshot-valid");
+  mkdirSync(join(local, "seed"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(local, "seed", "restored"), "original seed bytes");
+  c.save({ ...c.record, target: "0.164.6", phase: "replacing", snapshot: local });
+  writeFileSync(c.attempt, '{"version":"0.164.6","failures":2,"result":"interrupted","next":0}\n');
+  const result = c.run({ COTAL_AUTO_UPDATE: "1", COTAL_UPDATE_WINDOWS_RESTORE_ONLY: "1" });
+  assert.equal(result.code, 0, result.output);
+  assert.match(result.output, /Restored cotal-ai@0.13.1/);
+  assert.match(result.output, /recovery operation: reconcile/);
+  assert.doesNotMatch(result.output, /continued through restored entry|ordinary reconciliation completed/, "nothing new is installed");
+  assert.equal(readFileSync(join(c.env.XDG_CONFIG_HOME, "cotal/seed/restored"), "utf8"), "original seed bytes");
+  assert.equal(JSON.parse(readFileSync(c.receipt, "utf8")), null);
+  const after = JSON.parse(readFileSync(c.attempt, "utf8"));
+  assert.deepEqual([after.version, after.failures, after.result], ["0.164.6", 2, "update failed; restored and reconciled 0.13.1"]);
+}
+
 for (const complete of [false, true]) {
   const c = cell(complete ? "completed-rollback" : "partial-rollback");
   const local = join(c.env.XDG_CONFIG_HOME, "cotal/.update-snapshot-completed");

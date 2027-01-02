@@ -26,11 +26,13 @@ export function serviceUpdates(status: Record<string, unknown> | undefined): Upd
 /** An npm service can be paused independently of the app's own automatic-update preference. */
 export function windowsPauseSummary(status: UpdateStatus | undefined): string | undefined {
   if (!status || status.channel === "desktop") return;
-  if (!status.windowsPause && status.lastResult !== "The last automatic update was interrupted. Restart the computer or run `cotal update` to clear it.") return;
+  // An older service ends the pause only when the computer starts again.
+  const older = status.lastResult === "The last automatic update was interrupted. Restart the computer or run `cotal update` to clear it.";
+  if (!status.windowsPause && !older) return;
   const version = status.windowsPause?.version;
   const interrupted = typeof version === "string" && versionPattern.test(version)
     ? `The automatic update to ${version} was interrupted.` : "The last automatic update was interrupted.";
-  return `${interrupted} Automatic updates for the background service are paused. Restart the computer to resume them.`;
+  return `${interrupted} Automatic updates for the background service are paused${older ? ". Restart the computer to resume them." : " for now and go on by themselves."}`;
 }
 
 /** The newest version there is an installer for, by the app's own look. The background service hears of a version before its installer is out,

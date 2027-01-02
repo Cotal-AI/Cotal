@@ -1,20 +1,126 @@
 import "../../implementations/cli/smoke/update-isolation.js";
 import strictAssert from "node:assert/strict";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { mock } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
-import { windowsBootDisposition, readWindowsUpdatePause, clearWindowsUpdateAfterManualSuccess, windowsUpdateManuallyCleared, WINDOWS_INTERRUPTED_UPDATE, readAutomaticUpdateNotice } from "@cotal-ai/workspace";
+import { windowsBootDisposition, readWindowsUpdatePause, clearWindowsUpdateAfterManualSuccess, isInterruptedUpdate, windowsUpdateManuallyCleared, UPDATE_HOUR_MS, WINDOWS_INTERRUPTED_UPDATE, readAutomaticUpdateNotice, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { automaticUpdates } from "../daemon/auto-update.js";
+import { lockExclusiveNb } from "@cotal-ai/seat";
 import { handoffAttemptResult, windowsUpdaterExitResult } from "../daemon/update-handoff-attempt.js";
-import { renderAutomaticUpdateTask, renderWindowsUpdateTask, windowsAutomaticPrefix, windowsInstalledEntry } from "../daemon/update-windows.js";
+import { cleanWindowsUpdate, renderAutomaticUpdateTask, renderWindowsUpdateTask, windowsAutomaticPrefix, windowsInstalledEntry } from "../daemon/update-windows.js";
+import { confirmWindowsActivation, readWindowsActivation, saveWindowsActivation } from "../daemon/update-windows-result.js";
+import { installedGenerationVersion } from "../daemon/generation.js";
 import { WINDOWS_SERVICE_START_WAIT_MS, WINDOWS_TASK_NO_LIMIT, windowsServiceStartWait } from "../daemon/update-handoff-limit.js";
 import { daemonServeArgv } from "../daemon/install.js";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
 const home = mkdtempSync(join(tmpdir(), "windows-auto-state-"));
 process.env.COTAL_HOME = home;
+
+/** Damaged and left records in a home of their own: none holds the service up, none is lost, and a helper that still runs keeps its own. */
+function damagedRecords(): void {
+  const before = process.env.COTAL_HOME, dir = mkdtempSync(join(home, "damaged-")), nonce = "c".repeat(32), cut = '{"v":1,"nonce":"';
+  const receipt = "update-windows.json", activation = "update-windows-activation.json", pause = "update-windows-paused.json", clear = "update-windows-clear.json", attempt = "update-attempt.json";
+  const write = (name: string, text: string): void => writeFileSync(join(dir, name), text, { mode: 0o600 });
+  const read = (name: string): string => readFileSync(join(dir, name), "utf8");
+  const aside = (name: string): string[] => readdirSync(dir).filter(file => file.startsWith(`${name}.corrupt.`));
+  const pending = JSON.stringify({ v: 1, nonce, source: "1.0.0", target: "1.0.0", activation: "pending", observedAt: 1 });
+  process.env.COTAL_HOME = dir;
+  try {
+    const due = JSON.stringify({ version: "2.0.0", failures: 1, result: "updating to 2.0.0", next: 0 });
+    for (const [name, text] of [[receipt, cut], [receipt, "{}"], [receipt, "x".repeat(70_000)], [activation, cut], [activation, "null"], [pause, cut], [pause, `{"v":1,"nonce":"${nonce}"}`]] as const) {
+      write(attempt, due); write(name, text);
+      assert.equal(cleanWindowsUpdate(), "absent", `${name} doesn't stop a start`);
+      const [kept, ...more] = aside(name), after = JSON.parse(read(attempt));
+      assert.ok(kept && !more.length && !existsSync(join(dir, name)), `${name} is moved aside once`);
+      assert.equal(read(kept), text, "its bytes stay");
+      assert.deepEqual([after.version, after.failures, after.result], ["2.0.0", 1, `A damaged record of the last automatic update was moved aside, to ${kept}.`]);
+      assert.ok(after.next > Date.now() + UPDATE_HOUR_MS - 120_000 && after.next <= Date.now() + UPDATE_HOUR_MS, "the next automatic update is an hour away, not never");
+      rmSync(join(dir, kept));
+    }
+
+    const gate = `cotal-update-${nonce}.gate`; write(gate, "");
+    const helper = openSync(join(dir, gate), "r+");
+    try {
+      assert.ok(lockExclusiveNb(helper));
+      for (const name of [receipt, activation, pause]) {
+        write(name, cut);
+        assert.equal(cleanWindowsUpdate(), "pending");
+        assert.deepEqual([read(name), aside(name)], [cut, []], `${name} stays while a helper runs`);
+        rmSync(join(dir, name));
+      }
+      write(pause, JSON.stringify({ v: 1, nonce, bootId: 1 })); write(activation, pending);
+      assert.equal(cleanWindowsUpdate(), "pending");
+      assert.deepEqual([readWindowsUpdatePause()?.nonce, readWindowsActivation()?.activation], [nonce, "pending"], "what a running helper left open stays open");
+    } finally { closeSync(helper); }
+    assert.equal(cleanWindowsUpdate(), "absent");
+    assert.deepEqual([readWindowsUpdatePause(), readWindowsActivation()?.activation, readWindowsActivation()?.target], [undefined, "interrupted", installedGenerationVersion()], "without a receipt and a helper, both end");
+
+    write(receipt, cut); write(".update-closure.lock", JSON.stringify({ pid: process.ppid, nonce: "another command" }));
+    assert.deepEqual([cleanWindowsUpdate(), read(receipt), aside(receipt)], ["pending", cut, []], "nothing is moved while another command changes the installation, and the start doesn't wait for it");
+    rmSync(join(dir, ".update-closure.lock")); rmSync(join(dir, receipt));
+
+    write(activation, cut);
+    assert.doesNotThrow(() => confirmWindowsActivation("1.0.0"), "a service that is up stays up");
+    assert.equal(read(activation), cut);
+
+    write(receipt, cut); write(pause, JSON.stringify({ v: 1, nonce, bootId: 1 })); write(clear, cut);
+    clearWindowsUpdateAfterManualSuccess();
+    assert.deepEqual([read(receipt), readWindowsUpdatePause(), aside(clear).length], [cut, undefined, 1], "a manual update that worked ends the pause and doesn't fail on a damaged record");
+
+    if (process.platform !== "win32") {
+      writeFileSync(join(dir, receipt), cut); chmodSync(join(dir, receipt), 0o644);
+      assert.throws(() => cleanWindowsUpdate(), /not owned and private/);
+      assert.deepEqual([read(receipt), aside(receipt)], [cut, []], "a file that can't be read isn't taken for a damaged one");
+    }
+  } finally { if (before === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = before; }
+}
+
+/** What a killed updater left half done: on Windows the service settles it with its next automatic update, also after two failures. */
+async function leftRecovery(): Promise<void> {
+  const before = { home: process.env.COTAL_HOME, config: process.env.XDG_CONFIG_HOME };
+  const dir = mkdtempSync(join(home, "left-")), config = join(dir, "config"), snapshot = join(config, "cotal", ".update-snapshot-left"), record = join(dir, "update-recovery.json");
+  mkdirSync(snapshot, { recursive: true, mode: 0o700 });
+  process.env.COTAL_HOME = dir; process.env.XDG_CONFIG_HOME = config;
+  const windows = process.platform === "win32", attempt = (): { failures: number; result: string } => JSON.parse(readFileSync(join(dir, "update-attempt.json"), "utf8"));
+  const due = (): void => writeFileSync(join(dir, "update-attempt.json"), JSON.stringify({ version: "2.0.0", failures: 2, result: "Windows automatic updater was interrupted; retrying automatically", next: 0 }), { mode: 0o600 });
+  const left = (phase: "replacing" | "paused"): void => writeUpdateRecovery({ previous: "1.0.0", target: "2.0.0", installed: "1.0.0", phase, reason: "global replacement in progress", owner: { pid: 2147483647, start: "1", nonce: "gone" }, snapshot });
+  writeFileSync(join(dir, "update-check.json"), JSON.stringify({ v: 1, latest: "2.0.0", checkedAt: Date.now(), attemptedAt: Date.now(), firstSeenAt: Date.now() - 2 * UPDATE_HOUR_MS }), { mode: 0o600 });
+  due(); left("replacing");
+  // The updater also leaves the note that its service was not activated. What the next update does comes before it.
+  saveWindowsActivation({ v: 1, nonce: "0".repeat(32), source: "1.0.0", target: "2.0.0", activation: "interrupted", observedAt: Date.now() });
+  let prepared = 0;
+  mock.timers.enable({ apis: ["setInterval"] });
+  const updater = automaticUpdates({ version: "1.0.0", eligible: () => true, prepare: async () => { prepared++; }, abort: async () => {}, report: () => {} });
+  try {
+    const open = updater.status();
+    assert.equal(open.automatic, windows);
+    assert.match(open.lastResult, windows ? /^The last update was interrupted\. The next automatic update first puts the previous version back\.$/ : /^automatic updates paused: .*restore the interrupted update/);
+    if (windows) {
+      const bytes = readFileSync(record, "utf8");
+      mock.timers.tick(30_000);
+      for (const end = Date.now() + 60_000; Date.now() < end && !/handoff refused/.test(attempt().result);) await delay(50);
+      // This checkout is no installation with a service, so the hand-off itself is refused. That it was tried is what counts here.
+      assert.match(attempt().result, /^Windows automatic update handoff refused: /);
+      assert.deepEqual([prepared, attempt().failures, readFileSync(record, "utf8")], [1, 2, bytes]);
+    }
+    left("paused");
+    assert.equal(updater.status().automatic, false, "a restore that failed waits for a person");
+    due(); writeFileSync(record, "{", { mode: 0o600 });
+    const tried = prepared;
+    assert.equal(updater.status().automatic, false);
+    mock.timers.tick(30_000); await delay(500);
+    assert.deepEqual([prepared, attempt().failures, readFileSync(record, "utf8")], [tried, 2, "{"], "a record that can't be read isn't settled");
+  } finally {
+    await updater.close(); mock.timers.reset();
+    for (const [name, value] of [["COTAL_HOME", before.home], ["XDG_CONFIG_HOME", before.config]] as const) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
+}
 
 async function registrySelection({ desktop, packageRoot, updaterRoot, path, version, node, windows = true }: {
   desktop: boolean; packageRoot: string; updaterRoot: string; path?: string; version?: string; node: string; windows?: boolean;
@@ -129,7 +235,9 @@ try {
   writeFileSync(join(home, "update-windows-paused.json"), JSON.stringify({ v: 1, nonce, bootId: 8 }), { mode: 0o600 });
   assert.equal(readWindowsUpdatePause()?.nonce, nonce);
   assert.equal(windowsUpdateManuallyCleared(nonce), false);
-  assert.match(WINDOWS_INTERRUPTED_UPDATE, /Restart the computer or run `cotal update`/);
+  assert.doesNotMatch(WINDOWS_INTERRUPTED_UPDATE, /restart|cotal|`/i, "the pause ends by itself, so nobody is told to do anything");
+  for (const said of [WINDOWS_INTERRUPTED_UPDATE, "The last automatic update was interrupted. Restart the computer or run `cotal update` to clear it."])
+    assert.ok(isInterruptedUpdate(said), "a pause is recognized, whichever version recorded it");
   clearWindowsUpdateAfterManualSuccess();
   assert.equal(readWindowsUpdatePause(), undefined);
   assert.equal(windowsUpdateManuallyCleared(nonce), true);
@@ -137,6 +245,8 @@ try {
   assert.equal(readWindowsUpdatePause()?.nonce, "b".repeat(32), "previous manual completion cannot clear a later attempt");
   writeFileSync(join(home, "update-windows-clear.json"), "{}", { mode: 0o600 });
   assert.throws(() => readWindowsUpdatePause(), /invalid.*clearance/);
+  damagedRecords();
+  await leftRecovery();
   const bytes = renderAutomaticUpdateTask("S-1-5-21-123", ["C:\\node.exe", "C:\\entry with & space.js", nonce, "C:\\private"], "C:\\private");
   assert.equal(bytes[0], 0xff); assert.equal(bytes[1], 0xfe);
   const xml = bytes.subarray(2).toString("utf16le");

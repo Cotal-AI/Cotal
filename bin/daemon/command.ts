@@ -858,8 +858,10 @@ async function prepareDaemonStartup(args: ParsedArgs) {
   let automaticCustodyPaused = false;
   if (process.platform === "win32") {
     const { cleanWindowsUpdate } = await import("./update-windows.js");
-    const disposition = cleanWindowsUpdate();
-    automaticCustodyPaused = disposition === "paused" || disposition === "pending";
+    let disposition: ReturnType<typeof cleanWindowsUpdate> | undefined;
+    try { disposition = cleanWindowsUpdate(); }
+    catch { process.stderr.write("daemon: the last automatic update couldn't be settled yet. The service starts without it and looks again.\n"); }
+    automaticCustodyPaused = disposition === undefined || disposition === "paused" || disposition === "pending";
   }
   const { finishNativeStartupRollback, recordNativeStartupRollback, withNativeStartupRecoveryReconcile } = await import("./startup-recovery.js");
   const recoveryState = readUpdateRecoveryState();

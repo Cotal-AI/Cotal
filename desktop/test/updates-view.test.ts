@@ -77,7 +77,7 @@ test("what the background service's own install led to is said, with the one thi
 test("Settings explains a Windows service pause without offering a command", () => {
   const service: UpdateStatus = { channel: "npm", current: VERSION, latest: NEXT, automatic: false, lastResult: "updating" };
   assert.equal(windowsPauseSummary({ ...service, windowsPause: { version: NEXT } }),
-    `The automatic update to ${NEXT} was interrupted. Automatic updates for the background service are paused. Restart the computer to resume them.`);
+    `The automatic update to ${NEXT} was interrupted. Automatic updates for the background service are paused for now and go on by themselves.`);
   assert.match(windowsPauseSummary({ ...service, lastResult: "The last automatic update was interrupted. Restart the computer or run `cotal update` to clear it." })!, /Restart the computer to resume them\.$/);
   assert.equal(windowsPauseSummary({ ...service, lastResult: "Windows automatic update interruption cleared" }), undefined);
   assert.equal(windowsPauseSummary({ ...service, lastResult: "global install failed: network" }), undefined);

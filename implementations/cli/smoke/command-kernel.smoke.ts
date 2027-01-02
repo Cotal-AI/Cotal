@@ -2497,7 +2497,7 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]
       for (const result of ["updating to 0.13.2", UPDATE_HANDOFF_INTERRUPTED, WINDOWS_INTERRUPTED_UPDATE]) {
         writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result, next, failures: 1 }), { mode: 0o600 });
         assert.deepEqual(JSON.parse(await report(true)).result.automaticUpdate, { state: "paused", version: "0.13.2", nextAttempt: null });
-        assert.match(await report(false), /The automatic update to 0\.13\.2 was interrupted\. Automatic updates are paused\. Restart the computer or run `cotal update` to clear it\./);
+        assert.match(await report(false), /The automatic update to 0\.13\.2 was interrupted\. Automatic updates are paused for now and go on by themselves\./);
       }
       writeFileSync(clear, JSON.stringify({ v: 1, nonce }), { mode: 0o600 });
       assert.equal(JSON.parse(await report(true)).result.automaticUpdate, undefined, "matching manual clearance hides the pause even before cleanup");

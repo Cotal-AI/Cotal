@@ -1562,6 +1562,7 @@
   "env:COTAL_UPDATE_PARENT_WAITS": "internal:waiting update parent marker exercised by smoke:daemon-update-generation",
   "env:COTAL_UPDATE_PREVIOUS_VERSION": "internal:version handed to the installed updater to decide whether to report a new feature",
   "env:COTAL_UPDATE_TARGET_VERSION": "internal:handoff between a Cotal process and the child it starts",
+  "env:COTAL_UPDATE_WINDOWS_RESTORE_ONLY": "internal:handoff between a Cotal process and the child it starts",
   "env:COTAL_VARIANT": "current:spawn --variant",
   "env:COTAL_VERSION": "internal:handoff between a Cotal process and the child it starts",
   "env:COTAL_WEB_DETACHED_LOG": "internal:handoff between a Cotal process and the child it starts",

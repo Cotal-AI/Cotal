@@ -251,10 +251,12 @@ A file this account does not own, cannot read or can share with other accounts, 
 newer Cotal, are never changed. Reading a preference with bare `--auto` or `--notify` changes nothing.
 `COTAL_NO_UPDATE_CHECK=1` disables both checks and automatic installation for that process.
 
-On Windows, an interrupted helper in the same boot pauses automatic installation. Status and
-notices tell you to restart the computer or run `cotal update`. A successful manual update clears
-that attempt's pause. A later boot permits the existing interrupted-update recovery before another
-automatic attempt. Boot identity uses the OS-loader sequence, not the wall clock.
+On Windows, an automatic update that is cut off pauses automatic installation until its time limit
+of 30 minutes is over. Then it counts as a failed attempt, and the next one follows an hour later.
+If it was cut off while it replaced the installation, the next one first puts the previous version back.
+A successful manual update or a restart of the computer ends the pause earlier. If Cotal's own record
+of such an update is damaged, the background service still starts. It renames the record to
+`<name>.corrupt.<id>`, says so in `cotal daemon status`, and goes on with automatic updates an hour later.
 
 The desktop app's bundled runtime never runs npm updates, and `cotal daemon status` shows
 `set in Cotal Desktop` for its automatic updates. In a configured updater build on macOS and Windows,
@@ -1124,8 +1126,8 @@ For standalone CLI installations with automatic updates on, `cotal update --chec
 `cotal daemon status` explain a failed attempt for the latest offered release. They show a
 scheduled retry when one is known, or how to retry manually. If the attempt record cannot be read,
 they report that without guessing why it failed.
-On Windows, an automatic update that was interrupted pauses automatic updates. Both commands,
-`cotal status` and the app's **Settings** say so until you restart the computer or run `cotal update`.
+On Windows, an automatic update that was interrupted pauses automatic updates for up to half an hour.
+Both commands, `cotal status` and the app's **Settings** say so for that time.
 It performs no install, reconcile or process restart and takes no mesh selection. It supports
 `--json/-j` and `--plain`. The registry read runs npm with a temporary cache that is removed
 afterwards, no log files and no npm update notifier, so it leaves nothing in npm's cache, log

@@ -137,6 +137,8 @@ const notReachedOnOs = (label: string): void => { recordedLabels.add(label); unr
 /** What stage A records for a counted interruption: the approved sentence, with no instruction. The
  *  status line while paused stays main's interrupted sentence. */
 const HANDOFF_INTERRUPTED = "The last automatic update was interrupted.";
+/** What a settled interruption records, after the pause has ended. */
+const INTERRUPTED_RETRY = "Windows automatic updater was interrupted; retrying automatically";
 
 const LABELS = {
   c1Clean: "control: disposable child exiting before the limit resolves cleanly with no timeout",
@@ -154,14 +156,14 @@ const LABELS = {
   c6cMacCleanUnknown: "synthetic receipt, injected unreadable runner birth: macOS cleanLaunchUpdate keeps held receipt and result without gone proof",
   c7WinPure: "control: Windows task renders finite limit, Manager task stays PT0S, and readWindowsUpdate validates receipts",
   c8aWinCleanControl: "control: Windows cleanWindowsUpdate pauses undrained same-boot receipt before deadline",
-  c8bWinCleanExpired: "Windows cleanWindowsUpdate keeps an already-paused undrained same-boot receipt paused on its nonce after the outer deadline, and its recheck counts the timeout once with a bounded next",
-  c8cWinExpiredRetries: "Windows cleanWindowsUpdate counts an expired same-boot receipt whose helper is gone undrained once under the interrupted sentence, keeps it paused on its receipt, and schedules its recheck at most an hour out, not never",
+  c8bWinCleanExpired: "Windows cleanWindowsUpdate ends the pause of an undrained same-boot receipt once its deadline has passed: counted once, with its receipt and pause gone and a bounded next",
+  c8cWinExpiredRetries: "Windows cleanWindowsUpdate settles an expired same-boot receipt whose helper is gone undrained as one interrupted failure with its next attempt at most an hour out, and a second cleanup changes nothing",
   c8gWinDrainedTimeoutText: "Windows cleanWindowsUpdate keeps the helper's own recorded timeout when a drained helper that timed out is cleaned up before the outer deadline",
-  c8hWinRestartKeepsCount: "Windows daemon: after a restart, a transient cleanup failure on a counted, paused receipt does not overwrite the counted failure, and recovery keeps it",
+  c8hWinRestartKeepsCount: "Windows daemon: after a restart, a transient cleanup failure on a counted, paused receipt of an earlier version does not overwrite the counted failure, and recovery keeps it and ends the pause",
   c8fWinClearedInterruption: "Windows daemon: a person's clearance of a counted, bounded interruption is recognised by its result alone and leaves the attempt due with the cleared sentence, before any normal update check",
   c17CappedTimeoutNoRetryClaim: "every system: an attempt capped after two failures whose last result is the hand-off timeout shows the existing failure-limit sentence, not a retry",
-  c8iWinPausedNoNextAttempt: "Windows daemon: while a counted interruption keeps automatic updates paused, the status shows no next attempt",
-  c8eWinDaemonKeepsCount: "Windows daemon: the counted timeout of an expired undrained hand-off survives the daemon's own persist, and a second tick moves neither the count nor its recheck",
+  c8iWinPausedNoNextAttempt: "Windows daemon: while an interruption keeps automatic updates paused, the status shows no next attempt",
+  c8eWinDaemonKeepsCount: "Windows daemon: an interrupted hand-off whose time is over is counted once on the next tick, and the status shows automatic updates on with a next attempt",
   c9cNoTaskWideStop: "source only: Windows cleanup never stops the registered update task as a whole; a live owner is left to the task's own execution limit and observed",
   c9bHelperTimeoutText: "source only, no native cell: the Windows helper's own timeout records the shared timeout text, not a refusal",
   c9InnerBudget: "Windows helper's own update limit, drain and startup allowance end before its task limit and the receipt deadline",
@@ -1009,9 +1011,8 @@ async function runWinCleanCase(tag: string, deadline: number, seedPause: boolean
 
 /** The owner's rule: an update hand-off never ends in a state that stays paused or pending for good.
  *  A helper that is gone, undrained, past its receipt's deadline (Task Scheduler's limit or the
- *  daemon's stop ended it) has proved no drain, so the attempt stays paused on its receipt (nonce and
- *  hold kept, nothing re-admitted) but is counted once, recorded under the existing interrupted
- *  sentence, with its recheck at most an hour out; a second cleanup moves neither. */
+ *  daemon's stop ended it) took the programs of its job with it, so the attempt settles as one
+ *  counted failure with its next attempt at most an hour out; a second cleanup finds nothing. */
 async function runCell8cWinExpiredRetries(): Promise<void> {
   if (!isWin) { notReachedOffOs(LABELS.c8cWinExpiredRetries); return; }
   const before = Date.now();
@@ -1028,16 +1029,14 @@ async function runCell8cWinExpiredRetries(): Promise<void> {
   if (!r.reached || !second) { notReachedOnOs(LABELS.c8cWinExpiredRetries); return; }
   const a = r.attemptAfter;
   console.log(`    c8c outcome=${r.outcome}>${second.outcome}, receipt=${r.receiptHeld ? "held" : r.receiptGone ? "removed" : "changed"}, pause=${r.pausedAfterNonce === r.nonce ? "same-nonce" : "none"}, failures=${String(a?.failures)}, second-attempt=${second.attempt}`);
-  grade(LABELS.c8cWinExpiredRetries, r.outcome === "paused" && second.outcome === "paused" && r.receiptHeld && r.pausedAfterNonce === r.nonce
-    && a?.failures === 1 && a.result === HANDOFF_INTERRUPTED && second.attempt === "same"
+  grade(LABELS.c8cWinExpiredRetries, r.outcome === "failed" && second.outcome === "absent" && r.receiptGone && r.pausedAfterNonce === undefined
+    && a?.failures === 1 && a.result === INTERRUPTED_RETRY && second.attempt === "same"
     && typeof a.next === "number" && a.next > before && a.next <= Date.now() + UPDATE_HOUR_MS);
 }
 
-/** The reviewer's finding in automaticUpdates' Windows hand-off settlement: the paused path persists the in-memory
- *  attempt it held before cleanup, which can overwrite the timeout cleanup just counted. Drives the
- *  daemon's own loop (built auto-update.js, mocked interval) over an expired undrained receipt for
- *  two ticks: the counted timeout must survive the first tick's persist, and the second tick must
- *  move neither the count nor the recheck time. */
+/** The pause of an interrupted hand-off ends by itself. Drives the daemon's own loop (built auto-update.js,
+ *  mocked interval) for one tick over an undrained receipt whose deadline has passed: one counted failure,
+ *  and a status that shows automatic updates on with their next attempt. */
 type AttemptReading = { failures?: unknown; result?: unknown; next?: unknown; taskChecks?: unknown; injected?: unknown; prepares?: unknown; registryChecked?: unknown;
   /** The daemon's own status() as read after the tick: what a person sees. */
   status?: { automatic?: unknown; lastResult?: unknown; nextAttempt?: unknown; failures?: unknown } };
@@ -1090,18 +1089,15 @@ async function runCell8eWinDaemonKeepsCount(): Promise<void> {
   if (!isWin) { notReachedOffOs(label); return; }
   if (!existsSync(join(DIST_DAEMON, "auto-update.js"))) { notReachedOnOs(label); return; }
   let ticks: AttemptReading[] | undefined;
-  const r = await runWinCleanCase("c8e-win-daemon", Date.now() - 60_000, false, async (dir) => {
-    ticks = await driveWindowsDaemon(dir, 2);
+  const r = await runWinCleanCase("c8e-win-daemon", Date.now() - 60_000, true, async (dir) => {
+    ticks = await driveWindowsDaemon(dir, 1);
     return ticks ? "driven" : "not-driven";
   });
   if (!r.reached || r.outcome !== "driven" || !ticks) { notReachedOnOs(label); return; }
-  const [first, second] = ticks as [AttemptReading, AttemptReading];
-  // Two real executions of the loop: the task was checked during the first tick and again during the second.
-  const ran = typeof first.taskChecks === "number" && typeof second.taskChecks === "number" && first.taskChecks > 0 && second.taskChecks > first.taskChecks;
-  if (!ran) { notReachedOnOs(label); console.error(`    (c8e: the daemon loop was not seen running twice: task-checks ${String(first.taskChecks)}, ${String(second.taskChecks)})`); return; }
-  console.log(`    c8e task-checks=${first.taskChecks}>${second.taskChecks}, tick1 failures=${String(first.failures)} interrupted-text=${first.result === HANDOFF_INTERRUPTED ? "yes" : "no"} next=${first.next === Number.MAX_SAFE_INTEGER ? "never" : "set"}; tick2 failures=${String(second.failures)} next-${second.next === first.next ? "same" : "moved"}`);
-  grade(label, first.failures === 1 && first.result === HANDOFF_INTERRUPTED && typeof first.next === "number" && first.next < Number.MAX_SAFE_INTEGER
-    && second.failures === 1 && second.next === first.next && r.receiptHeld && r.pausedAfterNonce === r.nonce);
+  const [after] = ticks as [AttemptReading];
+  if (typeof after.taskChecks !== "number" || after.taskChecks < 1 || !after.status) { notReachedOnOs(label); console.error(`    (c8e: the daemon loop was not seen settling the hand-off: task-checks ${String(after.taskChecks)})`); return; }
+  console.log(`    c8e failures=${String(after.failures)}, interrupted-text=${after.result === INTERRUPTED_RETRY ? "yes" : "no"}, automatic=${String(after.status.automatic)}, next-attempt=${after.status.nextAttempt === null ? "none" : "shown"}, receipt=${r.receiptGone ? "removed" : "kept"}`);
+  grade(label, after.failures === 1 && after.result === INTERRUPTED_RETRY && after.status.automatic === true && typeof after.status.nextAttempt === "string" && r.receiptGone && r.pausedAfterNonce === undefined);
 }
 
 /** The reviewer's limit 1: a helper whose own wait ended with no updater exit drains, records the
@@ -1155,8 +1151,8 @@ async function runCell8hWinRestartKeepsCount(): Promise<void> {
   if (first.injected !== 1 || typeof second.taskChecks !== "number" || second.taskChecks < 1) {
     notReachedOnOs(label); console.error(`    (c8h: injected=${String(first.injected)}, task-checks=${String(second.taskChecks)})`); return;
   }
-  console.log(`    c8h tick1 failures=${String(first.failures)}; tick2 failures=${String(second.failures)} interrupted-text=${second.result === HANDOFF_INTERRUPTED ? "yes" : "no"}, receipt=${r.receiptHeld ? "held" : "changed"}, pause=${r.pausedAfterNonce === r.nonce ? "same-nonce" : "none"}`);
-  grade(label, first.failures === 1 && second.failures === 1 && second.result === HANDOFF_INTERRUPTED && r.receiptHeld && r.pausedAfterNonce === r.nonce);
+  console.log(`    c8h tick1 failures=${String(first.failures)}; tick2 failures=${String(second.failures)} interrupted-text=${second.result === INTERRUPTED_RETRY ? "yes" : "no"}, receipt=${r.receiptHeld ? "held" : "changed"}, pause=${r.pausedAfterNonce === r.nonce ? "same-nonce" : "none"}`);
+  grade(label, first.failures === 1 && second.failures === 1 && second.result === INTERRUPTED_RETRY && r.receiptGone && r.pausedAfterNonce === undefined);
 }
 
 /** The cold read's finding 3: once a version has failed twice, automatic retries stop, but the status
@@ -1193,21 +1189,21 @@ async function runCell17CappedTimeoutNoRetryClaim(): Promise<void> {
 
 /** The cold read's finding 5.2: with stage A's bounded next, the daemon's status showed a next attempt
  *  an hour out while the pause kept automatic updates off, though no install follows it. Drives one
- *  tick over an expired, undrained receipt (stage A counts it and pauses) and reads the daemon's own
- *  status(): automatic off and no nextAttempt. */
+ *  tick over an undrained receipt before its deadline and reads the daemon's own status(): automatic
+ *  off and no nextAttempt. */
 async function runCell8iWinPausedNoNextAttempt(): Promise<void> {
   const label = LABELS.c8iWinPausedNoNextAttempt;
   if (!isWin) { notReachedOffOs(label); return; }
   if (!existsSync(join(DIST_DAEMON, "auto-update.js"))) { notReachedOnOs(label); return; }
   let ticks: AttemptReading[] | undefined;
-  const r = await runWinCleanCase("c8i-win-paused-status", Date.now() - 60_000, false, async (dir) => {
+  const r = await runWinCleanCase("c8i-win-paused-status", Date.now() + 10 * 60_000, false, async (dir) => {
     ticks = await driveWindowsDaemon(dir, 1);
     return ticks ? "driven" : "not-driven";
   });
   if (!r.reached || r.outcome !== "driven" || !ticks) { notReachedOnOs(label); return; }
   const [after] = ticks as [AttemptReading];
-  // Reached only if the tick ran cleanup and the attempt is in fact paused and counted.
-  if (typeof after.taskChecks !== "number" || after.taskChecks < 1 || r.pausedAfterNonce !== r.nonce || after.failures !== 1 || !after.status) {
+  // Reached only if the tick ran cleanup and the attempt is in fact paused.
+  if (typeof after.taskChecks !== "number" || after.taskChecks < 1 || r.pausedAfterNonce !== r.nonce || !after.status) {
     notReachedOnOs(label); console.error(`    (c8i: task-checks=${String(after.taskChecks)}, paused=${r.pausedAfterNonce === r.nonce ? "yes" : "no"}, failures=${String(after.failures)})`); return;
   }
   console.log(`    c8i automatic=${String(after.status.automatic)}, next-attempt=${after.status.nextAttempt === null ? "none" : "shown"}`);
@@ -1272,11 +1268,10 @@ async function runCell8aAnd8bWinClean(): Promise<void> {
     const a = expired.attemptAfter;
     grade(
       LABELS.c8bWinCleanExpired,
-      expired.outcome === "paused" && expired.receiptHeld
+      expired.outcome === "failed" && expired.receiptGone
         && expired.pausedBeforeNonce === expired.nonce
-        && expired.pausedAfterNonce === expired.nonce
-        && expired.pausedAfterBoot === expired.bootId
-        && a?.failures === 1 && a.result === HANDOFF_INTERRUPTED
+        && expired.pausedAfterNonce === undefined
+        && a?.failures === 1 && a.result === INTERRUPTED_RETRY
         && typeof a.next === "number" && a.next <= Date.now() + UPDATE_HOUR_MS,
     );
   }

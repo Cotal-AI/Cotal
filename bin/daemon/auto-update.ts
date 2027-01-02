@@ -9,7 +9,7 @@ import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
 import { readWindowsActivation, windowsActivationDeferred } from "./update-windows-result.js";
-import { CorruptExtensionsManifestError, UPDATE_HANDOFF_INTERRUPTED, WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/workspace";
+import { CorruptExtensionsManifestError, isInterruptedUpdate, UPDATE_HANDOFF_INTERRUPTED, WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/workspace";
 import { cleanLaunchUpdate, startLaunchUpdate } from "./update-launchd.js";
 import { observeAsyncWrite, observeWrite, type ObserveWrite } from "./write-observation.js";
 import { cleanLinuxUpdate, linuxUpdateReceipt, linuxUpdateTimeout, linuxUpdateUnresolved, startLinuxUpdate } from "./update-linux.js";
@@ -20,6 +20,10 @@ import { owedRefresh } from "./owed-refresh.js";
 
 const unreadableInventory = "Cotal couldn't read its extensions list, so it can't tell whether its connectors are up to date. Run `cotal ext list` to see why.";
 const windowsInterruptionCleared = "Windows automatic update interruption cleared";
+const leftUpdate = "The last update was interrupted. The next automatic update first puts the previous version back.";
+/** What a Windows updater that has ended left half done, seen where its record says "restore". The next automatic update settles it in its helper.
+ *  A restore that was tried and failed is "paused" and waits for a person. */
+function leftByUpdater(record: UpdateRecovery): boolean { return process.platform === "win32" && record.phase !== "paused" && !isWaitingRestore(record); }
 
 /** Whether a built-in connector still needs this version, or the list that says so cannot be read. A damaged list is pending: the update repairs it. */
 function reconciliationPending(version: string): boolean | "unreadable" {
@@ -84,9 +88,9 @@ export function updateHandoffRefusal(platform: "Windows" | "launchd", error: unk
   return `${platform} automatic update handoff refused: ${error instanceof Error ? error.message : String(error)}`;
 }
 
-function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolean, linuxUnresolved: string | undefined): DaemonUpdateStatus {
+function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolean, unresolved: string | undefined): DaemonUpdateStatus {
   const cached = readUpdateCheck();
-  let automatic = false, notify = false, capped = false, paused = false, reason = state.result;
+  let automatic = false, notify = false, capped = false, paused = false, left = false, reason = state.result;
   let installResult: DaemonUpdateStatus["installResult"];
   try {
     const settings = readUpdateSettings();
@@ -106,8 +110,9 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
     if (recovery && decision && !state.linuxInterrupted) {
       const waiting = decision.action === "restore" && isWaitingRestore(recovery);
       const retiring = decision.action === "retire";
-      if (!retiring && !waiting) automatic = false;
-      if (!retiring || state.failures === 0) reason = waiting ? decision.instruction : `automatic updates ${retiring ? "can resume" : "paused"}: installed ${recovery.installed}; ${recovery.reason}; ${decision.instruction}`;
+      left = automatic && decision.action === "restore" && leftByUpdater(recovery);
+      if (!retiring && !waiting && !left) automatic = false;
+      if (!retiring || state.failures === 0) reason = waiting ? decision.instruction : left ? leftUpdate : `automatic updates ${retiring ? "can resume" : "paused"}: installed ${recovery.installed}; ${recovery.reason}; ${decision.instruction}`;
     }
     capped = automatic && state.version !== undefined && state.failures >= 2 && (!cached?.latest || cached.latest === state.version) && (!decision || decision.action === "retire");
     if (capped && state.version && !keptWhenCapped(state.result) && fallbackFor(state, state.version) === undefined) reason = failureLimit(state.version);
@@ -120,14 +125,14 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
         installResult = { kind: automatic && state.failures < 2 ? "retry" : "stopped", version: state.version };
       }
     }
-    if (linuxUnresolved) { automatic = false; reason = state.result.startsWith(linuxUpdateTimeout) ? `${state.result}. ${linuxUnresolved}` : linuxUnresolved; }
+    if (unresolved) { automatic = false; reason = state.result.startsWith(linuxUpdateTimeout) ? `${state.result}. ${unresolved}` : unresolved; }
   } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
   if (process.platform === "win32") {
     try {
       paused = readWindowsUpdatePause() !== undefined;
       if (paused) { automatic = false; reason = WINDOWS_INTERRUPTED_UPDATE; }
-      else if (reason === WINDOWS_INTERRUPTED_UPDATE || reason === UPDATE_HANDOFF_INTERRUPTED) reason = windowsInterruptionCleared;
-      const activation = paused ? undefined : readWindowsActivation();
+      else if (isInterruptedUpdate(reason)) reason = windowsInterruptionCleared;
+      const activation = paused || left ? undefined : readWindowsActivation();
       if (activation && activation.target === state.version && activation.target !== host.version && !fallbackFor(state, activation.target)) {
         if (activation.activation === "deferred") reason = windowsActivationDeferred;
         if (activation.activation === "failed" || activation.activation === "interrupted") reason = `The automatic update did not finish activating the background service. ${windowsActivationDeferred}`;
@@ -236,7 +241,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   let state: Attempt = { failures: 0, result: "not checked", next: Date.now() + Math.random() * UPDATE_HOUR_MS };
   let windowsPending = process.platform === "win32" && existsSync(join(homeCotalDir(), "update-windows.json"));
   let linuxPending = process.platform === "linux" && existsSync(linuxUpdateReceipt());
-  let linuxUnresolved: string | undefined;
+  let linuxUnresolved: string | undefined, windowsUnresolved: string | undefined;
   let child: ChildProcess | undefined, busy: Promise<void> | undefined, closed = false, launchdPending = process.platform === "darwin" && (existsSync(join(homeCotalDir(), "update-launchd.json")) || existsSync(join(homeCotalDir(), "update-launchd-result.json")));
   const updating = () => child !== undefined || linuxPending || launchdPending || windowsPending;
   const retainStop = automaticUpdateRetainHold(() => !!busy || updating() || closed || readUpdateRecoveryState().kind !== "none");
@@ -245,7 +250,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   const unresolvedCustody = (result: string): void => { const recorded = unresolvedAttempt(file, result); if (recorded) { state = recorded; persist(); } host.report(result); };
   const status = (): DaemonUpdateStatus => {
     if (!busy || linuxUnresolved) try { state = readAttempt(file); } catch { /* Keep the last validated state. */ }
-    return automaticUpdateStatus(host, state, desktop, linuxUnresolved);
+    return automaticUpdateStatus(host, state, desktop, linuxUnresolved ?? windowsUnresolved);
   };
   const settleHandoffs = (): boolean => {
     if (process.platform === "linux") {
@@ -279,23 +284,23 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     if (process.platform === "win32") {
       try {
         windowsPending = true;
-        const custody = observeWrite(observe, home, cleanWindowsUpdate);
+        const custody = observeWrite(observe, home, cleanWindowsUpdate); windowsUnresolved = undefined;
         if (custody === "pending") return false;
         windowsPending = false;
-        // A paused hand-off keeps the attempt cleanup wrote under its gate, read back rather than this
-        // possibly older in-memory copy; the interruption replaces any prior refusal and preserves its count and next check.
+        // The recorded attempt counts, not this possibly older copy. The interruption replaces an earlier refusal and keeps its count and next check.
         if (custody === "paused") {
           state = readAttempt(file);
           if (state.result !== UPDATE_HANDOFF_INTERRUPTED) { state = { ...state, checkRefusal: undefined, result: UPDATE_HANDOFF_INTERRUPTED }; persist(); }
           return false;
         }
         const recorded = custody === "absent" ? observeWrite(observe, home, () => recoverAttempt(file, state, host.report)) : readAttempt(file);
-        // A pause written by an earlier release records the shared sentence; a counted interruption records its own.
-        const cleared = recorded.result === UPDATE_HANDOFF_INTERRUPTED || recorded.result === WINDOWS_INTERRUPTED_UPDATE;
+        const cleared = isInterruptedUpdate(recorded.result);
         state = cleared ? { ...recorded, checkRefusal: undefined, next: 0, result: windowsInterruptionCleared } : recorded;
         if (cleared || custody !== "absent") persist();
       } catch (error) {
-        unresolvedCustody(`Windows automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}`);
+        const reason = `Windows automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}`;
+        if (windowsUnresolved !== reason) unresolvedCustody(reason); // Looked at every 30 seconds, said once.
+        windowsUnresolved = reason;
         return false;
       }
     }
@@ -310,7 +315,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     const { damaged, record: recovery } = updaterRecovery();
     if (damaged) return;
     const decision = recovery && recoveryDisposition(recovery);
-    const restoring = decision?.action === "restore" && (isWaitingRestore(recovery) || state.linuxInterrupted === true);
+    const left = !desktop && settings.auto && decision?.action === "restore" && leftByUpdater(recovery!), restoring = decision?.action === "restore" && (isWaitingRestore(recovery) || state.linuxInterrupted === true || left);
     const cached = !restoring && process.env.COTAL_NO_UPDATE_CHECK !== "1" && (settings.auto || settings.notify) ? await check() : readUpdateCheck();
     const retiring = decision?.action === "retire";
     const newTarget = state.failures >= 2 && cached?.latest && state.version !== cached.latest && !cached.error;
@@ -339,7 +344,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       if (!linuxRestore) state = { ...state, deferred: undefined, checkRefusal: undefined, result: restoring ? "finishing pending update restore" : `updating to ${latest}`, next: Date.now() + UPDATE_HOUR_MS };
       persist();
       if (process.platform === "win32") {
-        try { windowsPending = true; observeWrite(observe, home, () => startWindowsUpdate(state.failures)); }
+        try { windowsPending = true; observeWrite(observe, home, () => startWindowsUpdate(state.failures, left)); }
         catch (error) { state = { ...state, checkRefusal: undefined, result: updateHandoffRefusal("Windows", error), next: Date.now() + UPDATE_HOUR_MS }; persist(); host.report(state.result); }
         return;
       }

@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { homeCotalDir } from "./cotal-home.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { newerUpdate } from "./update-check.js";
-import { readWindowsUpdatePause, UPDATE_HANDOFF_INTERRUPTED, WINDOWS_INTERRUPTED_UPDATE, WINDOWS_UPDATE_RESUME } from "./update-windows-state.js";
+import { isInterruptedUpdate, readWindowsUpdatePause, UPDATE_HANDOFF_INTERRUPTED, WINDOWS_UPDATE_RESUME } from "./update-windows-state.js";
 
 const reasons = {
   "the running Manager check": "Cotal couldn't confirm that your agents would keep running",
@@ -70,7 +70,7 @@ export function readAutomaticUpdateNotice(current: string, latest: string | unde
     const validVersion = typeof version === "string" && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version);
     if (paused) return validVersion ? { ...paused, version } : paused;
     // The Windows record, not the attempt's old wording, determines whether the pause still holds.
-    if (result === UPDATE_HANDOFF_INTERRUPTED || result === WINDOWS_INTERRUPTED_UPDATE) return;
+    if (isInterruptedUpdate(result)) return;
     if ((version !== undefined && !validVersion) ||
         typeof result !== "string" || !Number.isSafeInteger(failures) || failures < 0 || !Number.isFinite(next) || next < 0) return { state: "unreadable" };
     if (!latest || !newerUpdate(latest, current) || version !== latest && !(version === current && currentVersionDeferrals.has(result))) return;
@@ -94,7 +94,7 @@ export function automaticUpdateNoticeLine(notice: AutomaticUpdateNotice, answeri
   if (notice.state === "unreadable") return "The automatic update attempt record could not be read.";
   if (notice.state === "paused") {
     const interrupted = notice.version ? `The automatic update to ${notice.version} was interrupted.` : UPDATE_HANDOFF_INTERRUPTED;
-    return `${interrupted} Automatic updates are paused. ${WINDOWS_UPDATE_RESUME}`;
+    return `${interrupted} ${WINDOWS_UPDATE_RESUME}`;
   }
   const prefix = notice.version ? `The automatic update to ${notice.version}` : "The last automatic update";
   const manual = "To update now, run `cotal update --self`.";

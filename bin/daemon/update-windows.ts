@@ -1,11 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, existsSync, fchmodSync, lstatSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { closeSync, constants, existsSync, fchmodSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { lockExclusiveNb } from "@cotal-ai/seat";
-import { homeCotalDir, claimUpdateClosureAccess, readLocalRecordSource, windowsBootDisposition, windowsUpdateManuallyCleared, UPDATE_HANDOFF_INTERRUPTED, WINDOWS_INTERRUPTED_UPDATE, UPDATE_HOUR_MS, win32ProcessBinding } from "@cotal-ai/workspace";
+import { homeCotalDir, claimUpdateClosureAccess, DamagedWindowsUpdateRecord, installationWriter, readLocalRecordSource, readWindowsUpdatePause, readWindowsUpdateRecord, setWindowsUpdateRecordAside, windowsBootDisposition, windowsUpdateManuallyCleared, WINDOWS_INTERRUPTED_UPDATE, UPDATE_HOUR_MS, win32ProcessBinding } from "@cotal-ai/workspace";
 import { daemonStartedByOwnedService } from "./install.js";
 import { daemonPaths } from "./endpoint.js";
 import { xmlText } from "./install-xml.js";
@@ -32,20 +32,23 @@ function protect(path: string): void {
   const script = ["$ErrorActionPreference='Stop'", "$p=$env:COTAL_UPDATE_FILE", "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value", "while($p){$i=Get-Item -LiteralPath $p -Force; if(($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'automatic update state has a reparse point'}; if($p -ceq $env:COTAL_UPDATE_HOME -or $p.StartsWith($env:COTAL_UPDATE_HOME+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){$a=Get-Acl -LiteralPath $p; foreach($r in $a.Access){$s=$r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value; if($r.AccessControlType -eq 'Allow' -and $s -notin @($sid,'S-1-5-18','S-1-5-32-544') -and ($r.FileSystemRights -band 0xD0116) -ne 0){throw 'automatic update state permits foreign writes'}}}; $parent=[IO.Path]::GetDirectoryName($p); if($parent -eq $p){break}; $p=$parent}"].join("\n");
   powershell(script, { COTAL_UPDATE_FILE: path, COTAL_UPDATE_HOME: homeCotalDir() });
 }
+function validReceipt(r: WindowsUpdateReceipt): boolean {
+  const flag = (value: unknown): boolean => value === undefined || typeof value === "boolean";
+  windowsBootDisposition(r.bootId, r.bootId);
+  return r.v === 1 && /^[a-f0-9]{32}$/.test(r.nonce) && r.name === `cotal-update-${r.nonce}` && r.source === join(homeCotalDir(), `${r.name}.xml`) && /^[a-f0-9]{64}$/.test(r.sha256)
+    && Array.isArray(r.argv) && r.argv.length === 4 && r.argv.every(value => typeof value === "string") && Number.isInteger(r.failures) && r.failures >= 0 && typeof r.revoked === "boolean"
+    && !!r.env && typeof r.env === "object" && Object.values(r.env).every(value => typeof value === "string")
+    && (!r.owner || Number.isSafeInteger(r.owner.pid) && r.owner.pid > 1 && /^\d+$/.test(r.owner.start) && r.owner.bootId === r.bootId)
+    && flag(r.drained) && flag(r.done) && flag(r.timeoutCounted) && validHandoffLimit(r.limitMs, r.deadline);
+}
 function save(record: WindowsUpdateReceipt): void { writeSecretFileAtomic(receiptPath(), `${JSON.stringify(record)}\n`); }
 export function readWindowsUpdate(): WindowsUpdateReceipt | undefined {
   const info = lstatSync(receiptPath(), { throwIfNoEntry: false });
   if (!info) return undefined;
   if (!info.isFile() || info.isSymbolicLink()) throw new Error("Windows automatic update receipt is not a physical file");
   if (process.platform === "win32") protect(receiptPath());
-  const bytes = readLocalRecordSource(receiptPath(), 64 * 1024, true);
-  if (!bytes) throw new Error("Windows automatic update receipt disappeared");
-  const r = JSON.parse(bytes.toString("utf8")) as WindowsUpdateReceipt;
-  if (r?.v !== 1 || !/^[a-f0-9]{32}$/.test(r.nonce) || r.name !== `cotal-update-${r.nonce}` || r.source !== join(homeCotalDir(), `${r.name}.xml`) || !/^[a-f0-9]{64}$/.test(r.sha256) || !Array.isArray(r.argv) || r.argv.length !== 4 || r.argv.some(a => typeof a !== "string") || !Number.isInteger(r.failures) || r.failures < 0 || typeof r.revoked !== "boolean" || !r.env || typeof r.env !== "object" || Object.values(r.env).some(value => typeof value !== "string")) throw new Error("invalid Windows automatic update receipt");
-  windowsBootDisposition(r.bootId, r.bootId);
-  if (r.owner && (!Number.isSafeInteger(r.owner.pid) || r.owner.pid <= 1 || !/^\d+$/.test(r.owner.start) || r.owner.bootId !== r.bootId)) throw new Error("invalid Windows updater owner identity");
-  if (r.drained !== undefined && typeof r.drained !== "boolean" || r.done !== undefined && typeof r.done !== "boolean" || r.timeoutCounted !== undefined && typeof r.timeoutCounted !== "boolean") throw new Error("invalid Windows updater completion");
-  if (!validHandoffLimit(r.limitMs, r.deadline)) throw new Error("invalid Windows automatic update time limit");
+  const r = readWindowsUpdateRecord<WindowsUpdateReceipt>(receiptPath(), 64 * 1024, "receipt", validReceipt);
+  if (!r) throw new Error("Windows automatic update receipt disappeared");
   return r;
 }
 /** Whether the update itself is over. Its helper can still run: it waits for the service to end and starts the next one. */
@@ -60,10 +63,28 @@ function gate(r: WindowsUpdateReceipt): number {
   try { fchmodSync(fd, 0o600); protect(path); if (!lockExclusiveNb(fd)) throw new Error("Windows automatic update helper still has admission custody"); return fd; }
   catch (error) { closeSync(fd); throw error; }
 }
+/** Runs `then` while no helper of an automatic update can: each keeps its own gate locked from its admission to its end.
+ *  False when one still runs or somebody changes the installation now, which may be the update that waits for this service. */
+function whileNoUpdateRuns(then: () => void): boolean {
+  const held: number[] = [];
+  try {
+    if (installationWriter()) return false;
+    for (const name of readdirSync(homeCotalDir())) {
+      if (!/^cotal-update-[a-f0-9]{32}\.gate$/.test(name)) continue;
+      const fd = openSync(join(homeCotalDir(), name), constants.O_RDWR);
+      held.push(fd);
+      if (!lockExclusiveNb(fd)) return false;
+    }
+    then();
+    return true;
+  } finally { for (const fd of held) closeSync(fd); }
+}
 function assertSource(r: WindowsUpdateReceipt): void {
-  protect(r.source);
-  const bytes = readLocalRecordSource(r.source, 64 * 1024, true);
-  if (!bytes || digest(bytes) !== r.sha256) throw new Error("Windows automatic update task source changed");
+  const present = lstatSync(r.source, { throwIfNoEntry: false });
+  if (present) protect(r.source);
+  const bytes = present && readLocalRecordSource(r.source, 64 * 1024, true);
+  // Without its own task source the receipt belongs to no task any more.
+  if (!bytes || digest(bytes) !== r.sha256) throw new DamagedWindowsUpdateRecord(receiptPath(), "task source");
 }
 const taskPrelude = "$ErrorActionPreference='Stop'; $s=New-Object -ComObject Schedule.Service; $s.Connect(); $f=$s.GetFolder('\\'); $t=@($f.GetTasks(1) | Where-Object {$_.Name -ceq $env:COTAL_UPDATE_TASK}); if($t.Count -gt 1){throw 'ambiguous update task'}; ";
 interface Task { present: boolean; state?: number; instances?: number; enabled?: boolean; xml?: string; }
@@ -98,11 +119,57 @@ function ownerAlive(r: WindowsUpdateReceipt): boolean {
   throw new Error("Windows automatic owner lifetime cannot be read");
 }
 
-/** A dead owner in the same boot pauses automatic installation, never manual admission. */
-export function cleanWindowsUpdate(): "absent" | "pending" | "paused" | "failed" | "completed" {
+/** Changes the attempt that status shows and puts the next one an hour out. The service repairs a missing or damaged attempt record by itself. */
+function noteAttempt(change: (attempt: { failures: number; result?: unknown; checkRefusal?: unknown }) => object): void {
+  const file = join(homeCotalDir(), "update-attempt.json");
+  let attempt;
+  try { attempt = JSON.parse(readLocalRecordSource(file, 64 * 1024, true)?.toString("utf8") ?? "null"); } catch { return; }
+  if (!Number.isSafeInteger(attempt?.failures) || attempt.failures < 0) return;
+  writeSecretFileAtomic(file, `${JSON.stringify({ ...attempt, ...change(attempt), next: Date.now() + UPDATE_HOUR_MS })}\n`);
+}
+
+/** Keeps the bytes of a damaged record under another name and says which. */
+function setAside(path: string): void {
+  const result = `A damaged record of the last automatic update was moved aside, to ${basename(setWindowsUpdateRecordAside(path))}.`;
+  process.stderr.write(`daemon: ${result}\n`);
+  noteAttempt(() => ({ checkRefusal: undefined, result }));
+}
+
+type Disposition = "absent" | "pending" | "paused" | "failed" | "completed";
+
+/** Settles the last automatic update. A damaged record never holds the service or later updates up: it is moved aside once no helper runs,
+ *  because a helper still writes its records when it ends, and one that hasn't started is refused without its receipt. */
+export function cleanWindowsUpdate(): Disposition {
+  for (let records = 4; ; records--) {
+    try {
+      readWindowsUpdatePause(); readWindowsActivation();
+      return settleWindowsUpdate();
+    } catch (error) {
+      if (!(error instanceof DamagedWindowsUpdateRecord) || records === 0) throw error;
+      if (!whileNoUpdateRuns(() => setAside(error.path))) return "pending";
+    }
+  }
+}
+
+/** What an update without a receipt left open. Nothing else would end it. */
+function endLeftRecords(): Disposition {
+  const activation = readWindowsActivation();
+  if (activation?.activation !== "pending" && !readWindowsUpdatePause()) return "absent";
+  return whileNoUpdateRuns(() => {
+    if (activation?.activation === "pending") saveWindowsActivation({ ...activation, target: installedGenerationVersion(), activation: "interrupted", observedAt: Date.now() });
+    writeSecretFileAtomic(pausePath(), "null\n");
+  }) ? "absent" : "pending";
+}
+
+/** A helper that died before its job was empty pauses automatic installation until its own time is over, never manual admission.
+ *  Windows ends the programs of a job with the job's last handle, which the helper alone held. */
+function settleWindowsUpdate(): Disposition {
   const r = readWindowsUpdate();
-  if (!r) return "absent";
-  const boot = windowsBootDisposition(r.bootId, win32ProcessBinding().bootId());
+  if (!r) return endLeftRecords();
+  const bootId = win32ProcessBinding().bootId();
+  // From a later start of a computer than this one: the home was copied or the computer restored.
+  if (r.bootId > bootId) throw new DamagedWindowsUpdateRecord(receiptPath(), "receipt");
+  const boot = windowsBootDisposition(r.bootId, bootId);
   // A live helper is left to the task's own execution limit and observed: past the deadline the
   // attempt settles as a counted failure once the helper is gone.
   const expired = handoffExpired(r.deadline);
@@ -114,24 +181,16 @@ export function cleanWindowsUpdate(): "absent" | "pending" | "paused" | "failed"
     if (!current || current.nonce !== r.nonce) throw new Error("Windows update custody changed during cleanup");
     task(current, "disable");
     const cleared = windowsUpdateManuallyCleared(current.nonce);
-    // An undrained helper of this boot has not proved its job empty, so the attempt stays paused on
-    // its receipt; the deadline alone never releases it for a retry. Past the deadline the attempt is
-    // counted once, with its next check an hour out: the count is a maximum against the receipt's
-    // own prior count, and the receipt is marked only after it is written, so a crash between the two
-    // recounts to the same value and a later pass writes nothing.
-    if (current.owner && !current.drained && boot === "same" && !cleared) {
+    // An undrained helper of this boot has not proved its job empty. The attempt stays paused until the deadline
+    // and then settles below as a counted failure, under the lock that an updater would still hold.
+    const undrained = current.owner !== undefined && !current.drained && boot === "same";
+    if (undrained && !cleared && current.deadline !== undefined && !handoffExpired(current.deadline)) {
       writeSecretFileAtomic(pausePath(), `${JSON.stringify({ v: 1, nonce: current.nonce, bootId: current.bootId })}\n`);
-      if (handoffExpired(current.deadline) && !current.timeoutCounted) {
-        const path = join(homeCotalDir(), "update-attempt.json");
-        const raw = readLocalRecordSource(path, 64 * 1024, true);
-        if (!raw) throw new Error("Windows update attempt record is missing");
-        const attempt = JSON.parse(raw.toString("utf8"));
-        if (!Number.isSafeInteger(attempt.failures) || attempt.failures < 0) throw new Error("invalid Windows update failure count");
-        writeSecretFileAtomic(path, `${JSON.stringify({ ...attempt, checkRefusal: undefined, failures: Math.max(attempt.failures, current.failures + 1), result: UPDATE_HANDOFF_INTERRUPTED, next: Date.now() + UPDATE_HOUR_MS })}\n`);
-        save({ ...current, revoked: true, timeoutCounted: true });
-      } else save({ ...current, revoked: true });
+      save({ ...current, revoked: true });
       return "paused";
     }
+    // Never waits here for an update that waits for this service.
+    if (installationWriter()) return "pending";
     releaseUpdate = claimUpdateClosureAccess(true);
     save({ ...current, revoked: true });
     const observed = task(current);
@@ -143,19 +202,14 @@ export function cleanWindowsUpdate(): "absent" | "pending" | "paused" | "failed"
       const target = cleared ? activation.source : installedGenerationVersion();
       saveWindowsActivation({ ...activation, target, activation: cleared ? "not-needed" : "interrupted", observedAt: Date.now() });
     }
-    if (!current.done && !cleared) {
-      const path = join(homeCotalDir(), "update-attempt.json");
-      const raw = readLocalRecordSource(path, 64 * 1024, true);
-      if (!raw) throw new Error("Windows update attempt record is missing");
-      const attempt = JSON.parse(raw.toString("utf8"));
-      if (!Number.isSafeInteger(attempt.failures) || attempt.failures < 0) throw new Error("invalid Windows update failure count");
+    if (!current.done && !cleared) noteAttempt(attempt => {
       // The helper's own counted result, a refusal or its timeout, is kept: it says why the attempt ended.
-      const result = expired ? UPDATE_HANDOFF_TIMEOUT
+      const result = expired && !undrained ? UPDATE_HANDOFF_TIMEOUT
         : attempt.failures > current.failures && typeof attempt.result === "string" && (attempt.result.startsWith("Windows automatic update refused:") || attempt.result === UPDATE_HANDOFF_TIMEOUT)
           ? attempt.result
           : `Windows automatic updater was interrupted${UPDATE_RETRY_SUFFIX}`;
-      writeSecretFileAtomic(path, `${JSON.stringify({ ...handoffAttemptResult(attempt, result, result.startsWith("Windows automatic update refused:")), failures: Math.max(attempt.failures, current.failures + 1), next: Date.now() + UPDATE_HOUR_MS })}\n`);
-    }
+      return { ...handoffAttemptResult(attempt, result, result.startsWith("Windows automatic update refused:")), failures: Math.max(attempt.failures, current.failures + 1) };
+    });
     writeSecretFileAtomic(pausePath(), "null\n");
     rmSync(receiptPath()); rmSync(current.source);
     return current.done || cleared ? "completed" : "failed";
@@ -200,7 +254,8 @@ export function windowsAutomaticPrefix(entry: string): string {
   return realpathSync(dirname(modules));
 }
 
-export function startWindowsUpdate(failures: number): void {
+/** With `restoreOnly` the helper puts back the version that an interrupted update was replacing, and installs nothing new. */
+export function startWindowsUpdate(failures: number, restoreOnly = false): void {
   if (existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url))))
     throw new Error("Windows automatic update cannot run on the desktop app runtime");
   const prefix = windowsAutomaticPrefix(windowsInstalledEntry(fileURLToPath(new URL("../cotal.js", import.meta.url))));
@@ -213,6 +268,7 @@ export function startWindowsUpdate(failures: number): void {
   const keys = ["PATH", "HOME", "COTAL_HOME", "XDG_CONFIG_HOME", "TMPDIR", "npm_config_prefix", "npm_config_registry", "DO_NOT_TRACK", "COTAL_TELEMETRY", "COTAL_SKIP_CONNECTOR_SEED"];
   const env = Object.fromEntries(keys.filter(key => key !== "npm_config_prefix" && process.env[key] !== undefined).map(key => [key, process.env[key]!]));
   env.npm_config_prefix = prefix;
+  if (restoreOnly) env.COTAL_UPDATE_WINDOWS_RESTORE_ONLY = "1";
   const limitMs = UPDATE_HANDOFF_LIMIT_MS;
   const r: WindowsUpdateReceipt = { v: 1, nonce, name, source, argv, env, sha256: digest(bytes), failures, bootId: win32ProcessBinding().bootId(), revoked: false, limitMs, deadline: handoffDeadline(limitMs) };
   save(r); assertSource(r);

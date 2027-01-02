@@ -461,7 +461,7 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime, packaged:
   let permissionsRestored = false;
   let promotionRecovered = false, hadUpdateRecovery = false;
   if (args.values.self === true) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1" && childBinding(rt).kind === "none" && rt.env.COTAL_UPDATE_LINUX_RESTORE_ONLY !== "1") {
+    if (rt.env.COTAL_AUTO_UPDATE === "1" && childBinding(rt).kind === "none" && rt.env.COTAL_UPDATE_LINUX_RESTORE_ONLY !== "1" && !windowsRestoreOnly(rt)) {
       preflightChanged = inventoryRepaired = await repairAutomaticInventory();
     }
     const reportManifestAccess = manifestAccessReporter(line => { preflightChanged = true; rt.out(line); });
@@ -498,7 +498,7 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime, packaged:
     }
   }
   const restored = await recoverInterruptedUpdate(rt, false, targetArgv(args.values), () => { hadUpdateRecovery = true; });
-  if (rt.env.COTAL_UPDATE_LINUX_RESTORE_ONLY === "1" && rt.env.COTAL_UPDATE_LINUX_UNIT !== undefined) return;
+  if (rt.env.COTAL_UPDATE_LINUX_RESTORE_ONLY === "1" && rt.env.COTAL_UPDATE_LINUX_UNIT !== undefined || windowsRestoreOnly(rt)) return;
   if (restored && (args.values.self !== true || restored.resumed)) return;
   if (restored && restored.version !== rt.version()) return restored.entry;
   // A folder above the config folder is not one this command repairs. Refuse it before the mode
@@ -522,9 +522,14 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime, packaged:
     recordUpdateCompletion(rt.version(), "manual update reconciled", true);
   }
 }
+/** Whether this is the update that the Windows service starts only to settle an interrupted one. What it starts itself reconciles as always. */
+function windowsRestoreOnly(rt: UpdateRuntime): boolean {
+  return rt.env.COTAL_UPDATE_WINDOWS_RESTORE_ONLY === "1" && childBinding(rt).kind !== "bound";
+}
+
 /** Whether recovery of `record` resumes a published update, which the update's own installation reservation guards. */
 function resumesPublishedUpdate(rt: UpdateRuntime, record: UpdateRecovery, action: string, startup: boolean): boolean {
-  return !startup && rt.env.COTAL_UPDATE_LINUX_UNIT === undefined && (action === "restore" || action === "retire") && !!record.execution && record.target === rt.version() && (record.phase === "replacing" || record.phase === "verified-ready");
+  return !startup && rt.env.COTAL_UPDATE_LINUX_UNIT === undefined && !windowsRestoreOnly(rt) && (action === "restore" || action === "retire") && !!record.execution && record.target === rt.version() && (record.phase === "replacing" || record.phase === "verified-ready");
 }
 
 /** Whether recovery of `record` takes npm's global update lock, as the checks under the closure lock decide it. */
@@ -677,7 +682,7 @@ async function recoverUnderClosure(rt: UpdateRuntime, startup: boolean, flags: s
         snapshot.discard();
         clearUpdateRecovery();
         recoveredExecution?.complete?.();
-        if (isWaitingRestore(record)) recordUpdateCompletion(record.target, `update failed; restored and reconciled ${record.previous}`, false);
+        if (isWaitingRestore(record) || windowsRestoreOnly(rt)) recordUpdateCompletion(record.target, `update failed; restored and reconciled ${record.previous}`, false);
         rt.out(`Restored cotal-ai@${record.previous} after an interrupted update.`);
         return { entry, version: record.previous, ...(isWaitingRestore(record) ? { resumed: true } as const : {}) };
       } finally { await releaseAdmission?.(); }
