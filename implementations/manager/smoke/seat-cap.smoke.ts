@@ -22,6 +22,9 @@
  *   8  THE CLI. The real binary exits 2 with the manager's sentence and a remedy, and `--json`
  *      carries CONFLICT, the native code and the three numbers.
  *   9  THE CONNECTOR. `cotal_spawn` renders the manager's own refusal reply as the same sentence.
+ *  9b  A RUNNING MANAGER. `cotal manager set --seat-cap` changes the cap while seats run: a raise admits the
+ *      next launch, a lower one ends nothing, and a damaged record or a caller without the right changes
+ *      neither the file nor the live cap.
  *  10  THE RECORD. A cap set at one start is what the next start reads back, `unlimited` round
  *      trips, and a value that is neither is a usage refusal.
  *
@@ -45,7 +48,7 @@ import {
 import {
   authDir, parseSeatCapFlag, readManagerSeatCap, recordManagerSeatCap, recordMesh, saveSpaceAuth,
   SEAT_CAP_UNLIMITED, isCommandFailure,
-  canonicalLocalProcessPath, DEFAULT_MANAGER_MAX_AGENTS, inspectManagerMaxAgents, MANAGER_MAX_AGENTS_RECORD, MAX_MANAGER_MAX_AGENTS, parseManagerMaxAgentsFlag, readManagerMaxAgents, recordManagerMaxAgents,
+  canonicalLocalProcessPath, DEFAULT_MANAGER_MAX_AGENTS, inspectManagerMaxAgents, MANAGER_MAX_AGENTS_RECORD, MANAGER_SEAT_CAP_RECORD, MAX_MANAGER_MAX_AGENTS, parseManagerMaxAgentsFlag, readManagerMaxAgents, readManagerMaxSessions, recordManagerMaxAgents,
   acquireMaintenanceLock, maintenanceResumeVersion, readMaintenanceResumeDocument, releaseMaintenanceLock, workspaceSecretStore, writeMaintenanceResumeDocument, type JsonValue,
 } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
@@ -93,8 +96,9 @@ const UNCAPPED = ["u1", "u2", "u3"];
 const CAPPED = ["c1", "c2", "c3", "c4", "c5"];
 const BURST = ["b1", "b2", "b3"];
 const ROOMY = ["r1", "r2", "r3"];
+const LIVE = ["l1", "l2", "l3", "l4"];
 const HOST_SEATS = Array.from({ length: 52 }, (_, i) => `host${i + 1}`);
-const PERSONAS = [...UNCAPPED, ...CAPPED, ...BURST, ...ROOMY, "cli1", ...HOST_SEATS];
+const PERSONAS = [...UNCAPPED, ...CAPPED, ...BURST, ...ROOMY, ...LIVE, "cli1", ...HOST_SEATS];
 /** One workspace root per manager. Two managers of one space sharing a root re-register the same
  *  logical instance, and the second one's startup then tries to verify-evict the first's serve
  *  family through a delivery daemon this suite does not run. Separate roots keep each manager its
@@ -277,6 +281,62 @@ async function exerciseLiveLimits(raised: InstanceType<typeof Manager>, raisedRo
   check("a lowered limit saves while all 51 seats stay running", saved.run.status === 0 && readManagerMaxAgents(context) === 40
     && raised.hostedSeatCount() === 51 && !refused.ok && refused.error?.includes("51 of 40 slots") === true, saved.run.out);
   return true;
+}
+
+/** The per-owner cap of a running Manager, changed by the real command while its seats run. */
+async function exerciseLiveSeatCap(mgr: InstanceType<typeof Manager>, liveRoot: string): Promise<void> {
+  const M = priv(mgr), context = { root: liveRoot, space };
+  const path = canonicalLocalProcessPath(MANAGER_SEAT_CAP_RECORD, context);
+  const set = async (...flags: string[]) => {
+    const r = await cotal(["manager", "set", ...flags, "--space", space, "--instance", M.managerInstanceId, "--json"], 120_000, liveRoot);
+    mustHaveRun(r, "manager set");
+    return { status: r.status, body: JSON.parse(r.stdout) as { result?: { seatCap?: unknown; maxAgents?: unknown }; error?: { code: string; message: string } }, out: r.out };
+  };
+  const limits = (r: Awaited<ReturnType<typeof set>>) => r.body.result as { seatCap?: unknown; maxAgents?: unknown; maxSessions?: unknown } | undefined;
+  const pids = () => LIVE.flatMap((name) => { const pid = M.agents.get(name)?.handle?.pid; return pid === undefined ? [] : [{ name, pid, start: processStartToken(pid) }]; });
+  const same = (earlier: ReturnType<typeof pids>) => JSON.stringify(pids().slice(0, earlier.length)) === JSON.stringify(earlier);
+  for (const name of LIVE.slice(0, CAP)) { const r = await spawnSeat(mgr, name); if (!r.ok) throw new Error(`live cap fixture: ${r.error}`); }
+  const two = pids();
+  const over = await spawnSeat(mgr, LIVE[2]!);
+  check("the running Manager refuses the launch over its cap first", two.length === CAP && !over.ok && seatCapFrom(over)?.cap === CAP, over);
+
+  const id = newIdentity(), uid = mintLifecycleUid();
+  const creds = await mintCreds(auth, id, "manager-caller", { lifecycleUid: uid, managerInstanceId: M.managerInstanceId, capabilities: ["admin"] });
+  const ask = (change: Record<string, unknown>) => askManager({ versionSkew: (detail) => detail, roster: async () => [] }, space, SERVERS,
+    "setLimits", change, { creds, epCaller: { owner: DEV_OWNER, actor: id.id, uid } }, "owner", undefined, { instanceId: M.managerInstanceId });
+  const denied = await ask({ seatCap: 9 });
+  check("a managed caller with an admin scope can't change the cap", !denied.ok && denied.code === "permission-denied" && readManagerSeatCap(context) === undefined, denied);
+  const both = await ask({ seatCap: 9, maxAgents: 60 });
+  check("one call can't change two limits", !both.ok && both.code === "bad-request" && both.answered !== true, both);
+
+  writeFileSync(path, "{broken", { mode: 0o600 });
+  const damaged = await set("--seat-cap", "3");
+  const still = await spawnSeat(mgr, LIVE[2]!);
+  check("a damaged record is refused, and neither the file nor the live cap changes", damaged.status !== 0 && damaged.body.error?.code === "SCHEMA_INVALID"
+    && readFileSync(path, "utf8") === "{broken" && !still.ok && seatCapFrom(still)?.cap === CAP, damaged.out);
+  recordManagerSeatCap(context, CAP);
+
+  const raised = await set("--seat-cap", "3");
+  const third = await spawnSeat(mgr, LIVE[2]!);
+  check("raising it to 3 admits the next launch and keeps the running processes", raised.status === 0 && raised.body.result?.seatCap === 3
+    && readManagerSeatCap(context) === 3 && third.ok && same(two), { set: raised.out, third });
+  const three = pids();
+  const lowered = await set("--seat-cap", "1");
+  const refused = await spawnSeat(mgr, LIVE[3]!);
+  check("lowering it to 1 ends none of the three and refuses the next launch", lowered.status === 0 && readManagerSeatCap(context) === 1 && three.length === 3
+    && same(three) && !refused.ok && seatCapFrom(refused)?.seats === 3 && seatCapFrom(refused)?.cap === 1, { set: lowered.out, refused });
+  const slots = await set("--max-agents", "49");
+  check("changing the slot limit leaves the cap alone", slots.status === 0 && slots.body.result?.maxAgents === 49 && slots.body.result.seatCap === 1 && readManagerSeatCap(context) === 1, slots.out);
+  const open = await set("--seat-cap", "unlimited");
+  const fourth = await spawnSeat(mgr, LIVE[3]!);
+  check("unlimited lifts it again", open.status === 0 && open.body.result?.seatCap === SEAT_CAP_UNLIMITED && readManagerSeatCap(context) === SEAT_CAP_UNLIMITED && fourth.ok && same(three), { set: open.out, fourth });
+  const sessions = await set("--max-sessions", "7");
+  check("the session ceiling changes through the same command, and leaves the two others alone", sessions.status === 0 && limits(sessions)?.maxSessions === 7 && limits(sessions)?.maxAgents === 49
+    && limits(sessions)?.seatCap === SEAT_CAP_UNLIMITED && JSON.stringify(readManagerMaxSessions(context)) === JSON.stringify({ maxSessions: 7, start: null }) && same(three), sessions.out);
+  for (const flags of [["--seat-cap", "0"], ["--max-sessions", "0"], ["--seat-cap", "2", "--max-agents", "60"], ["--max-sessions", "2", "--max-agents", "60"], []]) {
+    const usage = await set(...flags);
+    check(`manager set ${flags.join(" ") || "without a limit"} is a usage refusal`, usage.status !== 0 && usage.body.error?.code === "USAGE_INVALID" && readManagerSeatCap(context) === SEAT_CAP_UNLIMITED, usage.out);
+  }
 }
 
 async function checkWideRestart(raisedRoot: string): Promise<void> {
@@ -479,6 +539,13 @@ try {
   const rendered = await spawnTool!.run({ spawn: async () => refused } as never, toolConfig, { name: CAPPED[2]! });
   check("it reports an error rather than a launch", rendered.isError === true, rendered);
   check("and its text carries the manager's sentence verbatim", rendered.text.includes(refused.error!), rendered.text);
+
+  console.log("\n9b. the cap of a running Manager changes while its seats run");
+  const liveRoot = mkRoot("live-cap");
+  const liveMgr = await bootManager(liveRoot, CAP);
+  await exerciseLiveSeatCap(liveMgr, liveRoot);
+  await liveMgr.stop();
+  managers.splice(managers.indexOf(liveMgr), 1);
 
   // ---- 10. THE RECORD ---------------------------------------------------------------------------
   // A cap an operator set is a decision, not a derivable fact: a bare restart, a repair or a

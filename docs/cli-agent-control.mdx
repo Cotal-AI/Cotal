@@ -515,7 +515,8 @@ carry the message, so an attach that flaps does not eat the manager's session sl
 time. If that message never gets a link, the attach says so when it ends. The live-session ceiling
 defaults to 64 concurrent sessions (`--max-sessions`); the browser console opens one session per
 pane, so a dashboard over a large mesh should size for agents × panes. A pane whose agent name is missing or only whitespace is labelled with that agent's id. Hitting the ceiling refuses
-before a credential is minted and names `--max-sessions`.
+before a credential is minted and names `--max-sessions`. `cotal manager set --max-sessions <n>` raises it
+on a running Manager in an authenticated space.
 
 A viewer that loses its connection for good cannot tell the Manager. While a slot is free, its session
 stays open. While live sessions take every slot, the Manager asks the broker whether each session still has a

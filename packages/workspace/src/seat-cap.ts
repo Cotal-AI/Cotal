@@ -1,5 +1,6 @@
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { canonicalLocalProcessPath, type LocalProcessContext } from "./local-process.js";
+import { SEAT_CAP_UNLIMITED } from "./manager-seat-limit.js";
 import { CommandFailure } from "./output.js";
 import { localRecordObject, readLocalRecordSource } from "./protected-records.js";
 
@@ -15,8 +16,7 @@ import { localRecordObject, readLocalRecordSource } from "./protected-records.js
  */
 export type SeatCap = number | typeof SEAT_CAP_UNLIMITED;
 
-/** The flag value, and the recorded value, that means "no per-owner ceiling". */
-export const SEAT_CAP_UNLIMITED = "unlimited";
+export { SEAT_CAP_UNLIMITED } from "./manager-seat-limit.js";
 
 /** What a manager started without the flag, and with nothing recorded, enforces. */
 export const DEFAULT_SEAT_CAP: SeatCap = SEAT_CAP_UNLIMITED;
@@ -24,6 +24,10 @@ export const DEFAULT_SEAT_CAP: SeatCap = SEAT_CAP_UNLIMITED;
 /** Where a root keeps the seat cap of its manager for one space. The cap belongs to the logical
  *  instance, which persists in the root across restarts, so a restart or a repair keeps it. */
 export const MANAGER_SEAT_CAP_RECORD = "manager.{space}.seat-cap.json";
+
+export function validSeatCap(value: unknown): value is SeatCap {
+  return value === SEAT_CAP_UNLIMITED || (typeof value === "number" && Number.isSafeInteger(value) && value >= 1);
+}
 
 /** Parse a `--seat-cap` value: a positive integer, or `unlimited`. Absent stays undefined, so the
  *  caller falls back to what the root recorded and then to {@link DEFAULT_SEAT_CAP}. A typo fails
@@ -56,11 +60,8 @@ export function readManagerSeatCap(context: LocalProcessContext): SeatCap | unde
   try { record = localRecordObject(value, ["version", "seatCap"]); }
   catch { throw corrupt("is not an object of version and seatCap"); }
   if (record.version !== 1) throw corrupt("has an unsupported version");
-  const cap = record.seatCap;
-  if (cap === SEAT_CAP_UNLIMITED) return SEAT_CAP_UNLIMITED;
-  if (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < 1)
-    throw corrupt(`holds neither a positive integer nor "${SEAT_CAP_UNLIMITED}"`);
-  return cap;
+  if (!validSeatCap(record.seatCap)) throw corrupt(`holds neither a positive integer nor "${SEAT_CAP_UNLIMITED}"`);
+  return record.seatCap;
 }
 
 /** Record `cap` as this root's manager seat cap for the space. */

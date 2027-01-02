@@ -39,6 +39,7 @@ export { loadRoster } from "./manager-roster.js";
 export * from "./seat-cap.js";
 export * from "./serve-choice.js";
 export * from "./manager-max-agents.js";
+export * from "./manager-max-sessions.js";
 export * from "./team-starts.js";
 export * from "./flags.js";
 // Lifted to @cotal-ai/core so the connector roster escapes presence text by the same rule;
