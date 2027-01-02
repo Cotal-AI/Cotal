@@ -36,7 +36,7 @@ export async function captureWindowsAutomaticActivation(nonce: string): Promise<
   saveWindowsActivation({ v: 1, nonce, source, target: source, activation: "pending", observedAt: Date.now() });
   return {
     async activate() {
-      const target = installedGenerationVersion();
+      const target = installedGenerationVersion(identity.installedEntry);
       if (readUpdateRecovery()) throw new Error("the installed release still has an unresolved update recovery record");
       const release = claimUpdateClosureAccess();
       try {

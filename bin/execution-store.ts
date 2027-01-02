@@ -3,9 +3,12 @@ import { randomBytes } from "node:crypto";
 import { accessSync, chmodSync, closeSync, constants, copyFileSync, cpSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { claimGlobalNpmUpdateLock, readUpdateRecovery, resolveOnPath } from "@cotal-ai/workspace";
-import { inspectLock, processStartToken } from "@cotal-ai/core";
+import { fileReplacer, inspectLock, processStartToken } from "@cotal-ai/core";
 import { executionBinding, executionDescriptorPath, executionInventory, executionLocation, executionRecord, executionSha256, executionShared, executionStore, protectedExecutionEntry, type ExecutionDescriptor } from "./cotal.js";
 import { protectExecutionCopy } from "./execution-copy-modes.js";
+
+/** How long a rename waits on Windows while another program, such as a virus scanner or a start of Cotal, holds the file. */
+export const heldFileBudgetMs = 10_000;
 
 export interface RetainedExecutionGeneration {
   id: string;
@@ -15,6 +18,8 @@ export interface RetainedExecutionGeneration {
 }
 
 export function unwritableInstallation(installedRoot: string, directory?: string): Error {
+  if (process.platform === "win32")
+    return new Error(`installation is not writable; have an administrator run this in a terminal opened with "Run as administrator": npm install -g --prefix "${dirname(dirname(installedRoot))}" cotal-ai@latest; then run \`cotal update\` as your normal account`);
   const tool = ["sudo", "doas"].find(name => resolveOnPath(name));
   const prefix = dirname(dirname(dirname(installedRoot))).replace(/'/g, "'\\''");
   const install = `npm install -g --prefix '${prefix}' cotal-ai@latest`;
@@ -38,6 +43,17 @@ export function assertWritableExecutionDirectory(path: string, installed: string
     if (owned) throw new Error(`installation directory is not writable: ${path}; restore write access to this user-owned directory, then run \`cotal update --self\` again without sudo`);
     throw unwritableInstallation(installed, setMode ? path : undefined);
   }
+}
+
+/** Windows says only at a write whether this account may add to a folder. This asks for npm's folder, where the kept versions lie. */
+export function assertWritableNpmFolder(installed: string): void {
+  let probe: string;
+  try { probe = mkdtempSync(join(dirname(executionStore(installed)), ".cotal-write-")); }
+  catch (error) {
+    if (["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw unwritableInstallation(installed);
+    throw error;
+  }
+  rmSync(probe, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 
 export function writableExecutionStore(installed: string, shared: boolean): string {
@@ -107,7 +123,7 @@ function sameFile(source: string, kept: string): boolean {
 export function retainExecutionGeneration(installedRoot: string, verifiedSource: string): RetainedExecutionGeneration {
   if (existsSync(join(installedRoot, "desktop-runtime.json")) || existsSync(join(verifiedSource, "desktop-runtime.json")))
     throw new Error("retained execution generations are unavailable on the desktop runtime");
-  if (process.platform !== "linux" && process.platform !== "darwin") throw new Error("retained execution generations are unavailable on this platform");
+  if (!["linux", "darwin", "win32"].includes(process.platform)) throw new Error("retained execution generations are unavailable on this platform");
   for (const path of [installedRoot, verifiedSource]) {
     if (!lstatSync(path).isDirectory() || lstatSync(path).isSymbolicLink()) throw new Error("execution package must be a real directory");
   }
@@ -141,7 +157,8 @@ export function retainExecutionGeneration(installedRoot: string, verifiedSource:
       const source = join(verifiedSource, relative(root, directory));
       for (const name of files.map(file => basename(file))) chmodSync(join(directory, name), lstatSync(join(source, name)).mode & 0o7777);
     }
-    protectExecutionCopy(root, shared);
+    // Windows has no modes to set: a copy there has the rights of npm's folder.
+    if (process.platform !== "win32") protectExecutionCopy(root, shared);
     if (JSON.stringify(before) !== JSON.stringify(executionInventory(root)) ||
         JSON.stringify(before) !== JSON.stringify(executionInventory(verifiedSource))) throw new Error("verified execution source changed during retention");
     const meta = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { name?: unknown; version?: unknown };
@@ -152,7 +169,7 @@ export function retainExecutionGeneration(installedRoot: string, verifiedSource:
     writeFileSync(join(staging, "inventory.json"), JSON.stringify(before), { mode: 0o600, flag: "wx" });
     if (shared) { chmodSync(join(staging, "inventory.json"), 0o644); chmodSync(staging, 0o755); }
     const id = randomBytes(16).toString("hex");
-    renameSync(staging, join(store, id));
+    fileReplacer(heldFileBudgetMs)(staging, join(store, id));
     return { id, root: join(store, id, "cotal-ai"), version: meta.version, inventorySha256 };
   } catch (error) {
     rmSync(staging, { recursive: true, force: true });
@@ -178,7 +195,7 @@ export function writeExecutionDescriptor(installedRoot: string, descriptor: Exec
   try {
     writeFileSync(temporary, `${JSON.stringify(descriptor)}\n`, { flag: "wx", mode: 0o600 });
     if (executionShared(installedRoot)) chmodSync(temporary, 0o644);
-    renameSync(temporary, path);
+    fileReplacer(heldFileBudgetMs)(temporary, path);
   } finally { rmSync(temporary, { force: true }); }
 }
 
@@ -194,7 +211,7 @@ export interface ConnectorSetCleanup {
 
 /** Retire abandoned update data and optional connector sets under one installation update lock. */
 export function cleanupExecutionStore(installed: string, report: (line: string) => void = line => process.stderr.write(`${line}\n`), sets?: ConnectorSetCleanup): void {
-  const executionSupported = (process.platform === "linux" || process.platform === "darwin") && !existsSync(join(installed, "desktop-runtime.json"));
+  const executionSupported = ["linux", "darwin", "win32"].includes(process.platform) && !existsSync(join(installed, "desktop-runtime.json"));
   if (!executionSupported && !sets) return;
   let release: (() => void) | undefined;
   let warned = false;
@@ -217,14 +234,15 @@ export function cleanupExecutionStore(installed: string, report: (line: string) 
           }
         }
       }
-      return;
+      if (!info) return;
     }
-    if (info && info.uid !== process.getuid()) return;
-    const uid = process.getuid();
+    // Windows names 0 as the owner of every file. Whoever may change npm's folder there may remove what an update left in it.
+    const uid = process.getuid?.() ?? 0;
+    if (info && info.uid !== uid) return;
     if (info && (!info.isDirectory() || info.isSymbolicLink())) throw new Error("store is not a real directory");
     if (info) protectedExecutionEntry(store);
     if (!info && !sets) return;
-    if (sets) {
+    if (sets && typeof process.getuid === "function") {
       if (lstatSync(installed).uid !== uid) return;
       if (!isAbsolute(sets.root) || resolve(sets.root) !== sets.root || realpathSync.native(sets.root) !== sets.root || realpathSync.native(sets.installRoot) !== realpathSync.native(installed)) throw new Error("connector sets do not name this installation's canonical root");
       for (let parent = dirname(sets.root); parent !== dirname(parent); parent = dirname(parent)) {
@@ -242,6 +260,8 @@ export function cleanupExecutionStore(installed: string, report: (line: string) 
       try { release = claimGlobalNpmUpdateLock(modules); }
       catch (error) {
         if (inspectLock(join(modules, ".cotal-update.lock")).state === "active") return;
+        // An account that may not change npm's folder on Windows is known only by this refusal.
+        if (process.platform === "win32" && ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
         // Cleanup is optional. The update itself can wait for this child and owns any refusal.
         if (error instanceof Error && /^global (?:install|reconcile) is still running \(pid \d+\) - retry once it finishes$/.test(error.message)) return;
         throw error;
@@ -352,7 +372,7 @@ export function cleanupExecutionStore(installed: string, report: (line: string) 
           for (const name of readdirSync(entry)) writable(join(entry, name));
         };
         writable(path);
-        rmSync(path, { recursive: true, force: true });
+        rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       } catch (error) { warn(error); }
     };
     for (const name of names) {
@@ -360,7 +380,7 @@ export function cleanupExecutionStore(installed: string, report: (line: string) 
     }
     for (const row of transactions.filter(row => row.finished && row.path !== protectedJournal)) remove(row.directory);
     }
-    if (sets) {
+    if (sets && typeof process.getuid === "function") {
       const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
       if (!version.test(sets.current) || (sets.previous !== undefined && !version.test(sets.previous)) || !Array.isArray(sets.holders)) throw new Error("invalid connector set retention record");
       const keep = new Set([sets.current, ...(sets.previous ? [sets.previous] : [])]);

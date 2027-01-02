@@ -128,7 +128,7 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
       if (paused) { automatic = false; reason = WINDOWS_INTERRUPTED_UPDATE; }
       else if (reason === WINDOWS_INTERRUPTED_UPDATE || reason === UPDATE_HANDOFF_INTERRUPTED) reason = windowsInterruptionCleared;
       const activation = paused ? undefined : readWindowsActivation();
-      if (activation && activation.target === state.version && activation.target !== host.version) {
+      if (activation && activation.target === state.version && activation.target !== host.version && !fallbackFor(state, activation.target)) {
         if (activation.activation === "deferred") reason = windowsActivationDeferred;
         if (activation.activation === "failed" || activation.activation === "interrupted") reason = `The automatic update did not finish activating the background service. ${windowsActivationDeferred}`;
       }

@@ -5,7 +5,7 @@ import { RestoreAdmissionPending } from "@cotal-ai/cli/update";
 import { managerViaDaemon, openVerified } from "./client.js";
 import { EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { excludeLifetime } from "./lifetime.js";
-import { daemonWorkerSwitching } from "./update-switch-wait.js";
+import { daemonWorkerSwitching, whileWorkerSwitches } from "./update-switch-wait.js";
 
 /** This caller owns its own thirty-second deadline, so a service that is switching versions is one
  *  more busy state its loop waits out rather than a wait nested inside it. */
@@ -14,6 +14,13 @@ function retryable(error: unknown): boolean {
   if (isCommandFailure(error)) return error.native?.code === "SEATS_ACTIVE" || error.native?.code === "GENERATION_PENDING" ||
     error.native?.code === "MANAGER_UNAVAILABLE" && /hosted Manager (?:did not confirm the generation request|still holds seats or cannot confirm an idle preservation fence)/.test(error.message);
   return false;
+}
+
+/** Ask the service whether it can keep its hosted Managers through a restart. While an update is taken back, the service of the
+ *  release that did not start may be gone. Then there is nothing to ask: its Managers run on, and the restored service finds them. */
+export async function checkHostedHandoff(paths: DaemonPaths, restoring: boolean): Promise<void> {
+  try { await whileWorkerSwitches(paths, () => managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true })); }
+  catch (error) { if (!restoring || !(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") throw error; }
 }
 
 /** Reserve the normal empty restart fence, or leave the verified rollback for another attempt. */

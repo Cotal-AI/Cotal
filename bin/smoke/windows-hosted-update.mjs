@@ -623,6 +623,18 @@ try {
     assert.equal(bearerExpires - bearerIssued, seatBearerSeconds);
     assert.ok(Date.now() < (bearerIssued + seatBearerSeconds / 2) * 1000, 'Update finished outside the renewal-free window');
     note('seatBearerLifetimeSeconds', seatBearerSeconds);
+    // npm's package keeps its version, and the new one lies beside it.
+    const store = join(prefix, '.cotal-generations');
+    const versionIn = root => JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
+    const kept = readdirSync(store).filter(name => /^[a-f0-9]{32}$/.test(name)).map(name => versionIn(join(store, name, 'cotal-ai')));
+    note('versions', { npm: versionIn(runtime), kept });
+    assert.deepEqual({ npm: versionIn(runtime), kept }, { npm: sourceVersion, kept: [registry.after] });
+    for (const args of [['update', '--self', '--plain'], ['update', '--plain']]) {
+      const again = await run(args, fixture.participant);
+      note(`again: ${args.join(' ')}`, again);
+      assert.equal(again.code, 0);
+    }
+    assert.deepEqual(await observe(), after, 'An update that finds nothing newer changes no process');
     note('result', 'live activation; original Manager, agent and lease verified live');
     const recovered = await reAdoptAfterCrash(after);
     const identity = join(machineHome, 'daemon', spaceSegment(fixture.space), 'manager-task.json.pid');

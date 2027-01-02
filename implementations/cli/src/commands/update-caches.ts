@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, type Stats } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, unlinkSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { logicalExecutionEntry, processGroupMembers, protectedLocalDirectory, recoveryProcessStartToken } from "@cotal-ai/workspace";
 
@@ -8,6 +8,9 @@ const npmCacheName = /^cotal-update-npm-[a-zA-Z0-9]{6}$/;
 const reconcileCacheName = /^cotal-update-reconcile-[a-zA-Z0-9]{6}$/;
 const closureCacheName = /^cotal-closure-check-[a-zA-Z0-9]{6}$/;
 const workerName = /^\.worker-[1-9]\d*$/;
+const nativeCopyName = /^\.binding-[a-zA-Z0-9]{6}$/;
+const npmrcCopyName = /^cotal-npmrc-[a-zA-Z0-9]{6}$/;
+const windowsInstallNames = new Set(["install.log", "install.log.missing-version", "_cacache"]);
 const compileIdleMs = 60 * 60_000;
 const populatedReconcileIdleMs = 24 * 60 * 60_000;
 
@@ -38,6 +41,26 @@ function idleNpmCache(path: string, cutoff: number, uid: number | undefined): bo
     idleCacheTree(path, cutoff, uid);
 }
 
+/** Remove what a self-update on Windows left of its npm run when it was cut off. Its worker loads its own copy of the native file before npm
+ *  starts, and npm runs in a job that ends with that worker. Windows does not delete a loaded file, so the copy goes first: when it can't go,
+ *  this throws and nothing else is touched. What can hold a token goes next, because a later clean-up finds no copy and leaves the rest. */
+function removeWindowsInstall(cache: string): boolean {
+  const names = readdirSync(cache);
+  const copies = names.filter(name => nativeCopyName.test(name));
+  const configs = names.filter(name => npmrcCopyName.test(name));
+  if (copies.length !== 1 || !names.every(name => nativeCopyName.test(name) || npmrcCopyName.test(name) || windowsInstallNames.has(name))) return false;
+  const copy = join(cache, copies[0]!);
+  const files = readdirSync(copy);
+  if (files.length !== 1) return false;
+  const native = join(copy, files[0]!);
+  const info = lstatSync(native);
+  if (!info.isFile() || info.nlink !== 1) return false;
+  unlinkSync(native);
+  for (const name of configs) rmSync(join(cache, name), { recursive: true, force: true, maxRetries: 3 });
+  rmSync(cache, { recursive: true, force: true, maxRetries: 3 });
+  return true;
+}
+
 function removeExpiredCompileScratch(
   scratch: string,
   mtimeMs: number,
@@ -61,10 +84,12 @@ function removeExpiredCompileScratch(
   if (!info.isDirectory() || info.mtimeMs >= cutoff || !idleCacheTree(cache, cutoff)) return false;
 
   const npm = others[0];
-  if (npm !== undefined) {
+  const dayCutoff = now - populatedReconcileIdleMs;
+  if (npm !== undefined && process.platform === "win32") {
+    if (!npmCacheName.test(npm) || mtimeMs >= dayCutoff || !idleCacheTree(scratch, dayCutoff) || !removeWindowsInstall(join(scratch, npm))) return false;
+  } else if (npm !== undefined) {
     if (process.platform !== "linux" || !reconcileCacheName.test(npm)) return false;
     const reconcile = join(scratch, npm);
-    const dayCutoff = now - populatedReconcileIdleMs;
     const scratchIdleDay = () => mtimeMs < dayCutoff && info.mtimeMs < dayCutoff && idleCacheTree(cache, dayCutoff);
     if (lstatSync(reconcile).mtimeMs >= cutoff || !removeReconcileCache(reconcile, dayCutoff, scratchIdleDay)) return false;
   }
