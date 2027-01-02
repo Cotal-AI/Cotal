@@ -23,6 +23,8 @@ const wakeRows = new Set();
 const previews = new Map();
 let submitting = false;
 let paused = false;
+// Delivery was paused when the running turn began, so it pauses again when that turn ends.
+let pausedBefore = false;
 let active = false;
 let reader;
 let readerSession;
@@ -309,13 +311,23 @@ export function register(on) {
     // The engine stamps the person's input. Peer deliveries, timers and another plugin's prompt
     // must not restart work after Stop. Desktop and SDK hosts submit their own input as sdk.
     if (!result?.drop && ['composer', 'bridge', 'sdk'].includes(e.origin?.kind)) {
+      pausedBefore = false;
       paused = false;
       await resumeInline($);
     }
     return result;
   });
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) active = true;
+    if (e.agentId === undefined) {
+      active = true;
+      // This turn runs although delivery is paused, as a timer's does after Stop. What waits
+      // reaches it at its next tool call. It ends paused again, so a delivery starts no turn.
+      if (paused) {
+        pausedBefore = true;
+        paused = false;
+        void resumeInline($).catch(() => {});
+      }
+    }
     return next(e);
   });
   on('tool.call', async ($, e, next) => {
@@ -350,8 +362,9 @@ export function register(on) {
     const completed = await next(e);
     if (e.agentId !== undefined) return completed;
     active = false;
-    // Stop pauses both wake paths; only the host's next person-origin prompt resumes them.
-    if (e.isAborted) {
+    // Stop pauses both wake paths between turns; only the host's next person-origin prompt resumes them.
+    if (e.isAborted || pausedBefore) {
+      pausedBefore = false;
       paused = true;
       for (const frame of offers.values()) await deferInline($, frame);
       offers.clear();
@@ -366,6 +379,9 @@ export function register(on) {
     reader = undefined;
     readerSession = undefined;
     nativeBinding = undefined;
+    // A stop belongs to the conversation that ends here. The next one starts with delivery open.
+    paused = false;
+    pausedBefore = false;
     pending.clear();
     offers.clear();
     retries.clear();

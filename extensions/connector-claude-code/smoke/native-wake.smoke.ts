@@ -303,6 +303,66 @@ assert.equal(busy.appended.length, 4, "the next host-origin prompt can retry a r
 await busy.fire("session.end", { reason: "other" });
 console.log("  ✓ busy boundary delivery, coalescing, subagent isolation, Stop and denied append retention");
 
+const timed = await fixture();
+await timed.fire("session.start");
+await until(() => timed.commands.length === 1);
+await timed.fire("turn.start");
+await timed.fire("turn.complete", { isAborted: true });
+timed.feed.push(wake("after-stop") + "\n");
+await tick();
+await timed.fire("prompt.submit", { origin: { kind: "scheduled-trigger" } });
+assert.equal(timed.submitted.length + timed.appended.length, 0, "a stopped conversation starts no turn for a message");
+await timed.fire("turn.start");
+await timed.fire("tool.call");
+assert.deepEqual(timed.appended, [{ message: { type: "user", content: [{ type: "text", text: wake("after-stop") }] } }],
+  "a turn that a timer runs after the stop gets the waiting message at its tool call");
+await timed.fire("turn.complete", { isAborted: false });
+timed.feed.push(wake("between-timers") + "\n");
+await tick();
+assert.equal(timed.submitted.length, 0, "the end of the timer's turn does not lift the stop");
+await timed.fire("turn.start");
+await timed.fire("tool.call");
+assert.equal(timed.appended.length, 2, "the timer's next turn gets the next message");
+await timed.fire("turn.complete", { isAborted: false });
+await timed.fire("session.end", { reason: "other" });
+console.log("  ✓ after Stop a message reaches a turn that runs anyway, and starts none");
+
+const ended = await fixture();
+await ended.fire("session.start");
+await until(() => ended.commands.length === 1);
+await ended.fire("turn.start");
+await ended.fire("turn.complete", { isAborted: true });
+await ended.fire("turn.start");
+await ended.fire("session.end", { reason: "clear" });
+ended.feed.ended = false;
+await ended.fire("session.start");
+await until(() => ended.commands.length === 2);
+await ended.fire("turn.start");
+await ended.fire("turn.complete", { isAborted: false });
+ended.feed.push(wake("next-conversation") + "\n");
+await until(() => ended.submitted.length === 1);
+assert.deepEqual(ended.submitted, [{ text: wake("next-conversation") }], "a stop ends with its conversation");
+await ended.fire("session.end", { reason: "other" });
+console.log("  ✓ a stop does not hold messages back in the next conversation");
+
+const unwanted = await fixture();
+unwanted.drop(true);
+await unwanted.fire("session.start");
+await until(() => unwanted.commands.length === 1);
+unwanted.feed.push(wake("refused-idle") + "\n");
+await until(() => unwanted.submitted.length === 1);
+await tick();
+await unwanted.fire("turn.start");
+await unwanted.fire("tool.call");
+assert.deepEqual(unwanted.appended, [{ message: { type: "user", content: [{ type: "text", text: wake("refused-idle") }] } }],
+  "a prompt that Claude Code refused reaches the next turn that runs anyway");
+await unwanted.fire("turn.complete", { isAborted: false });
+unwanted.feed.push(wake("still-paused") + "\n");
+await tick();
+assert.equal(unwanted.submitted.length, 1, "and no second prompt is tried before the person's next input");
+await unwanted.fire("session.end", { reason: "other" });
+console.log("  ✓ a refused prompt waits for a turn that runs anyway, without a retry loop");
+
 const presentation = await fixture();
 await presentation.fire("session.start");
 await until(() => presentation.commands.length === 1);
