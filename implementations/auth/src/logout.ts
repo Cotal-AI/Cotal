@@ -1,5 +1,5 @@
 import { registry } from "@cotal-ai/core";
-import { CommandFailure, COTAL_CLOUD_IDP, loginRecoveryCommand, removeCatalogAccount, type ConversationSignOut, type KeptCatalogCredential, type UnconfirmedConversation } from "@cotal-ai/workspace";
+import { CommandFailure, COTAL_CLOUD_IDP, isCotalCloudIdp, loginRecoveryCommand, removeCatalogAccount, type ConversationSignOut, type KeptCatalogCredential, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { clearSharedServiceSessions } from "./service-sessions.js";
 import { conversationAccountKey, deleteIdpSession, deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, revokeIdpSession, withIdpSessionLock, type IdpSession } from "./login.js";
 import { withConversationLogoutSession, withIdpSessionDir } from "./session-context.js";
@@ -65,10 +65,37 @@ export function conversationLogoutWarnings(result: ConversationCleanupResult): s
 /** How long the provider is asked to end a sign-in that ends on this computer in any case. */
 const PROVIDER_LIMIT_MS = 5_000;
 
+/** Gets the sign-in that a sign-out on this computer only has just removed here. It stays valid at the provider. */
+export type ForgottenSignIn = { onForgotten?: (token: string) => void };
+
+/** Runs a sign-out. When it ended a sign-in on this computer only, Cotal Cloud is asked to end the sessions that the desktop app's Cloud
+ *  window opened with it, also where a later step of the sign-out failed. By then the sign-out has written its records and released its
+ *  locks, so the window can't open another session with the sign-in and nothing waits for Cloud but the answer to this sign-out. */
+export async function thenEndCloudWindow<T>(idp: string, signOut: (onForgotten: (token: string) => void) => Promise<T>): Promise<T> {
+  let forgotten: string | undefined;
+  try { return await signOut(token => { forgotten = token; }); }
+  finally { if (forgotten !== undefined) await endCloudWindow(idp, forgotten); }
+}
+
+/** One request: the sign-out is finished whatever the answer is, and a session that Cloud didn't end runs out at its own time. */
+async function endCloudWindow(idp: string, token: string): Promise<void> {
+  const base = normalizeIdpUrl(idp);
+  if (!isCotalCloudIdp(base)) return;
+  try {
+    const answer = await fetch(`${base}/handoff/sessions/end`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(PROVIDER_LIMIT_MS),
+    });
+    await answer.body?.cancel();
+  } catch {}
+}
+
 /** Revoke or locally forget one provider session and remove its discovered spaces. With `finishHere` the saved conversations are
  *  asked until that signal and the provider for its own time after them, and the sign-in ends on this computer also where the
  *  provider doesn't confirm it. */
-export async function signOutIdpSession({ dir, idp, local, finishHere, onCredentialKept, onConversationCleanup }: {
+export async function signOutIdpSession({ dir, idp, local, finishHere, onCredentialKept, onConversationCleanup, onForgotten }: ForgottenSignIn & {
   dir: string;
   idp: string;
   local: boolean;
@@ -99,7 +126,7 @@ export async function signOutIdpSession({ dir, idp, local, finishHere, onCredent
     try { await revokeIdpSession(idp, session.token, finishHere && AbortSignal.timeout(PROVIDER_LIMIT_MS)); revoked = true; }
     catch { if (!finishHere) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", ["server-side session revocation was not confirmed; the local login is kept so it can be retried", ...conversationLogoutWarnings(conversations)].join("\n"), { target: { idp }, remedy: `retry logout for this provider, or revoke the session at the provider; to forget the login on this machine only, run \`cotal logout --idp ${idp} --local\`` }); }
   }
-  const provider = local ? "the provider was not contacted" : "the provider did not confirm the sign-out";
+  const provider = local ? "the sign-in stays valid at the provider" : "the provider did not confirm the sign-out";
   // Only a sign-out that ends here in any case hands on which conversations it left open. The command line keeps its answer.
   const open = finishHere ? { native: { detail: conversations } } : {};
   const skippedServices: string[] = [];
@@ -113,6 +140,7 @@ export async function signOutIdpSession({ dir, idp, local, finishHere, onCredent
       if (current && current.token !== session!.token) return;
       deleteIdpSession(dir, idp);
       localCleared = true;
+      if (local) onForgotten?.(session!.token);
       if (session!.sub) {
         const cleanup = removeCatalogAccount(deleteIdpSpaceCatalog(dir, idp, session!.sub));
         removed = cleanup.removed;

@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { PassThrough, Readable } from "node:stream";
 import { listIdpAccounts, loadIdpSession, saveIdpSession, signedInMachineAccounts } from "@cotal-ai/auth";
-import { registry } from "@cotal-ai/core";
+import { registry, type Command } from "@cotal-ai/core";
 import { peerCredentials } from "@cotal-ai/seat";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { acquireLock, meshFile, recordMesh, spaceKey, spaceSegment, workspaceSecretStore, type ConversationSignOut } from "@cotal-ai/workspace";
@@ -730,7 +730,119 @@ try {
       await listed(undefined, "and it stays away");
     } finally { await daemon.close(); }
   }, 1);
-  assert.equal(passed + failed, process.argv.includes("--connected") ? 47 : 45, "every case ran");
+  const CLOUD = "https://cotal.cloud/api/auth", OLD_CLOUD = "https://cloud.cotal.ai/api/auth";
+  /** What this computer still has of the account: its sign-in, the spaces that are on here, and the account it names as signed out last. */
+  function left(f: Fixture, idp: string) {
+    const records = (name: string) => { const file = join(f.home, "daemon", name); return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) as { spaces?: object; idpUrl?: string } : undefined; };
+    return { signedIn: loadIdpSession(f.home, idp) !== undefined, spaces: Object.keys(records("account-spaces.json")?.spaces ?? {}), signedOut: records("signed-out-account.json")?.idpUrl };
+  }
+  type Asked = { url: string; method?: string; authorization: string | null; body: unknown; redirect?: string; left: ReturnType<typeof left> };
+  /** Signs in `idp`'s account and no other, with one space that is on here. */
+  function onlyAccount(f: Fixture, idp: string) {
+    rmSync(join(f.home, "idp-sessions.json"));
+    saveIdpSession(f.home, idp, own);
+    const [account] = signedInMachineAccounts(f.home);
+    mkdirSync(join(f.home, "daemon"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(f.home, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: { "window-space": { owner: account!.ownerKey, id: "window-space", revision: 1 } } }), { mode: 0o600 });
+  }
+  /** Runs a sign-out of `idp` with Cotal Cloud's answers given here: nothing leaves this computer. Returns what was asked about the app's window. */
+  async function windowAsks<T>(f: Fixture, idp: string, run: () => Promise<T>, reply: (signal: AbortSignal) => Promise<Response> = async () => new Response('{"ended":1}')) {
+    const real = globalThis.fetch, asked: Asked[] = [], began = Date.now();
+    onlyAccount(f, idp);
+    globalThis.fetch = async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes("/handoff/")) {
+        asked.push({ url, method: init?.method, authorization: new Headers(init?.headers).get("authorization"), body: init?.body, redirect: init?.redirect, left: left(f, idp) });
+        return reply(init!.signal!);
+      }
+      return url.startsWith("http://127.0.0.1:") ? real(input, init) : new Response(null, { status: url.endsWith("/sign-out") ? 200 : 503 });
+    };
+    try { return { value: await run(), asked, took: Date.now() - began }; }
+    finally { globalThis.fetch = real; }
+  }
+  /** Asked once, with the sign-in, when this computer has finished its own records of the sign-out. */
+  const once = (idp: string, at: Partial<Asked["left"]> = {}): Asked[] =>
+    [{ url: `${idp}/handoff/sessions/end`, method: "POST", authorization: `Bearer ${own.token}`, body: undefined, redirect: "manual", left: { signedIn: false, spaces: [], signedOut: idp, ...at } }];
+  /** "Sign out on this computer only", which the app offers where the saved sign-in is cut off. */
+  async function onlyHere(f: Fixture, idp: string, running = true) {
+    const daemon = running ? await f.start() : undefined;
+    try {
+      assert.deepEqual(left(f, idp), { signedIn: true, spaces: ["window-space"], signedOut: undefined });
+      const file = join(f.home, "idp-sessions.json");
+      writeFileSync(file, readFileSync(file, "utf8").trimEnd().slice(0, -1));
+      const reply = await f.request({ ...localOnly, idp });
+      expectLocalSignout(reply);
+      assert(!JSON.stringify(reply).includes(own.token), "the answer doesn't name the sign-in");
+      return reply;
+    } finally { await daemon?.close(); }
+  }
+  /** `cotal logout --local` with a running service. */
+  async function commandLine(f: Fixture, idp: string) {
+    const daemon = await f.start();
+    try {
+      const read = await logoutReviewViaDaemon({ paths: f.paths, idp, local: true });
+      assert(read.ok);
+      const { mode, account, spaces } = read.result;
+      assert.deepEqual(spaces, [{ space: "window-space", agents: [] }]);
+      const reply = await logoutViaDaemon({ paths: f.paths, idp, local: true, stopAgents: true, reviewed: { idp: read.result.idp, mode, account, spaces: [{ space: "window-space", agents: [] }] } });
+      assert(!JSON.stringify(reply).includes(own.token), "the answer doesn't name the sign-in");
+      return reply;
+    } finally { await daemon.close(); }
+  }
+  for (const idp of [CLOUD, OLD_CLOUD]) await check(`the-cloud-window-is-signed-out-too: ${new URL(idp).host}`, async f => {
+    assert.deepEqual((await windowAsks(f, idp, () => onlyHere(f, idp))).asked, once(idp));
+  });
+  await check("the-cloud-window-is-signed-out-too: stopped service", async f => {
+    assert.deepEqual((await windowAsks(f, CLOUD, () => onlyHere(f, CLOUD, false))).asked, once(CLOUD));
+  });
+  await check("the-cloud-window-is-signed-out-too: command line", async f => {
+    const { asked, value } = await windowAsks(f, CLOUD, () => commandLine(f, CLOUD));
+    assert(value.ok && "localLoginCleared" in value.result && value.result.localLoginCleared);
+    assert.deepEqual(asked, once(CLOUD));
+  });
+  for (const [name, reply] of [
+    ["401", async () => new Response(null, { status: 401 })], ["503", async () => new Response("{}", { status: 503 })],
+    ["302", async () => new Response(null, { status: 302, headers: { location: "/handoff/elsewhere" } })], ["no network", async () => { throw new TypeError("fetch failed"); }],
+  ] as const) await check(`the-sign-out-is-finished-whatever-cloud-says: ${name}`, async f => {
+    onlyAccount(f, f.idp);
+    const control = await onlyHere(f, f.idp, false);
+    const { asked, value } = await windowAsks(f, CLOUD, () => onlyHere(f, CLOUD, false), reply);
+    assert.deepEqual([asked, value], [once(CLOUD), control]);
+  });
+  await check("the-sign-out-is-finished-whatever-cloud-says: no answer", async f => {
+    const { asked, took } = await windowAsks(f, CLOUD, () => onlyHere(f, CLOUD, false), signal => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason as Error))));
+    assert.deepEqual(asked, once(CLOUD));
+    assert.ok(took >= 4_500 && took < 15_000, `it waited ${took} ms for Cloud`);
+  });
+  await check("the-cloud-window-is-signed-out-also-where-the-spaces-stay-behind", async f => {
+    const { asked, value } = await windowAsks(f, CLOUD, () => {
+      writeFileSync(join(f.home, "space-catalogs.json"), damagedBytes, { mode: 0o600 });
+      return commandLine(f, CLOUD);
+    });
+    assert.equal(!value.ok && value.code, "OPERATION_PARTIAL");
+    assert.deepEqual(asked, once(CLOUD));
+  });
+  await check("the-cloud-window-is-signed-out-also-where-the-spaces-stay-behind: no service on this computer", async f => {
+    const logout = registry.resolve<Command>("command", "logout");
+    const { asked } = await windowAsks(f, CLOUD, () => {
+      rmSync(join(f.home, "daemon"), { recursive: true });
+      writeFileSync(join(f.home, "space-catalogs.json"), damagedBytes, { mode: 0o600 });
+      return assert.rejects(async () => logout.run({ values: { idp: CLOUD, local: true, json: true }, positionals: [], raw: [] }), { code: "OPERATION_PARTIAL" });
+    });
+    assert.deepEqual(asked, once(CLOUD, { signedOut: undefined }));
+  });
+  await check("nobody-asks-about-the-window: another server", async f => {
+    assert.deepEqual((await windowAsks(f, f.idp, () => onlyHere(f, f.idp))).asked, []);
+  });
+  await check("nobody-asks-about-the-window: the sign-in stays", async f => {
+    const { asked, value } = await windowAsks(f, CLOUD, () => f.request({ ...localOnly, idp: CLOUD }));
+    assert.deepEqual([asked, value.ok, loadIdpSession(f.home, CLOUD)], [[], false, own], "nothing is damaged, so this way isn't offered");
+  });
+  await check("nobody-asks-about-the-window: the sign-in ends at Cloud", async f => {
+    const { asked, value } = await windowAsks(f, CLOUD, () => f.request({ ...signOut, idp: CLOUD }));
+    assert.deepEqual([asked, value.ok, value.result?.serverRevoked, loadIdpSession(f.home, CLOUD)], [[], true, true, undefined], `${value.error?.code}: ${value.error?.message}`);
+  });
+  assert.equal(passed + failed, process.argv.includes("--connected") ? 61 : 59, "every case ran");
 } finally {
   provider.closeAllConnections();
   await new Promise<void>(resolve => provider.close(() => resolve()));

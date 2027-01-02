@@ -30,7 +30,7 @@ import {
 } from "./login.js";
 import { mcpAfterSignIn } from "./kept-sign-ins.js";
 import { refreshServiceSessions } from "./service-sessions.js";
-import { conversationLogoutWarnings, previousAccountConversationsNotice, retryConversationCleanup, signOutIdpSession } from "./logout.js";
+import { conversationLogoutWarnings, previousAccountConversationsNotice, retryConversationCleanup, signOutIdpSession, thenEndCloudWindow } from "./logout.js";
 import { inspectHandleFile } from "./handle-inspect.js";
 import { inspectHandleFileOnline } from "./handle-verification.js";
 import { checkedEviction } from "./barrier-evict.js";
@@ -434,7 +434,7 @@ export function renderLogoutResult(
   writeResult(presentation, { command: "logout", target: { idp }, result }, (data) => ({ sections: [
     { title, blocks: [{ kind: "fields", rows: [
       ["Provider", idp],
-      ["Provider session", local ? { text: "not contacted; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: localLoginCleared ? "revoked" : "previous session revoked", tone: "ok" }],
+      ["Provider session", local ? { text: "not ended; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: localLoginCleared ? "revoked" : "previous session revoked", tone: "ok" }],
       ["Local login", localLoginCleared ? "cleared" : "kept"],
       ...(data.disconnectedSpaces?.length ? [["Spaces disconnected", data.disconnectedSpaces.join(", ")] as [string, string]] : []),
       ["Spaces removed from this computer", String(data.removedRegistrations.length)],
@@ -495,12 +495,12 @@ async function runLogout(args: ParsedArgs): Promise<void> {
       return;
     }
   }
-  const result = await signOutIdpSession({
-    dir: homeCotalDir(), idp, local,
+  const result = await thenEndCloudWindow(idp, onForgotten => signOutIdpSession({
+    dir: homeCotalDir(), idp, local, onForgotten,
     onCredentialKept: ({ path, reason }) => recordOperationWarning({
       code: "OPERATION_PARTIAL", target: { idp }, message: `Signed out, but could not delete the sentinel credential at ${oneLine(String(path))}: ${oneLine(reason)}.`,
     }, { echo: presentation !== "json" }),
-  });
+  }));
   renderLogoutResult(presentation, idp, local, result);
 }
 
@@ -944,7 +944,7 @@ const authCommands: Command[] = [
       jsonFlag, plainFlag,
       { name: "idp", type: "string", value: "<auth base URL>", description: "Auth base URL, e.g. <origin>/api/auth" },
       { name: "stop-agents", type: "boolean", description: "Stop running agents on this computer for this account's spaces without prompting" },
-      { name: "local", type: "boolean", description: "disconnect this computer's spaces locally and forget its cached login without contacting the provider; the provider session and remote Manager registrations stay until they expire or are removed there" },
+      { name: "local", type: "boolean", description: "disconnect this computer's spaces locally and forget its cached login, also when the provider can't be reached; the provider session and remote Manager registrations stay until they expire or are removed there. Cotal Cloud is asked once to sign out the desktop app's Cloud window" },
     ],
     run: runLogout,
   },

@@ -738,7 +738,8 @@ the saved account space records and does not mark the provider as signed out. Ov
 bridge, `logout` also disconnects this computer's spaces and clears login in-process when the
 background service is stopped, without starting the service or
 clearing its stopped marker. When local records are damaged or unreadable, `localOnly: true`
-can clear this computer's saved sign-in without moving files or contacting the provider. An active
+can clear this computer's saved sign-in without moving files, also when the provider can't be reached.
+For a Cotal Cloud sign-in, the service then asks Cloud once to end the sessions of the app's Cloud window. An active
 sign-in or sign-out prevents another review or sign-out. Without `finishHere`, an unconfirmed
 provider response keeps the local login and reports an unknown outcome. Local cleanup failures report
 partial progress. With `finishHere: true`, which the desktop app sends, the service asks the spaces and the saved

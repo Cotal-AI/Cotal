@@ -9,8 +9,10 @@ import {
   loadIdpSession,
   normalizeIdpUrl,
   signOutIdpSession,
+  thenEndCloudWindow,
   withIdpSessionDir,
   type ConversationCleanupResult,
+  type ForgottenSignIn,
   type IdpSession,
 } from "@cotal-ai/auth";
 import {
@@ -43,12 +45,10 @@ import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import { encode, isAgentLifecycleUid, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type LogoutChange, type LogoutMode, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type ReviewedLogout } from "./protocol.js";
 import { createServiceConnections } from "./service.js";
 import { accessDenied, applyLogoutAccessPlan, planOwnedFileAccess, type AccessBlock, type FileAccessResult, type FileAccessTarget, type PlannedFileAccess } from "./logout-entry-permissions.js";
-
 import { classifyLogoutSessionReadError, logoutRetryCommand, LogoutLocalStateError, readLogoutLocalInputs, unusedBackupPath, withScopedCotalHome } from "./logout-local-inputs.js";
 import { INCOMPATIBLE_SIGN_IN, readRecoverableSessionMap, removeDamagedSignIn, signOutFileIssue } from "./logout-session-cache.js";
 import { setComputerRecordAside, settleComputerRecord, unusableComputerRecord } from "./computer-record.js";
 export { assertLogoutDaemonDirectoryReadable, LogoutLocalStateError, unusedBackupPath } from "./logout-local-inputs.js";
-
 export { canFixOwnedEntryModeOnPlatform, fixSingleOwnedEntryMode } from "./logout-entry-permissions.js";
 
 export type LogoutErrorEnvelope = {
@@ -862,7 +862,7 @@ function localSessionReadRefusal(home: string, error: unknown, serviceStopped = 
   return localOnlyFailure("Cotal couldn't read this account's saved sign-in without risking other sign-ins.", []);
 }
 
-async function performLocalOnlyLogoutSteps(opts: {
+async function performLocalOnlyLogoutSteps(opts: ForgottenSignIn & {
   home: string;
   normalized: string;
   stopAgents: boolean;
@@ -931,7 +931,7 @@ async function performLocalOnlyLogoutSteps(opts: {
       deleteIdpSpaceCatalog(home, normalized, sub);
     }
     const lock = acquireLock(resolve(home, "idp-sessions.lock"), { label: "IdP session cache", waitMs: 5000 });
-    try { cleared = plan.clear(); } finally { lock.release(); }
+    try { if ((cleared = plan.clear()) && session) opts.onForgotten?.(session.token); } finally { lock.release(); }
   } catch {
     const prior = [
       serviceStores.length ? "Cotal cleared shared Manager service sign-ins." : "",
@@ -954,7 +954,7 @@ function localOnlyStateChanged(): { ok: false; error: LogoutErrorEnvelope } {
   return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "the local files can now be read; nothing was changed", detail: { stateChanged: true } } };
 }
 
-async function executeLocalOnlyDaemonLogout(opts: {
+async function executeLocalOnlyDaemonLogout(opts: ForgottenSignIn & {
   home: string;
   normalized: string;
   stopAgents: boolean;
@@ -968,7 +968,7 @@ async function executeLocalOnlyDaemonLogout(opts: {
   const { home, normalized, stopAgents, managers, services, reconciler, account, notifyStatusWatchers } = opts;
   const releaseAccountLogout = await account.beginLogout(normalized);
   try {
-    const step = await reconciler.serial(() => performLocalOnlyLogoutSteps({ home, normalized, stopAgents, reviewed: opts.reviewed, managers, services, reconciler }));
+    const step = await reconciler.serial(() => performLocalOnlyLogoutSteps({ home, normalized, stopAgents, reviewed: opts.reviewed, managers, services, reconciler, onForgotten: opts.onForgotten }));
     if (!step.ok) {
       if (step.error.detail?.disconnectedSpaces) notifyStatusWatchers();
       return step;
@@ -994,7 +994,7 @@ const leftOpen = ({ unconfirmedSpaces, unconfirmedConversations, conversationChe
   ...(conversationCheck ? { conversationCheck } : {}), ...(conversationCleanupRetried ? { conversationCleanupRetried } : {}),
 });
 
-async function finalizeDaemonIdpSignOut(opts: {
+async function finalizeDaemonIdpSignOut(opts: ForgottenSignIn & {
   home: string;
   normalized: string;
   local: boolean;
@@ -1018,7 +1018,7 @@ async function finalizeDaemonIdpSignOut(opts: {
   const unconfirmed = !local && opts.skippedManagerServices.length ? { unconfirmedSpaces: opts.skippedManagerServices.map(row => row.space) } : {};
   try {
     if (!local) registerConversationSignOut();
-    const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, finishHere: opts.finishHere, onConversationCleanup: opts.onConversationCleanup }));
+    const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, finishHere: opts.finishHere, onConversationCleanup: opts.onConversationCleanup, onForgotten: opts.onForgotten }));
     if (opts.managerLeft && "skippedServices" in result && !result.serverRevoked && result.localLoginCleared)
       throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but a Manager of this sign-in may still run on this computer; the provider did not confirm the sign-out", { target: { idp: normalized }, native: { detail: result }, changed: [{ kind: "local-login", idp: normalized, cleared: true }] });
     let computerRecord: Awaited<ReturnType<typeof settleComputerRecord>> | undefined;
@@ -1090,7 +1090,8 @@ async function finalizeDaemonIdpSignOut(opts: {
   }
 }
 
-export async function runDaemonLogout(opts: {
+export const runDaemonLogout = (opts: Parameters<typeof daemonLogout>[0]) => thenEndCloudWindow(opts.idp, onForgotten => daemonLogout({ ...opts, onForgotten }));
+async function daemonLogout(opts: ForgottenSignIn & {
   home: string;
   idp: string;
   local?: boolean;
@@ -1121,7 +1122,7 @@ export async function runDaemonLogout(opts: {
   const { home, idp, local = false, stopAgents = false, reviewed, localOnly = false, serviceStopped = false, managers, services, reconciler, account, notifyStatusWatchers } = opts;
   const normalized = normalizeIdpUrl(idp);
   if (localOnly) {
-    return executeLocalOnlyDaemonLogout({ home, normalized, stopAgents, reviewed, managers, services, reconciler, account, notifyStatusWatchers });
+    return executeLocalOnlyDaemonLogout({ home, normalized, stopAgents, reviewed, managers, services, reconciler, account, notifyStatusWatchers, onForgotten: opts.onForgotten });
   }
 
   const releaseAccountLogout = await account.beginLogout(normalized);
@@ -1154,7 +1155,7 @@ export async function runDaemonLogout(opts: {
       const left = (limit !== undefined || unusable !== undefined) && await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)
         .then(spaces => spaces.some(space => !disconnectedSpaces.includes(space)), () => true);
       return finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, finishHere: limit, managerLeft: limit !== undefined && left,
-        settleRecord: unusable && (whole => settleComputerRecord(unusable, whole && !left, account.setRecordAside)), disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
+        settleRecord: unusable && (whole => settleComputerRecord(unusable, whole && !left, account.setRecordAside)), disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup, onForgotten: opts.onForgotten });
     };
     if (!spaces.length && reviewed) return await reconciler.serial(async () => {
       const fresh = await compareLogoutReview(scope, reviewed);
@@ -1254,7 +1255,7 @@ async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: 
   };
 }
 
-async function executeStoppedLocalOnlyLogout(paths: DaemonPaths, home: string, normalized: string, version: string, daemonHome: string | undefined, consent: LogoutConsent): Promise<DaemonLogoutOutcome> {
+async function executeStoppedLocalOnlyLogout(paths: DaemonPaths, home: string, normalized: string, version: string, daemonHome: string | undefined, consent: LogoutConsent & ForgottenSignIn): Promise<DaemonLogoutOutcome> {
   const services = createServiceConnections(home);
   const managers = await offlineLogoutManagers(paths, home, version, daemonHome, !!consent.reviewed).catch(() => undefined);
   if (!managers) return localOnlyFailure("Cotal couldn't verify the retained Managers, so it kept your saved sign-in.", []);
@@ -1262,7 +1263,7 @@ async function executeStoppedLocalOnlyLogout(paths: DaemonPaths, home: string, n
   try {
     try { reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers)); }
     catch (error) { if (!(error instanceof DamagedAccountSpaceState)) return localOnlyFailure("Cotal couldn't inspect its saved space ownership.", []); }
-    const run = () => performLocalOnlyLogoutSteps({ home, normalized, stopAgents: consent.stopAgents === true, reviewed: consent.reviewed, managers, services, reconciler, serviceStopped: true });
+    const run = () => performLocalOnlyLogoutSteps({ home, normalized, stopAgents: consent.stopAgents === true, reviewed: consent.reviewed, managers, services, reconciler, serviceStopped: true, onForgotten: consent.onForgotten });
     const step = await (reconciler ? reconciler.serial(run) : run());
     if (!step.ok) return step;
     try {
@@ -1286,7 +1287,8 @@ function stoppedLocalOnlyLockFailure(path: string): { ok: false; error: LogoutEr
   return localOnlyFailure("Cotal couldn't secure the stopped service's settings before sign-out. It kept your saved sign-in.", []);
 }
 
-export async function runStoppedDaemonLogout(opts: {
+export const runStoppedDaemonLogout = (opts: Parameters<typeof stoppedDaemonLogout>[0]) => thenEndCloudWindow(opts.idp, onForgotten => stoppedDaemonLogout({ ...opts, onForgotten }));
+async function stoppedDaemonLogout(opts: ForgottenSignIn & {
   paths: DaemonPaths;
   home: string;
   daemonHome?: string;
@@ -1378,7 +1380,7 @@ export async function runStoppedDaemonLogout(opts: {
         setRecordAside: own => setComputerRecordAside(home, own),
         signedIn: (signedOutIdp, forget) => { if (signedOutIdp) { try { if (forget) clearSignedOutIdp(home, signedOutIdp); else saveSignedOutIdp(home, signedOutIdp); } catch {} } },
       };
-      return await runDaemonLogout({ home, idp: normalized, local, stopAgents, reviewed, finishHere: opts.finishHere, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup });
+      return await daemonLogout({ home, idp: normalized, local, stopAgents, reviewed, finishHere: opts.finishHere, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup, onForgotten: opts.onForgotten });
     } finally {
       await managers.close();
       await services.close();

@@ -332,8 +332,8 @@ their refusal names the selected sign-in store and a command such as
 These services share the approved provider session, including its expiry and revocation.
 `cotal logout` disconnects this computer from the account's spaces while still signed in,
 revokes the session, and clears the cached login. `cotal logout --local` disconnects this
-computer's spaces and removes matching shared copies on this machine without contacting the
-provider. Independently approved service sessions are not cleared.
+computer's spaces and removes matching shared copies on this machine, also when the provider can't be reached.
+Independently approved service sessions are not cleared.
 
 ```bash
 cotal login [--cloud | --idp <auth base URL>] [--client-id <id>] [--no-browser] [--plain]
@@ -699,6 +699,8 @@ confirmed server outcome. `logout --local` clears this machine's cached login an
 discovered registry entries without asking the provider to revoke the session, for a provider that is down or does
 not confirm sign-out. It leaves saved conversations at their space authorities. The provider
 session stays valid until it expires or is revoked at the provider, and the receipt says so.
+When the login is Cotal Cloud's, the computer finishes its own sign-out and then asks Cotal Cloud once, for at most five seconds, to end the
+sessions that the desktop app's Cloud window opened with it. The sign-out is complete whatever Cloud answers.
 Without `--local`, sign-out marks the account's saved conversations before it contacts a server. A marked one
 doesn't connect again without a new approval, also where its space never confirmed the end. A chat that is connecting at
 that moment looks for the mark before it counts as connected. **Sign out** in the

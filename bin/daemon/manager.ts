@@ -404,7 +404,7 @@ async function preflightHostedDisconnect(input: {
     }
     if (resolvedIdp) {
       const localCmd = resolvedIdp === COTAL_CLOUD_IDP ? "cotal logout --local" : `cotal logout --idp ${resolvedIdp} --local`;
-      throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", `could not reach ${resolvedIdp} to verify your session for Manager registration cleanup`, command(`check connectivity and retry, or run \`${localCmd}\` to stop local hosting and clear this computer's login without contacting the provider`));
+      throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", `could not reach ${resolvedIdp} to verify your session for Manager registration cleanup`, command(`check connectivity and retry, or run \`${localCmd}\` to stop local hosting and clear this computer's login while the provider can't be reached`));
     }
     throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "Manager registration cleanup authority could not be verified before sign-out", command(cleanupRemedyForSpace(home, space, instanceId)));
   }
