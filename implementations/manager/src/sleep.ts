@@ -297,7 +297,6 @@ export class ManagerSleep {
         const entry = live ? this.m["resumeEntryOf"](live, undefined, current.agent.launch.sessionId) : current.agent;
         // An adopted handle need not have an armed in-process restart record.
         if (live) entry.launch.sessionStatePath = current.agent.launch.sessionStatePath;
-        await this.m["awaitHandleExit"](handle); // Also closes the connection that keeps the seat's custodian running.
         const agent = await this.stoppedLaunchEntry(entry);
         const group = originalProcessGroup(handle);
         const kept = await this.stoppedRecord(agent, observedStop(handle), {
@@ -305,7 +304,8 @@ export class ManagerSleep {
           priorProcesses: { boot: current.launchBoot, host: current.launchHost, group, workReference: current.launchWorkReference ?? handle.workReference },
         });
         if (live && (this.m["agents"].get(live.name) !== live || live.terminalizing)) return false;
-        await this.commitStoppedRecord(kept, live);
+        await this.commitStoppedRecord(kept, live); // The exit is known, so the wait below only closes the connection that keeps the custodian running.
+        void handle.waitForExit?.().catch((error: unknown) => console.error(`! ${record.agent.name}: the custodian of its ended terminal did not answer: ${rejectionText(error)}`));
         return true;
       } catch (error) {
         console.error(`! ${record.agent.name}: not kept after adoption: ${rejectionText(error)}`);

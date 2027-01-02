@@ -1011,9 +1011,16 @@ async function checkClaudePermissionMode(manager: TestManager, root: string, spa
     assert.equal(await settled("mode-adopted"), "asleep", "the next Manager does not keep it after a crash");
     await until(() => probeLiveness(custodianPid) === "dead" ? true : undefined); // The Manager holds nothing of the ended run.
     assert.equal(await wakesIn("mode-adopted", adopted.session), "auto", "under the next Manager it starts in another mode");
+
+    // The custodian of a taken-over agent ends together with the agent.
+    const cut = await begin("mode-cut", "auto");
+    manager = await restart(undefined, hosted);
+    await loseCustodiedProcesses(readRecord(custodyRecordPath(process.env.COTAL_SEAT_ROOT!, manager.agent("mode-cut").handle.reference!.id)));
+    assert.equal(await settled("mode-cut"), "asleep", "an agent whose custodian ended with it is not kept");
+    assert.equal(await wakesIn("mode-cut", cut.session), "auto", "after its custodian ended too it starts in another mode");
     return manager;
   } finally {
-    for (const name of ["mode-crashed", "mode-stopped", "mode-rebooted", "mode-adopted"]) if (manager.row(name)) await manager.despawn(name);
+    for (const name of ["mode-crashed", "mode-stopped", "mode-rebooted", "mode-adopted", "mode-cut"]) if (manager.row(name)) await manager.despawn(name);
     useRuntime(manager, own);
     registry.unregister("connector", "claude");
   }
