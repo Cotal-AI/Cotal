@@ -1094,7 +1094,7 @@ and the seat's own Cotal server. It looks every five seconds and starts one that
 seconds after the loss. While it stays away, the next tries come after 20 seconds, 1 minute and 5
 minutes, then every 30 minutes. Structured sessions have no command mod, so Windows seats don't have
 this. In a [session you start yourself](#personal-sessions) the plugin keeps its readers running the
-same way.
+same way. On Windows only the one that brings messages runs there.
 
 The reader wakes an idle agent where Claude Code's channels are off. While it is gone such an agent
 shows the `claude-idle-wake` condition, which goes when the reader is back.

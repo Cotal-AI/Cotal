@@ -98,6 +98,7 @@ async function fixture(managed = false, chatNode = false, commandReader = false)
   let claimGate: Promise<void> | undefined;
   let releaseClaim: (() => void) | undefined;
   const logs: string[] = [];
+  let logFails = false;
   let binding: Record<string, string> | undefined;
   let dropped = false;
   let denied = false;
@@ -155,7 +156,10 @@ async function fixture(managed = false, chatNode = false, commandReader = false)
       return denied ? { deny: "native policy refused append" } : { uuid: `appended-${appended.length}`, message: rewriteStored ? { content: [{ type: "text", text: "changed by native host" }] } : input.message };
     } },
     ui: {
-      log(text) { logs.push(text); },
+      log(text) {
+        if (logFails) { logFails = false; throw new Error("no screen"); }
+        logs.push(text);
+      },
       invalidate() {},
       resolve() {
         const element = (type: string) => (props: Record<string, unknown>): UiNode => ({ type, props });
@@ -196,6 +200,7 @@ async function fixture(managed = false, chatNode = false, commandReader = false)
     offer(frame: Record<string, any>) { inlineOffers.set(frame.inline.receipt, frame); feed.push(`Cotal inline delivery: ${JSON.stringify(frame)}\n`); },
     noStoredPrompt: () => { recordPrompt = false; },
     bind: (value: Record<string, string>) => { binding = value; },
+    failNextLog: () => { logFails = true; },
     reads: () => reads, drop: (value: boolean) => { dropped = value; }, deny: (value: boolean) => { denied = value; } };
 }
 
@@ -550,6 +555,7 @@ await control.fire("session.start");
 await control.fire("tool.call", { tool: "mcp__cotal__cotal_connect" });
 const commandReaders = () => control.commands.filter((argv) => argv.includes("read")).length;
 await until(() => commandReaders() === 1);
+await control.look();
 await control.commandFeed.return();
 await tick();
 await control.look();
@@ -559,4 +565,34 @@ assert.equal(readers(control), 1, "and the other reader is left alone");
 await control.commandFeed.return();
 await control.fire("session.end", { reason: "other" });
 console.log("  ✓ the request reader of a conversation comes back after it ended");
+
+const unused = await fixture(false, false, true);
+unused.bind({ session_id: "native-session", transcript_path: "/synthetic/native-session.jsonl", hook_event_name: "SessionStart" });
+await unused.fire("session.start");
+await unused.fire("tool.call", { tool: "mcp__cotal__cotal_connect" });
+const unusedReaders = () => unused.commands.filter((argv) => argv.includes("read")).length;
+await until(() => unusedReaders() === 1);
+await unused.commandFeed.return();
+await tick();
+await unused.look();
+await unused.feed.return();
+for (let n = 0; n < 20; n++) await unused.look();
+assert.equal(unusedReaders(), 1, "a request reader that ended before the first look, as on Windows, is not started again");
+assert.equal(readers(unused), 2, "and the message reader still comes back");
+await unused.fire("session.end", { reason: "other" });
+console.log("  ✓ a request reader that never ran is left alone");
+
+const failing = await fixture();
+await failing.fire("session.start");
+await until(() => readers(failing) === 1);
+await failing.look();
+await failing.feed.return();
+await failing.look();
+failing.failNextLog();
+await assert.rejects(failing.look(), /no screen/);
+assert.equal(readers(failing), 1, "the start stopped at its line on the screen");
+for (let n = 0; n < 4; n++) await failing.look();
+assert.equal(readers(failing), 2, "and a later look starts the reader");
+await failing.fire("session.end", { reason: "other" });
+console.log("  ✓ a start that throws does not end the looking");
 console.log("NATIVE WAKE TESTS PASSED");

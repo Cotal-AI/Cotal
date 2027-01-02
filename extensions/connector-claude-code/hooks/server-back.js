@@ -98,17 +98,21 @@ function again($, seat) {
   $.clock.after(LOOK_MS, () => { void look($, seat).catch(() => {}).finally(() => again($, seat)); });
 }
 
-function lookAgain($, due, reader) {
+// The next look is set first, so a start that throws does not end the looking.
+function lookAgain($, due, reader, ran) {
   $.clock.after(LOOK_MS, () => {
-    if (due(reader.up())) reader.start();
-    lookAgain($, due, reader);
+    const up = reader.up();
+    const seenUp = ran || up === true;
+    lookAgain($, due, reader, seenUp);
+    if (due(seenUp ? up : undefined)) reader.start();
   });
 }
 
 /** Start one of this plugin's readers again each time it ended, after the waits above. `reader` says
- *  whether it runs, `undefined` while nobody needs it, and how to start it. */
+ *  whether it runs, `undefined` while nobody needs it, and how to start it. One that no look has found
+ *  running is left alone: the command reader ends at once on Windows, which has no use for it. */
 export function keepReader($, reader) {
-  lookAgain($, tries(WAITS), reader);
+  lookAgain($, tries(WAITS), reader, false);
 }
 
 /** Watch this session's Cotal server and its reader, in a seat Cotal launched. `seat` gives the folder
