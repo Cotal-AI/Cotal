@@ -40,7 +40,7 @@
  */
 import type { BrowserContractSource } from "@cotal-ai/core/browser-validators-build";
 import { MANAGER_SET_LIMITS_COMMAND } from "@cotal-ai/core";
-import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace/manager-seat-limit";
+import { MAX_MANAGER_MAX_AGENTS, SEAT_CAP_UNLIMITED } from "@cotal-ai/workspace/manager-seat-limit";
 import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
 import { CHAT_RECEIVE_INPUT_SCHEMA, CHAT_RECEIVE_OUTPUT_SCHEMA, CHAT_SEND_INPUT_SCHEMA, CHAT_SEND_OUTPUT_SCHEMA } from "./session-transfer-contract.js";
@@ -919,12 +919,14 @@ interface CommandRow {
 }
 
 const MAX_AGENTS_SCHEMA = { type: "integer", minimum: 1, maximum: MAX_MANAGER_MAX_AGENTS } as const;
+const SEAT_CAP_SCHEMA = { oneOf: [{ type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, { const: SEAT_CAP_UNLIMITED }] } as const;
 const SET_LIMITS_INPUT = {
-  type: "object", additionalProperties: false, required: ["maxAgents"], properties: { maxAgents: MAX_AGENTS_SCHEMA },
+  type: "object", additionalProperties: false, minProperties: 1, maxProperties: 1,
+  properties: { maxAgents: MAX_AGENTS_SCHEMA, seatCap: SEAT_CAP_SCHEMA },
 } as const;
 const SET_LIMITS_OUTPUT = {
-  type: "object", additionalProperties: false, required: ["maxAgents", "occupied"],
-  properties: { maxAgents: MAX_AGENTS_SCHEMA, occupied: { type: "integer", minimum: 0 } },
+  type: "object", additionalProperties: false, required: ["maxAgents", "occupied", "seatCap"],
+  properties: { maxAgents: MAX_AGENTS_SCHEMA, occupied: { type: "integer", minimum: 0 }, seatCap: SEAT_CAP_SCHEMA },
 } as const;
 
 const ROWS: CommandRow[] = [
@@ -1287,9 +1289,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  82 = `agent-app-account` also takes an API key for an app, sealed by that person's own client.
  *
- *  83 = `ps` and `inspect` accept `recovery: true` for this boot's decision on visible agents. */
+ *  83 = `ps` and `inspect` accept `recovery: true` for this boot's decision on visible agents.
+ *
+ *  84 = `set-limits` also changes the per-owner seat cap and returns it. The input schema is closed, so an earlier
+ *  contract rejects the field. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 83, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 84, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

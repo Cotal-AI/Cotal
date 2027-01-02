@@ -7270,7 +7270,7 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "`nothing was launched; stop one of this owner's seats with \\`cotal stop --name <name>\\`, or ask the operator who runs that manager to restart it with a higher --seat-cap (it admits ${cap.cap} per owner)`",
+      "anchor": "`nothing was launched; stop one of this owner's seats with \\`cotal stop --name <name>\\`, or ask the operator who runs that manager to raise it with \\`cotal manager set --seat-cap <n>\\` (it admits ${cap.cap} per owner)`",
       "class": "non-render/control",
       "rationale": "Spawn seat-cap remedy: names the cap the manager admits per owner; the spawn reply is tainted only through the local `mesh` registry target used to release a held name; no peer presence is rendered."
     },

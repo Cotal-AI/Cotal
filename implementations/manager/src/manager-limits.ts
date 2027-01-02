@@ -1,5 +1,8 @@
 import { DEFAULT_SERVER, DEV_OWNER, EpEnvelopeError, isIssuedCaller, issuedSpawnerStanding, rejectionText, withIssuerSession, type EpServeContext } from "@cotal-ai/core";
-import { findMesh, isCommandFailure, readManagerMaxAgents, recordManagerMaxAgents, validManagerMaxAgents } from "@cotal-ai/workspace";
+import {
+  findMesh, isCommandFailure, readManagerMaxAgents, readManagerSeatCap, recordManagerMaxAgents, recordManagerSeatCap,
+  validManagerMaxAgents, validSeatCap, type LocalProcessContext,
+} from "@cotal-ai/workspace";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
@@ -25,17 +28,36 @@ export async function authorizeManagerLimitChange(config: Readonly<ManagerConfig
   throw new EpEnvelopeError("permission-denied", "only a Manager or space owner can set limits on the Manager's instance route", undefined, "not-executed");
 }
 
-export function setManagerLimits(config: Pick<ManagerConfig, "workspaceRoot" | "space" | "maxAgents" | "maxAgentsWarning" | "maxAgentsReady">, maxAgents: unknown, occupied: number) {
-  if (!validManagerMaxAgents(maxAgents)) throw new EpEnvelopeError("bad-request", "the Manager slot limit is outside the supported range", undefined, "not-executed");
+type LimitConfig = Pick<ManagerConfig, "workspaceRoot" | "space" | "maxAgents" | "maxAgentsWarning" | "maxAgentsReady" | "seatCap">;
+
+/** Save one limit, then apply it to new starts. A call changes one limit, so a failed save leaves no half of a change. */
+export function setManagerLimits(config: LimitConfig, { maxAgents, seatCap }: { maxAgents?: unknown; seatCap?: unknown }, occupied: number) {
+  if ((maxAgents === undefined) === (seatCap === undefined))
+    throw new EpEnvelopeError("bad-request", "name one limit to change, `maxAgents` or `seatCap`", undefined, "not-executed");
+  if (seatCap === undefined) {
+    if (!validManagerMaxAgents(maxAgents)) throw new EpEnvelopeError("bad-request", "the Manager slot limit is outside the supported range", undefined, "not-executed");
+    saveLimit(config, "Manager slot limit", maxAgents, readManagerMaxAgents, recordManagerMaxAgents);
+    config.maxAgents = maxAgents;
+    config.maxAgentsWarning = undefined;
+  } else {
+    if (!validSeatCap(seatCap)) throw new EpEnvelopeError("bad-request", "the seat cap is neither a positive whole number nor `unlimited`", undefined, "not-executed");
+    saveLimit(config, "seat cap", seatCap, readManagerSeatCap, recordManagerSeatCap);
+    config.seatCap = seatCap;
+  }
+  return { maxAgents: config.maxAgents, occupied, seatCap: config.seatCap };
+}
+
+/** Refuse over an unreadable record, and write only a new value. */
+function saveLimit<T>(
+  config: LimitConfig, what: string, value: T,
+  read: (context: LocalProcessContext) => T | undefined, record: (context: LocalProcessContext, value: T) => void,
+): void {
   if (config.maxAgentsReady?.() === false) throw new EpEnvelopeError("unavailable", "the Manager is still saving its startup settings", undefined, "not-executed");
   const context = { root: config.workspaceRoot, space: config.space };
   try {
-    if (readManagerMaxAgents(context) !== maxAgents) recordManagerMaxAgents(context, maxAgents);
+    if (read(context) !== value) record(context, value);
   } catch (error) {
     const code = isCommandFailure(error) && error.code === "SCHEMA_INVALID" ? "bad-request" : "unavailable";
-    throw new EpEnvelopeError(code, `the Manager slot limit was not changed: ${rejectionText(error)}`, undefined, "not-executed");
+    throw new EpEnvelopeError(code, `the ${what} was not changed: ${rejectionText(error)}`, undefined, "not-executed");
   }
-  config.maxAgents = maxAgents;
-  config.maxAgentsWarning = undefined;
-  return { maxAgents, occupied };
 }

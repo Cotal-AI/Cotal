@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 83. 61 commands.
+Cluster `ai.cotal.manager`, revision 84. 61 commands.
 
 | Command                                                   | Capability                   | Class     | Target modes |
 | --------------------------------------------------------- | ---------------------------- | --------- | ------------ |
@@ -7640,8 +7640,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.admin",
-  "inputDigest": "sha256:456e21853c87363b7b88c137f807c0e2af999990954011293011c1646ebe16f0",
-  "outputDigest": "sha256:409f482ae84a4bc8fa8d9aa1696e0410866d3945f66c4140b0853a219db12ff4"
+  "inputDigest": "sha256:028bba5f86ee7bb3060ce0937e16ed8bf5c31ba36162a9faef3b2c71fcaafeda",
+  "outputDigest": "sha256:8cb07b4b60f2ae901b237ba572ad27d3370e2103d732b9d6807415fda61d6702"
 }
 ```
 
@@ -7651,14 +7651,25 @@ Input schema:
 {
   "type": "object",
   "additionalProperties": false,
-  "required": [
-    "maxAgents"
-  ],
+  "minProperties": 1,
+  "maxProperties": 1,
   "properties": {
     "maxAgents": {
       "type": "integer",
       "minimum": 1,
       "maximum": 120
+    },
+    "seatCap": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        {
+          "const": "unlimited"
+        }
+      ]
     }
   }
 }
@@ -7672,7 +7683,8 @@ Output schema:
   "additionalProperties": false,
   "required": [
     "maxAgents",
-    "occupied"
+    "occupied",
+    "seatCap"
   ],
   "properties": {
     "maxAgents": {
@@ -7683,6 +7695,18 @@ Output schema:
     "occupied": {
       "type": "integer",
       "minimum": 0
+    },
+    "seatCap": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        {
+          "const": "unlimited"
+        }
+      ]
     }
   }
 }

@@ -1036,13 +1036,13 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     if (readManagerName(named) !== managerName && managerRecordState(named.space, named.root).state === "alive")
       throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `a manager already runs for space ${named.space}, and it keeps the name it started with`, { target: { root: named.root, space: named.space }, remedy: `run ${codeSpan(`${values.json ? "cotal" : displayCmd()} down`)} from ${codeSpan(shellWord(named.root))}, then retry the original startup command unchanged from its original folder` });
   }
-  // The manager records this cap once it serves. A running manager keeps the cap it started with.
+  // The manager records this cap once it serves. `manager set` changes the cap of a running one.
   const managerSeatCap = parseSeatCapFlag("--seat-cap", values["seat-cap"]);
   const managerMaxAgents = resolveUpMaxAgents(values["max-agents"], cotalRoot(), values.space ?? folderSpace(), noManager || Boolean(values.file));
   if (managerSeatCap !== undefined) {
     const capped = { root: cotalRoot(), space: values.space ?? folderSpace() };
     if ((readManagerSeatCap(capped) ?? DEFAULT_SEAT_CAP) !== managerSeatCap && managerRecordState(capped.space, capped.root).state === "alive")
-      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `a manager already runs for space ${capped.space}, and it keeps the seat cap it started with`, { target: { root: capped.root, space: capped.space }, remedy: `stop it with \`cotal down\`, then run \`cotal up --seat-cap ${seatCapText(managerSeatCap)}\`` });
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `a manager already runs for space ${capped.space}, and it keeps the seat cap it started with`, { target: { root: capped.root, space: capped.space }, remedy: `use \`cotal manager set --seat-cap ${seatCapText(managerSeatCap)}\` on an authenticated space, or stop it with \`cotal down\`, then run \`cotal up --seat-cap ${seatCapText(managerSeatCap)}\`` });
   }
 
   // THE TRANSPORT IS DECIDED HERE, ABOVE EVERY BRANCH, AND THIS POSITION IS THE FIX.

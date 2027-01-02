@@ -31,7 +31,7 @@ export interface ManagerConfig {
   /** The names whose agents this Manager starts by itself once the name is free, each with its owner. */
   waitingStarts?: ReadonlyMap<string, string | undefined>;
   readonly maxAgentsReady?: () => boolean;
-  /** The operator-set per-owner seat ceiling (see {@link ManagerOptions.seatCap}). */
+  /** The operator-set per-owner seat ceiling (see {@link ManagerOptions.seatCap}). A settings write publishes here once it is saved. */
   seatCap: SeatCap;
   /** The ONE secret store for every kind this manager touches (daemon-cred remint + agent kinds).
    *  See {@link ManagerOptions.secretStore}. */

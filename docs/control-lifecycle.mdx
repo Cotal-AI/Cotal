@@ -17,6 +17,11 @@ The Manager validates its saved slot limit, saves the new value and then applies
 admissions. A corrupt or unreadable record is refused and neither the record nor the running
 limit changes. A lower limit stops no running seat and does not change retained-seat recovery.
 
+From revision 84 the command also accepts `{seatCap}`, the live seats the Manager admits for one
+owner: a whole number from 1, or `"unlimited"`. One call carries one of the two limits, and the same
+callers may change it. The reply is `{maxAgents, occupied, seatCap}`. An earlier contract rejects the
+field.
+
 ## Inspecting a managed name [#inspecting-a-managed-name]
 
 Manager `inspect` keeps its successful response as the live managed-agent row. A live hit does
