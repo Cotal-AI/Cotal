@@ -30,6 +30,7 @@ import {
   listSpaceAccounts,
   canonicalRoot,
   findMesh,
+  forgetManagerMaxSessions,
   findPreparedSpace,
   homeCotalDir,
   getCurrent,
@@ -422,6 +423,8 @@ export async function serveReadyListener(l: {
   // Read the prior host and session limit before replacing the registry entry on resume.
   const attachHost = attachHostFor(space, l.host);
   const maxSessions = maxSessionsFor(space, l.maxSessions);
+  // A ceiling named now counts, also when an earlier manager changed it with `cotal manager set`.
+  if (l.maxSessions !== undefined) forgetManagerMaxSessions({ root: cotalRoot(), space });
   const serve = setup?.serve;
   try {
     recordOurMesh({

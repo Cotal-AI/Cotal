@@ -48,7 +48,7 @@ import {
 import {
   authDir, parseSeatCapFlag, readManagerSeatCap, recordManagerSeatCap, recordMesh, saveSpaceAuth,
   SEAT_CAP_UNLIMITED, isCommandFailure,
-  canonicalLocalProcessPath, DEFAULT_MANAGER_MAX_AGENTS, inspectManagerMaxAgents, MANAGER_MAX_AGENTS_RECORD, MANAGER_SEAT_CAP_RECORD, MAX_MANAGER_MAX_AGENTS, parseManagerMaxAgentsFlag, readManagerMaxAgents, recordManagerMaxAgents,
+  canonicalLocalProcessPath, DEFAULT_MANAGER_MAX_AGENTS, inspectManagerMaxAgents, MANAGER_MAX_AGENTS_RECORD, MANAGER_SEAT_CAP_RECORD, MAX_MANAGER_MAX_AGENTS, parseManagerMaxAgentsFlag, readManagerMaxAgents, readManagerMaxSessions, recordManagerMaxAgents,
   acquireMaintenanceLock, maintenanceResumeVersion, readMaintenanceResumeDocument, releaseMaintenanceLock, workspaceSecretStore, writeMaintenanceResumeDocument, type JsonValue,
 } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
@@ -292,6 +292,7 @@ async function exerciseLiveSeatCap(mgr: InstanceType<typeof Manager>, liveRoot: 
     mustHaveRun(r, "manager set");
     return { status: r.status, body: JSON.parse(r.stdout) as { result?: { seatCap?: unknown; maxAgents?: unknown }; error?: { code: string; message: string } }, out: r.out };
   };
+  const limits = (r: Awaited<ReturnType<typeof set>>) => r.body.result as { seatCap?: unknown; maxAgents?: unknown; maxSessions?: unknown } | undefined;
   const pids = () => LIVE.flatMap((name) => { const pid = M.agents.get(name)?.handle?.pid; return pid === undefined ? [] : [{ name, pid, start: processStartToken(pid) }]; });
   const same = (earlier: ReturnType<typeof pids>) => JSON.stringify(pids().slice(0, earlier.length)) === JSON.stringify(earlier);
   for (const name of LIVE.slice(0, CAP)) { const r = await spawnSeat(mgr, name); if (!r.ok) throw new Error(`live cap fixture: ${r.error}`); }
@@ -329,7 +330,10 @@ async function exerciseLiveSeatCap(mgr: InstanceType<typeof Manager>, liveRoot: 
   const open = await set("--seat-cap", "unlimited");
   const fourth = await spawnSeat(mgr, LIVE[3]!);
   check("unlimited lifts it again", open.status === 0 && open.body.result?.seatCap === SEAT_CAP_UNLIMITED && readManagerSeatCap(context) === SEAT_CAP_UNLIMITED && fourth.ok && same(three), { set: open.out, fourth });
-  for (const flags of [["--seat-cap", "0"], ["--seat-cap", "2", "--max-agents", "60"], []]) {
+  const sessions = await set("--max-sessions", "7");
+  check("the session ceiling changes through the same command, and leaves the two others alone", sessions.status === 0 && limits(sessions)?.maxSessions === 7 && limits(sessions)?.maxAgents === 49
+    && limits(sessions)?.seatCap === SEAT_CAP_UNLIMITED && JSON.stringify(readManagerMaxSessions(context)) === JSON.stringify({ maxSessions: 7, start: null }) && same(three), sessions.out);
+  for (const flags of [["--seat-cap", "0"], ["--max-sessions", "0"], ["--seat-cap", "2", "--max-agents", "60"], ["--max-sessions", "2", "--max-agents", "60"], []]) {
     const usage = await set(...flags);
     check(`manager set ${flags.join(" ") || "without a limit"} is a usage refusal`, usage.status !== 0 && usage.body.error?.code === "USAGE_INVALID" && readManagerSeatCap(context) === SEAT_CAP_UNLIMITED, usage.out);
   }

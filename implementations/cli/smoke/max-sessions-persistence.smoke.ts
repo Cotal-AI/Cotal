@@ -16,19 +16,22 @@
  *     the fix must not invent a chosen number;
  *   - re-recording an entry the way a repair/resume does keeps the field;
  *   - a live manager's supervise argv is the applied ceiling, so a refresh that asked for a
- *     different number must refuse rather than persist an unapplied setting.
+ *     different number must refuse rather than persist an unapplied setting;
+ *   - a ceiling changed on the running manager holds for each start that names none or the number its
+ *     start named, and ends with a start that names another one.
  *
  * The end-to-end wiring (argv + the live plane) is covered by session-cap + flag-inventory; this
  * pins the resolution rule the wiring depends on.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const home = mkdtempSync(join(tmpdir(), "cotal-max-sessions-"));
+mkdirSync(join(home, ".cotal"), { mode: 0o700 });
 process.env.COTAL_HOME = home; // sandbox the registry BEFORE the modules that read it load
 
-const { recordMesh, findMesh, parsePositiveIntegerFlag } = await import("@cotal-ai/workspace");
+const { recordMesh, findMesh, parsePositiveIntegerFlag, canonicalLocalProcessPath, forgetManagerMaxSessions, MANAGER_MAX_SESSIONS_RECORD, readManagerMaxSessions, recordManagerMaxSessions, startedMaxSessions } = await import("@cotal-ai/workspace");
 const { maxSessionsFor } = await import("../src/commands/up.js");
 const { liveManagerWouldApplyMaxSessions, maxSessionsFromSuperviseArgv } = await import("../src/lib/manager-proc.js");
 
@@ -76,9 +79,30 @@ try {
   check("absent --max-sessions on a live supervisor is the plane default, not a recorded 64", maxSessionsFromSuperviseArgv(liveBare) === undefined);
   check("a live supervisor argv reports the applied ceiling", maxSessionsFromSuperviseArgv(liveSized) === 3);
   check("equals-form argv reports the applied ceiling", maxSessionsFromSuperviseArgv(`${liveBare} --max-sessions=3`) === 3);
-  check("a matching refresh may proceed", liveManagerWouldApplyMaxSessions(liveSized, 3) === true);
-  check("a different requested ceiling on a live manager is unapplied", liveManagerWouldApplyMaxSessions(liveBare, 1) === false);
-  check("an unreadable command line cannot prove a match, so persist would guess", liveManagerWouldApplyMaxSessions(undefined, 1) === false);
+  const context = { root: home, space: "sized" };
+  check("a matching refresh may proceed", liveManagerWouldApplyMaxSessions(liveSized, 3, context) === true);
+  check("a different requested ceiling on a live manager is unapplied", liveManagerWouldApplyMaxSessions(liveBare, 1, context) === false);
+  check("an unreadable command line cannot prove a match, so persist would guess", liveManagerWouldApplyMaxSessions(undefined, 1, context) === false);
+
+  // A ceiling changed on the running manager. Its start line and the registration keep the number they had.
+  recordManagerMaxSessions(context, { maxSessions: 9, start: 3 });
+  check("the change round-trips", JSON.stringify(readManagerMaxSessions(context)) === JSON.stringify({ maxSessions: 9, start: 3 }));
+  check("a start that still names the earlier number, or none, serves the changed one", startedMaxSessions(context, 3) === 9 && startedMaxSessions(context, undefined) === 9);
+  check("a start that names another ceiling is served as it says", startedMaxSessions(context, 4) === 4);
+  check("another space of the same root is not touched", startedMaxSessions({ root: home, space: "defaulted" }, 3) === 3);
+  check("a refresh that names the changed ceiling may proceed, and the earlier one is refused",
+    liveManagerWouldApplyMaxSessions(liveSized, 9, context) && !liveManagerWouldApplyMaxSessions(liveSized, 3, context));
+  recordManagerMaxSessions(context, { maxSessions: 9, start: null });
+  check("a change over the default holds for a start without a ceiling", startedMaxSessions(context, undefined) === 9 && startedMaxSessions(context, 64) === 64 && liveManagerWouldApplyMaxSessions(liveBare, 9, context));
+  const path = canonicalLocalProcessPath(MANAGER_MAX_SESSIONS_RECORD, context);
+  for (const damaged of ["{broken", JSON.stringify({ version: 1, maxSessions: 0, start: null }), JSON.stringify({ version: 2, maxSessions: 9, start: null }), JSON.stringify({ version: 1, maxSessions: 9 })]) {
+    writeFileSync(path, damaged, { mode: 0o600 });
+    let named = false;
+    try { startedMaxSessions(context, undefined); } catch (e) { named = (e as Error).message.includes(path); }
+    check(`a damaged record is refused and named: ${damaged}`, named);
+  }
+  forgetManagerMaxSessions(context); forgetManagerMaxSessions(context);
+  check("forgetting it leaves the start's own ceiling, also when nothing is saved", startedMaxSessions(context, 3) === 3 && readManagerMaxSessions(context) === undefined);
 } finally {
   rmSync(home, { recursive: true, force: true });
 }

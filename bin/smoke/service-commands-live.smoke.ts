@@ -31,7 +31,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { readManagerMaxAgents, readManagerSeatCap, spaceKey } from "@cotal-ai/workspace";
+import { readManagerMaxAgents, readManagerMaxSessions, readManagerSeatCap, spaceKey } from "@cotal-ai/workspace";
 import { inOwnScope } from "../../implementations/cli/src/lib/service-scope.js";
 
 const WT = join(import.meta.dirname, "..", "..");
@@ -717,6 +717,8 @@ try {
     check("the controller control starts its broker and manager", controllerUp.status === 0, out(controllerUp));
     const hostLimit = () => readManagerMaxAgents({ root: controllerRoot, space: controllerSpace });
     check("the controller launcher records its explicit host limit", hostLimit() === 75);
+    const sessionLimit = readManagerMaxSessions({ root: controllerRoot, space: controllerSpace });
+    check("the manager records the session limit its start named", sessionLimit?.maxSessions === 3 && sessionLimit.start === 3, sessionLimit);
     const liveLimit = controller(["up", "--space", controllerSpace, "--max-agents", "80", "--json"]);
     check("changing the live controller's host limit refuses without a record change", liveLimit.status === 2
       && JSON.parse(liveLimit.stdout).error?.code === "LIFECYCLE_BLOCKED" && hostLimit() === 75, out(liveLimit));

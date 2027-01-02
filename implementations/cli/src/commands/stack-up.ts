@@ -28,6 +28,7 @@ import {
   mintDeliveryCreds,
   findMesh,
   findPreparedSpace,
+  forgetManagerMaxSessions,
   getCurrent,
   readCurrentSelection,
   getSpaceAuth,
@@ -48,6 +49,7 @@ import {
   rotateSystemCreds,
   SPACE_NAME_MAX,
   spaceNameTooLong,
+  startedMaxSessions,
   stackHomeRemedy,
   stackRunsUnderOtherHome,
   workspaceSecretStore,
@@ -835,6 +837,25 @@ async function awaitPreviousDeliveryLease(a: { root: string; space: string; serv
   if (waited === "rewritten") throw new CommandFailure("refused", "CONFLICT", "shard 0 of the delivery lease names this folder's previous delivery daemon and was written again while up waited for it to expire, so a live daemon holds it; no second daemon was started", { target: { root, space }, remedy: `find the process running delivery for space ${space} and stop it or keep it; \`cotal down\` does not reach a daemon this folder has no record of` });
 }
 
+/** Whether a running manager already serves the requested session ceiling. False when none was requested or
+ *  no manager runs, so the next start takes it. A running manager with another ceiling refuses. */
+function managerServesSessions({ space, maxSessions: requested }: StackUpRequest, root: string, definition: ReturnType<ReturnType<typeof serviceDefinitionStore>["read"]>, start: number | undefined, open: boolean): boolean {
+  if (requested === undefined) return false;
+  const saved = definition?.record.value.launch;
+  const running = serviceInstances(space, STACK_DEFINITION.manager).filter((row) => observeServiceProcess(row.record.value) === "running");
+  for (const row of running) {
+    const applied = row.record.value.definitionRevision === definition?.record.revision && saved?.type === "adapter" && saved.adapter === STACK_ADAPTER.manager && saved.options.root === root
+      ? startedMaxSessions({ root, space }, start) ?? 64
+      : undefined;
+    if (applied !== requested)
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the running manager ${applied === undefined ? "has no matching saved launch definition for its session ceiling" : `uses --max-sessions ${applied}`}, and a refresh does not change it; nothing was started or written`, {
+        target: { root, space, instanceId: row.name, maxSessions: applied ?? null, requestedMaxSessions: requested },
+        remedy: `${open ? "" : `use \`cotal manager set --max-sessions ${requested}\`, or `}stop the stack with \`cotal down --yes\`, then run \`cotal up --max-sessions ${requested}\``,
+      });
+  }
+  return running.length > 0;
+}
+
 /** Start the recorded stack and return its domain result without writing any receipt. */
 export async function startControllerStack(request: StackUpRequest, native: StackUpNative): Promise<StackUpResult> {
   const root = canonicalRoot(request.root), space = request.space;
@@ -938,18 +959,12 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
   const managerDefinition = serviceDefinitionStore(space).read(STACK_DEFINITION.manager);
   const savedManager = managerDefinition?.record.value.launch;
   const savedSessions = savedManager?.type === "adapter" && savedManager.options.root === root ? savedManager.options["max-sessions"] : undefined;
-  const maxSessions = request.maxSessions ?? (typeof savedSessions === "number" ? savedSessions : undefined);
-  if (request.maxSessions !== undefined) {
-    for (const row of serviceInstances(space, STACK_DEFINITION.manager).filter((row) => observeServiceProcess(row.record.value) === "running")) {
-      const applied = row.record.value.definitionRevision === managerDefinition?.record.revision && savedManager?.type === "adapter" && savedManager.adapter === STACK_ADAPTER.manager && savedManager.options.root === root
-        ? typeof savedSessions === "number" ? savedSessions : 64
-        : undefined;
-      if (applied !== request.maxSessions)
-        throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the running manager ${applied === undefined ? "has no matching saved launch definition for its session ceiling" : `uses --max-sessions ${applied}`} and cannot change it at runtime; nothing was started or written`, {
-          target: { root, space, instanceId: row.name, maxSessions: applied ?? null, requestedMaxSessions: request.maxSessions },
-          remedy: `stop the stack with \`cotal down --yes\`, then run \`cotal up --max-sessions ${request.maxSessions}\``,
-        });
-    }
+  const startSessions = typeof savedSessions === "number" ? savedSessions : undefined;
+  let maxSessions = request.maxSessions ?? startSessions, newSessions = request.maxSessions !== undefined;
+  if (managerServesSessions(request, root, managerDefinition, startSessions, previous?.journal.mode === "open")) {
+    // A ceiling changed on the running manager stays beside its definition.
+    newSessions = false;
+    if (maxSessions !== (startSessions ?? 64)) maxSessions = startSessions;
   }
   let serve = controllerServe(root, space, request.serve), servesByDefault = (request.serve ?? findMesh(space)?.serve ?? readServeChoice({ root, space })) === undefined;
   // The mode is pinned by the first whole-stack up. A conflicting explicit request refuses here,
@@ -1333,6 +1348,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
         options.launch = launch.path;
         options["launch-sha256"] = launch.sha256;
       }
+      if (newSessions) forgetManagerMaxSessions({ root, space });
       const manager = ensureDefinition(space, "manager", adapterDefinition(space, STACK_ADAPTER.manager, options, 60000), root, replace("manager"));
       await withManagerName({ root, space }, request.managerName, () => start("manager", manager));
     }

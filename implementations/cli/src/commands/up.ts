@@ -33,7 +33,7 @@ import {
   readManagerName,
   readManagerSeatCap, DEFAULT_SEAT_CAP, recordServeChoice,
   parseSeatCapFlag,
-  seatCapText, managerMaxAgentsFlag,
+  seatCapText, managerMaxAgentsFlag, forgetManagerMaxSessions,
   CommandFailure,
   codeSpan,
   failureEnvelope,
@@ -1042,7 +1042,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   if (managerSeatCap !== undefined) {
     const capped = { root: cotalRoot(), space: values.space ?? folderSpace() };
     if ((readManagerSeatCap(capped) ?? DEFAULT_SEAT_CAP) !== managerSeatCap && managerRecordState(capped.space, capped.root).state === "alive")
-      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `a manager already runs for space ${capped.space}, and it keeps the seat cap it started with`, { target: { root: capped.root, space: capped.space }, remedy: `use \`cotal manager set --seat-cap ${seatCapText(managerSeatCap)}\` on an authenticated space, or stop it with \`cotal down\`, then run \`cotal up --seat-cap ${seatCapText(managerSeatCap)}\`` });
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `a manager already runs for space ${capped.space}, and \`cotal up\` does not change its seat cap`, { target: { root: capped.root, space: capped.space }, remedy: `use \`cotal manager set --seat-cap ${seatCapText(managerSeatCap)}\` on an authenticated space, or stop it with \`cotal down\`, then run \`cotal up --seat-cap ${seatCapText(managerSeatCap)}\`` });
   }
 
   // THE TRANSPORT IS DECIDED HERE, ABOVE EVERY BRANCH, AND THIS POSITION IS THE FIX.
@@ -1534,20 +1534,18 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         );
         exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its store directory");
       }
-      // `--max-sessions` is fixed when the manager starts. A refresh reuses a live manager as-is
-      // (`ensureManager` returns immediately), then used to persist the requested ceiling anyway.
-      // That printed `✓ already running` over an unchanged plane and left MeshEntry lying about it.
-      // Refuse rather than warn: the flag either applies or the command fails. Matching the live
-      // argv is a no-op and may proceed. An unreadable command line cannot prove a match.
+      // A refresh reuses a live manager as it is, and `cotal manager set` changes its ceiling. So the flag
+      // either names the ceiling in force or the command fails: recording another one would leave MeshEntry
+      // lying about the plane. An unreadable command line cannot prove a match.
       if (maxSessions !== undefined) {
         const live = managerRecordState(held.space);
-        if (live.state === "alive" && !liveManagerWouldApplyMaxSessions(live.command, maxSessions)) {
+        if (live.state === "alive" && !liveManagerWouldApplyMaxSessions(live.command, maxSessions, { root, space: held.space })) {
           console.error(
             c.red(
-              `✗ mesh "${held.space}" is already running at ${server} - a running manager can't change --max-sessions (it is fixed at start); \`cotal down\` it first, then \`cotal up --max-sessions ${maxSessions}\``,
+              `✗ mesh "${held.space}" is already running at ${server} with another --max-sessions; ${held.mode === "open" ? "" : `\`cotal manager set --max-sessions ${maxSessions}\` changes it on the running manager, or `}\`cotal down\` it first, then \`cotal up --max-sessions ${maxSessions}\``,
             ),
           );
-          exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running manager cannot change its session limit");
+          exitRecorded("refused", "LIFECYCLE_BLOCKED", "the running manager keeps its session limit");
         }
       }
       // A running delivery daemon keeps the endpoints it was launched with, so it can neither add nor drop one here.
@@ -1715,6 +1713,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       // `wantTls` above is this branch's transport decision — the registry record reconciled
       // against the live listener's INFO (a disagreement already exited). It is what the daemon
       // must be launched with; #836 was this call dropping it.
+      if (maxSessions !== undefined && managerRecordState(held.space).state !== "alive") forgetManagerMaxSessions({ root, space: held.space });
       const controlPlane = await startDeliveryWithBroker(held.space, server, wantTls, {
         open: held.mode === "open",
         runtime: values.runtime,

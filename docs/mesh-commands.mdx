@@ -7640,8 +7640,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.admin",
-  "inputDigest": "sha256:028bba5f86ee7bb3060ce0937e16ed8bf5c31ba36162a9faef3b2c71fcaafeda",
-  "outputDigest": "sha256:8cb07b4b60f2ae901b237ba572ad27d3370e2103d732b9d6807415fda61d6702"
+  "inputDigest": "sha256:09fc586806eb09c6e35ecaeba5d0e2cab4810d3c772fc36758fd651c85d40eae",
+  "outputDigest": "sha256:0bcef0877fe612197c6ff8029146e75835002a1b374560d925cb19e280905bfa"
 }
 ```
 
@@ -7670,6 +7670,11 @@ Input schema:
           "const": "unlimited"
         }
       ]
+    },
+    "maxSessions": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
     }
   }
 }
@@ -7684,7 +7689,8 @@ Output schema:
   "required": [
     "maxAgents",
     "occupied",
-    "seatCap"
+    "seatCap",
+    "maxSessions"
   ],
   "properties": {
     "maxAgents": {
@@ -7707,6 +7713,11 @@ Output schema:
           "const": "unlimited"
         }
       ]
+    },
+    "maxSessions": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
     }
   }
 }

@@ -531,8 +531,8 @@ current boot continues to block the replacement.
 Run `cotal manager set --max-agents <n>` to save a new slot limit on a running Manager in an
 authenticated space. The value is a whole number from 1 to 120. Run
 `cotal manager set --seat-cap <n|unlimited>` to save how many live seats the Manager admits for one
-owner. Each run changes one limit. Use `--space <space>` to select
-the space and `--instance <id>` to select one full Manager instance ID. Without an instance pin,
+owner, and `cotal manager set --max-sessions <n>` to save how many terminals can be open at a time.
+Each run changes one limit. Use `--space <space>` to select the space and `--instance <id>` to select one full Manager instance ID. Without an instance pin,
 the command selects the Manager recorded in the root or the single Manager selected by your
 user-auth grant. Only the space owner for a local Manager or the hosted Manager's owner with
 administrative authority can change a limit.
@@ -541,8 +541,12 @@ The new value applies to the next spawn and persists across a restart. Lowering 
 running seats in place. New spawns are refused while the Manager's occupied slots meet or exceed
 the slot limit. An owner at or above the seat cap starts no new seat until one of theirs stops. A
 corrupt or unreadable setting is refused without changing the saved or running value. A Manager
-from an older release refuses `--seat-cap` and names the update as the next step. This command does
-not change `--max-sessions`.
+from an older release refuses `--seat-cap` and `--max-sessions` and names the update as the next step.
+
+Lowering `--max-sessions` closes no open terminal. The next one is refused until enough of them have
+closed. The Manager saves the new number in its root, and it holds across restarts until a start names
+another one: `cotal up --max-sessions <n>` after `cotal down`, or a changed `max-sessions` in a saved
+Manager service.
 
 ```bash
 cotal manager start [--runtime <name>] [--roster <file>] [--name <name>] [--launch <file> --launch-sha256 <digest>] [--idle-exit <seconds>] [--foreground] [--dry-run] [--space <s>]
@@ -555,7 +559,7 @@ cotal manager install [--dry-run] [--space <s>]
 cotal manager uninstall [--yes|--dry-run] [--space <s>]
 cotal manager reconcile ...
 cotal manager seats [--drain]
-cotal manager set --max-agents <n>|--seat-cap <n|unlimited> [--space <s>] [--instance <id>] [--json|--plain]
+cotal manager set --max-agents <n>|--seat-cap <n|unlimited>|--max-sessions <n> [--space <s>] [--instance <id>] [--json|--plain]
 ```
 
 The manager starts and keeps your agents running. `cotal up` starts one with the rest of the stack;

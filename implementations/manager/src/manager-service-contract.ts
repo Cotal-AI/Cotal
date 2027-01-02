@@ -920,13 +920,14 @@ interface CommandRow {
 
 const MAX_AGENTS_SCHEMA = { type: "integer", minimum: 1, maximum: MAX_MANAGER_MAX_AGENTS } as const;
 const SEAT_CAP_SCHEMA = { oneOf: [{ type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, { const: SEAT_CAP_UNLIMITED }] } as const;
+const MAX_SESSIONS_SCHEMA = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER } as const;
 const SET_LIMITS_INPUT = {
   type: "object", additionalProperties: false, minProperties: 1, maxProperties: 1,
-  properties: { maxAgents: MAX_AGENTS_SCHEMA, seatCap: SEAT_CAP_SCHEMA },
+  properties: { maxAgents: MAX_AGENTS_SCHEMA, seatCap: SEAT_CAP_SCHEMA, maxSessions: MAX_SESSIONS_SCHEMA },
 } as const;
 const SET_LIMITS_OUTPUT = {
-  type: "object", additionalProperties: false, required: ["maxAgents", "occupied", "seatCap"],
-  properties: { maxAgents: MAX_AGENTS_SCHEMA, occupied: { type: "integer", minimum: 0 }, seatCap: SEAT_CAP_SCHEMA },
+  type: "object", additionalProperties: false, required: ["maxAgents", "occupied", "seatCap", "maxSessions"],
+  properties: { maxAgents: MAX_AGENTS_SCHEMA, occupied: { type: "integer", minimum: 0 }, seatCap: SEAT_CAP_SCHEMA, maxSessions: MAX_SESSIONS_SCHEMA },
 } as const;
 
 const ROWS: CommandRow[] = [
@@ -1291,8 +1292,8 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  83 = `ps` and `inspect` accept `recovery: true` for this boot's decision on visible agents.
  *
- *  84 = `set-limits` also changes the per-owner seat cap and returns it. The input schema is closed, so an earlier
- *  contract rejects the field. */
+ *  84 = `set-limits` also changes the per-owner seat cap and the session ceiling, and returns both. The input schema
+ *  is closed, so an earlier contract rejects the fields. */
 export function managerClusterDocument(): ClusterDocument {
   return buildClusterDocument(MANAGER_CLUSTER_URN, 84, ROWS);
 }

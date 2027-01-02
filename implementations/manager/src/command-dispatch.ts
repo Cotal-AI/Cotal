@@ -186,7 +186,7 @@ export class CommandDispatch {
   private readonly skills: ManagerSkills;
   private readonly agentApps: ManagerAgentApps;
 
-  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning" | "seatCap">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {
+  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning" | "seatCap" | "maxSessions">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {
     this.skills = new ManagerSkills(config, deps.localSkillExecution, deps.findManagedByTarget, (id, uid) => deps.lifecycleMembershipRefusal(id, uid) !== undefined);
     this.agentApps = new ManagerAgentApps(config, deps.localSkillExecution);
   }
