@@ -1,13 +1,15 @@
 // The inbox item shapes, limits and small pure helpers the AgentInbox class works with, moved verbatim
 // from agent-inbox.ts. agent-inbox.ts re-exports the ones other modules import, so their paths are unchanged.
 import { createHash } from "node:crypto";
-import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, PLUGIN_MENTION_POINTER_KEY, PLUGIN_CHANNEL_ROOT, classifyChannel, isConcreteChannel, type CotalMessage, type Delivery, type PluginMentionPointer } from "@cotal-ai/core";
+import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, PLUGIN_MENTION_POINTER_KEY, PLUGIN_CHANNEL_ROOT, classifyChannel, isConcreteChannel, type AttentionMode, type CotalMessage, type Delivery, type PluginMentionPointer } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 import type { LogicPort, ReceiptResult } from "./agent-port.js";
 
 /** A short reconnect or modest sender-clock skew must not turn a current request into history. */
 export const CHANNEL_CATCHUP_AGE_MS = 5 * 60_000;
 
+/** Internal launch observation. It can only withhold automatic delivery, never grant access. */
+export const recoveredInbox = Symbol("recoveredInbox");
 
 /** The endpoint and host operations the inbox reads when each call runs. */
 export interface AgentInboxDeps {
@@ -54,6 +56,9 @@ export interface InboxItem {
   mentionsMe: boolean;
   /** True iff this is backfilled history (a "catching up" block on join), not a live message. */
   historical: boolean;
+  /** Set on an old channel post: it carries {@link MessageMeta.backlog} and is `historical`. So the sender's own time can keep a stored
+   *  post current, and it can't make one old. */
+  backlog?: true;
   text: string;
   /** Text parts only when the full rendering also contains structured parts or artifact handles. */
   previewText?: string;
@@ -69,14 +74,24 @@ export interface InboxItem {
   /** The broker's count on the first copy of this message this session received, 1 for a live copy.
    *  Above 1, an earlier reader, or this session before a restart, may have shown it. */
   firstDeliveryCount?: number;
+  /** The previous run received this message but its disposition is unknown. Explicit reads only. */
+  possibleRepeat?: true;
   /** The broker's count on the copy this session first handed to its host, 0 for a live copy. Below
    *  {@link deliveryCount}, that handoff was never confirmed and the broker delivered it again. */
   handedOverAt?: number;
+  /** A peek showed this message in full, so the agent knows it although nothing cleared it. */
+  peeked?: true;
   /** Set on a DM from the space's delivery daemon about one of this session's own role requests
    *  (`anycast`, SPEC §8.1) or about a channel post whose mention the daemon could not deliver
    *  (`mention`, SPEC §8): its sender was checked against the delivery lease holder. A notice asks
    *  for no reply and answers no question. */
   notice?: DeliveryNotice;
+}
+
+/** Whether attention permits an automatic item to wake the conversation. */
+export function wakesForAttention(item: InboxItem, attention: AttentionMode, skip?: (item: InboxItem) => boolean): boolean {
+  if (item.possibleRepeat || (item.kind === "channel" && item.historical) || skip?.(item)) return false;
+  return item.kind !== "channel" || item.mentionsMe || attention === "open";
 }
 
 /** A bounded, non-consuming view of the currently buffered inbox for presentation-only surfaces. */
@@ -132,6 +147,8 @@ export interface Pending {
   /** A take was recorded for it once, so a host may have shown it. Only such an entry is acked from
    *  the held set by an exact drain. */
   takenOnce?: boolean;
+  /** Whether the turn that carries this role request still runs. Set while a turn does ({@link AgentInbox.carryRequests}). */
+  holds?: () => boolean;
   /** How many reads are waiting on its take in {@link AgentInbox.takeChosen}. Such a read shows the
    *  request itself, so its admission is announced as an arrival only when no read waits. */
   awaited?: number;
@@ -186,8 +203,9 @@ export function afterRecallMark(a: RecallMark, b: RecallMark): boolean {
   return a.ts !== b.ts ? a.ts > b.ts : a.id > b.id;
 }
 
-/** How many pending messages one session buffers before the overflow valve in
- *  {@link AgentInbox.buffer} evicts. Exported so the overflow smokes read the bound they exercise. */
+/** How many pending messages one session buffers, besides the held ones, before the overflow valve in
+ *  {@link AgentInbox.buffer} evicts. Both together stay within {@link MAX_IN_FLIGHT}. Exported so the
+ *  overflow smokes read the bound they exercise. */
 export const MAX_INBOX = 200;
 /** How long {@link AgentInbox.takeChosen} waits for the delivery daemon before it lets a caller show
  *  what is already taken. A take not decided by then stays held for a later read. */
@@ -271,4 +289,14 @@ export function handOver(item: InboxItem): void {
  *  copies of one message, and redelivery after handle) is untouched. */
 export function ingestDedupKey(id: string): string | undefined {
   return id === "" ? undefined : id;
+}
+
+/** The oldest automatic delivery still waiting for a turn. Only a live turn can answer for a role request. */
+export function oldestAutomatic(inbox: readonly Pending[]): Pending | undefined {
+  let head: Pending | undefined;
+  for (const pending of inbox) {
+    if (pending.pullOnly || pending.holds?.()) continue;
+    if (head === undefined || pending.receivedAt < head.receivedAt) head = pending;
+  }
+  return head;
 }

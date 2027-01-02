@@ -3,6 +3,7 @@
  * reads before any seat exists.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { piCommand } from "./pi-install.js";
 
 /** pi's answer to one RPC command (docs/rpc-commands.md in the pi install). */
 export interface PiRpcResponse {
@@ -32,7 +33,8 @@ export type PiRpcAnswer<T> = { reply: T } | { failed: string };
 /** Starts pi, runs `use` against it and stops pi. Once pi fails, an unanswered ask never settles and
  *  the failure is the answer. */
 export async function askPi<T>(o: PiRpcAsk, use: (ask: PiAsk) => Promise<T>): Promise<PiRpcAnswer<T>> {
-  const child = spawn(o.bin, ["--mode", "rpc", ...o.args], { cwd: o.cwd, env: o.env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  const pi = piCommand(o.bin, o.env);
+  const child = spawn(pi.command, [...pi.args, "--mode", "rpc", ...o.args], { cwd: o.cwd, env: pi.env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   try {
     return await new Promise<PiRpcAnswer<T>>((resolve, reject) => {
       const done = (answer: PiRpcAnswer<T>): void => {

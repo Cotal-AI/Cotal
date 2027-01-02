@@ -28,7 +28,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { accountRevocations, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity } from "@cotal-ai/core";
@@ -44,13 +44,13 @@ const configDir = join(home, "xdg");
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
 const env: NodeJS.ProcessEnv = { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" };
-const { codeSpan, getSpaceAuth, recordSingleUseKey, shellPath, workspaceSecretStore } = await import("@cotal-ai/workspace");
+const { authDir, codeSpan, getSpaceAuth, recordSingleUseKey, shellPath, spaceSegment, workspaceSecretStore } = await import("@cotal-ai/workspace");
 
 const { check, finish } = createSuite();
 const anchors = new Map<string, SmokeSandboxAnchor>();
 const roots: string[] = [];
 
-type Envelope = { outcome: string; error?: { code: string; message: string; remedy?: string }; result?: Record<string, unknown> };
+type Envelope = { outcome: string; error?: { code: string; message: string; remedy?: string }; result?: Record<string, unknown>; warnings?: { code: string; message: string }[] };
 type Run = { status: number | null; signal: NodeJS.Signals | null; spawnError: string | null; stdout: string; stderr: string; env?: Envelope };
 const cli = (cwd: string, ...args: string[]): Run => {
   const options = { cwd, env, encoding: "utf8" as const, timeout: 180_000 };
@@ -106,6 +106,8 @@ try {
   const mintLabel = cli(root, "auth", "mint", "standing", "--allow-subscribe", "general", "--allow-publish", "general", "--json");
   const labelFile = String(mintLabel.env?.result?.output ?? ""), labelKey = String(mintLabel.env?.result?.identity ?? "");
   check("auth mint writes a label's standing credential", mintLabel.status === 0 && existsSync(labelFile) && /^U[A-Z2-7]{55}$/.test(labelKey), shown(mintLabel));
+  const blockedFile = join(creds, "history-blocked.creds");
+  const blockedMint = cli(root, "auth", "mint", "history_blocked", "--out", blockedFile, "--json");
 
   // 1. A running stack refuses, naming the route, and changes nothing.
   {
@@ -175,6 +177,30 @@ try {
     check("  and none of them changes the account record", accountDigest(root) === unchanged);
     const labelRevoked = cli(root, "auth", "revoke-credential", labelFile, "--yes", "--json");
     check("the label's standing file is revoked by its path", labelRevoked.status === 0 && labelRevoked.env?.result?.publicKey === labelKey, shown(labelRevoked));
+
+    const history = join(authDir(root), spaceSegment(space), "account-history.json");
+    const blockedKey = blockedMint.env?.result?.identity;
+    const name = "auth revoke-credential saves the revocation and warns once when account-history.json is a directory";
+    try {
+      renameSync(history, `${history}.kept`);
+      let blocked: Run;
+      try {
+        mkdirSync(history, { mode: 0o700 });
+        blocked = cli(root, "auth", "revoke-credential", blockedFile, "--yes", "--json");
+      } finally {
+        rmSync(history, { recursive: true, force: true });
+        renameSync(`${history}.kept`, history);
+      }
+      const saved = await getSpaceAuth(workspaceSecretStore(root), space);
+      const warnings = blocked.env?.warnings?.filter((warning) => warning.code === "ACCOUNT_HISTORY_NOT_RECORDED") ?? [];
+      check(name, blockedMint.status === 0 && typeof blockedKey === "string" && blocked.status === 0 && blocked.env?.outcome === "ok" &&
+        blocked.env.result?.publicKey === blockedKey && typeof blocked.env.result.revokedAt === "number" && saved !== undefined &&
+        accountRevocations(saved.account.jwt)[blockedKey] === blocked.env.result.revokedAt && warnings.length === 1 &&
+        warnings[0]?.message.includes("full backups taken before this revocation will not restore") === true,
+        { mintExit: blockedMint.status, revokeExit: blocked.status, warnings: warnings.length });
+    } catch {
+      check(name, false, "the fixture could not complete");
+    }
   }
 
   // 3. The next up loads it: the one credential is refused, the rest and the store stay.

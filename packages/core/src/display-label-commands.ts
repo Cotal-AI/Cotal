@@ -1,5 +1,5 @@
 export const TAGS_CAPABILITY = "tags";
-export const DISPLAY_LABEL_COMMANDS = Object.freeze({ add: "label-add", remove: "label-remove", set: "label-set", list: "label-list" } as const);
+export const DISPLAY_LABEL_COMMANDS = Object.freeze({ add: "label-add", remove: "label-remove", set: "label-set", claim: "label-claim", list: "label-list" } as const);
 export const DISPLAY_LABEL_LIST_MANY = "label-list-many";
 export const DISPLAY_LABEL_PURGE = "label-purge";
 export const DISPLAY_LABEL_PURGE_SCOPE = "admin";

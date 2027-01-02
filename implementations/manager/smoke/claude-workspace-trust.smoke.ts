@@ -95,12 +95,25 @@ const UNKNOWN_DIALOGS: [string, string][] = [
 const CLAUDE_THEME = CLEAR + " Let's get started.\r\n\r\n Choose the text style that looks best with your terminal\r\n To change this later, run /theme\r\n\r\n     Auto (match terminal)\r\n ❯ ✔ Dark mode\r\n     Light mode\r\n\r\n  Syntax theme: Monokai Extended (ctrl+t to disable)";
 const CLAUDE_LOGIN = CLEAR + " Claude Code can be used with your Claude subscription or billed based on API usage through your Console account.\r\n\r\n Select login method:\r\n\r\n ❯ 1. Claude account with subscription · Pro, Max, Team, or Enterprise\r\n   2. Anthropic Console account · API usage billing";
 const CLAUDE_BYPASS = CLEAR + "  WARNING: Claude Code running in Bypass Permissions mode\r\n\r\n  In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.\r\n\r\n  ❯ No, exit\r\n    Yes, I accept\r\n\r\n  Enter to confirm · Esc to cancel";
+// Claude 2.1.358 as it first paints its questions about one MCP server that the folder's .mcp.json declares, about three of them, and about
+// an extra folder. Captured at 120 and at 80 columns.
+const FOLDER_QUESTIONS: [string, string, string, string, string][] = [
+  ["the question about one MCP server of the folder", "mcp-one", "❯ Continue without using this MCP server\nenter to confirm · esc to reject", "New MCP server found in this project: alpha", "whether to use an MCP server"],
+  ["the question about several MCP servers of the folder", "mcp-several", "Enable selected\nspace to select · esc to reject all", "3 new MCP servers found in this project", "which MCP servers to use"],
+  ["the question about an extra folder", "add-dir", "Yes, add it\nenter to confirm · esc to exit", "Adding a new directory:", "the extra folder it was launched with"],
+];
+// The rows of Claude 2.1.356's one-time question about compaction, as the startup error of a managed seat quoted them.
+const CLAUDE_COMPACTION = CLEAR + ["Auto will now compact near 400k tokens instead of 1M. Quality should stay the same for most tasks at lower usage and",
+  "cost, especially on long sessions. You can change your model's compaction threshold at any time with /autocompact.", "", "❯ Apply (all models)", "  Apply (Opus 5 only)", "  Keep 500k", "",
+  "enter to confirm · esc to close"].join("\r\n");
 // Each with the prompt a launch declares for it and words of the reason it must name.
 const BLOCKER_SCREENS: [string, string, string, string][] = [
   ["the first-run text style picker", CLAUDE_THEME, "Choose the text style that looks best with your terminal", "first-run setup"],
   ["the login method choice", CLAUDE_LOGIN, "Select login method:", "is not logged in"],
   ["the Bypass Permissions warning", CLAUDE_BYPASS, "WARNING: Claude Code running in Bypass Permissions mode", "accept Bypass Permissions mode"],
   ["the Auto preference", CLEAR + "Make auto mode your default permission mode", "Make auto mode your default permission mode", "make Auto your personal default"],
+  ...FOLDER_QUESTIONS.map(([what, name, prompt, , words]): [string, string, string, string] => [`real Claude 2.1.358, ${what}`, fixture(`claude-2.1.358-${name}-120.bin`), prompt, words]),
+  ["the question about compaction", CLAUDE_COMPACTION, "❯ Apply (all models)", "how early to compact"],
   ["the real Claude 2.1.358 repository trust dialog", CLAUDE_TRUST_REPOSITORY, "Yes, I trust this repository\nenter to confirm · esc to cancel", "trust the whole repository"],
   ["the real Claude 2.1.358 home repository trust dialog", CLAUDE_TRUST_HOME_REPOSITORY, "Yes, I trust this repository and my home folder\nenter to confirm · esc to cancel", "also their home folder"],
   ["the every-worktree trust dialog", CLAUDE_TRUST_WORKTREES, "Trust every worktree listed in this folder, now or later?", "trust every worktree"],
@@ -304,6 +317,23 @@ async function choiceCells(final: string, replies: readonly StartupReply[], read
         assert.equal(sequence.blocked, undefined, "a cleared blocker is no longer named");
       });
     }
+    for (const [what, name, prompt, title] of FOLDER_QUESTIONS) {
+      await cell(`${impl}: ${what} is named in a pane of 80 columns too`, async () => {
+        const screen = new Screen(80);
+        await screen.write(fixture(`claude-2.1.358-${name}-80.bin`));
+        assert.ok(screen.read().split("\n").some((line) => line.trim() === title), "the captured question is on screen");
+        const sequence = new Sequence(final, replies, ready, blockers);
+        for (let i = 0; i < 6; i++) assert.equal(sequence.observe(screen.read()), undefined);
+        assert.equal(sequence.blocked, blockers.find((blocker) => blocker.prompt === prompt)?.reason ?? assert.fail(`no blocker declared for ${prompt}`));
+      });
+      await cell(`${impl}: the title of ${what} in a conversation does not hold up the input screen`, async () => {
+        const screen = new Screen();
+        await screen.write(`${CLAUDE_READY}\x1b[2;1H\x1b[2K  ${title}`);
+        const sequence = new Sequence(final, replies, ready, blockers);
+        assert.equal(sequence.observe(screen.read()), undefined);
+        assert.deepEqual(sequence.observe(screen.read()), { done: true });
+      });
+    }
     await cell(`${impl}: real Claude 2.1.232 trust dialog, then the 2.1.301 ready screen, gets one Enter and completes`, async () => {
       const screen = new Screen();
       // A ready text in the workspace path does not pre-empt the trust dialog.
@@ -336,7 +366,7 @@ async function choiceCells(final: string, replies: readonly StartupReply[], read
       assert.throws(() => new Sequence(final, replies, ready, [{ prompt: " \x1b[0m ", reason: "reason" }]));
       assert.throws(() => new Sequence(final, replies, ready, [{ prompt: "screen", reason: " " }]));
       assert.throws(() => new Sequence(final, replies, ready, [{ prompt: "screen" } as StartupBlocker]));
-      assert.throws(() => new Sequence(final, replies, ready, Array(9).fill({ prompt: "screen", reason: "reason" })));
+      assert.throws(() => new Sequence(final, replies, ready, Array(17).fill({ prompt: "screen", reason: "reason" })));
     });
   }
 
@@ -408,7 +438,7 @@ async function choiceCells(final: string, replies: readonly StartupReply[], read
       assert.deepEqual(failures, []);
     });
   }
-  await Promise.all([BLOCKER_SCREENS[2]!, BLOCKER_SCREENS[4]!].map(([what, bytes, , words]) => cell(`seat gate and core watch: ${what} left on screen gets no key and fails at the bound naming it`, async () => {
+  await Promise.all([BLOCKER_SCREENS[2]!, BLOCKER_SCREENS[8]!].map(([what, bytes, , words]) => cell(`seat gate and core watch: ${what} left on screen gets no key and fails at the bound naming it`, async () => {
     const reason = blockers.find((blocker) => blocker.reason.includes(words))?.reason ?? assert.fail(`no blocker names ${words}`);
     const runs = [seatGate, coreWatch].map(async (arm) => {
       const failures: string[] = [];
@@ -624,7 +654,7 @@ try {
     assert.deepEqual(spec.confirmReady, ["(shift+tab to cycle)", "? for shortcuts", "manual mode on"]);
     assert.deepEqual(foreground.confirmReady, spec.confirmReady, "a launch with no workspace also ends its watch on the input screen");
   });
-  await cell("every Claude launch declares the first-run screens Cotal never answers", () => {
+  await cell("every Claude launch declares the screens Cotal never answers", () => {
     assert.deepEqual(spec.confirmBlockers?.map((blocker) => blocker.prompt), BLOCKER_SCREENS.map(([, , prompt]) => prompt));
     assert.deepEqual(foreground.confirmBlockers, spec.confirmBlockers, "a launch with no workspace declares them too");
   });

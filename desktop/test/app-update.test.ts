@@ -1,41 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, linuxNeedsCheckAgain, renderAppUpdate, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
-import { STUCK_SERVICE_REASON } from "./render/stuck-service-reason.mjs";
-const { JSDOM } = createRequire(import.meta.url)("jsdom");
+import { updateNeedsDownload, updateWentBack, appUpdateNotice, appUpdateSummary, linuxNeedsCheckAgain, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
 
-for (const [state, automatic, expected] of [
-  [{ phase: "unconfigured" }, true, "This build cannot update itself. Use the installer to update Cotal."],
-  [{ phase: "idle" }, true, "Updates have not been checked yet."],
-  [{ phase: "checking" }, true, "Checking for desktop updates…"],
-  [{ phase: "current", checkedAt: 1 }, true, "You are up to date."],
-  [{ phase: "current" }, true, "Latest version unknown."],
-  [{ phase: "current" }, false, "Automatic updates are off. Latest version unknown."],
-  [{ phase: "current", checkedAt: 1 }, false, "Automatic updates are off. You are up to date."],
-  [{ phase: "available", version: "0.165.0" }, false, "Version 0.165.0 is available. Automatic updates are off. Choose Download update."],
-  [{ phase: "downloading", version: "0.165.0", downloaded: 25, total: 100 }, true, "Downloading Cotal 0.165.0 (25%)…"],
-  [{ phase: "ready", version: "0.165.0" }, true, "Cotal 0.165.0 is downloaded and verified. Restart to update, or close the window to update automatically."],
-  [{ phase: "available", version: "0.165.0", reason: "An app operation is still running. The update will wait." }, true, "Version 0.165.0 is available. An app operation is still running. The update will wait."],
-  [{ phase: "preparing" }, true, "The newest release is still being prepared."],
-  [{ phase: "failed", reason: "Signature verification failed" }, true, "Desktop update failed: Signature verification failed. It will retry at the next check."],
-] satisfies [AppUpdate, boolean, string][]) {
-  test(`real update component renders ${state.phase}${automatic ? "" : " with auto off"}`, () => {
-    const dom = new JSDOM('<p aria-live="polite"></p>');
-    try {
-      const node = dom.window.document.querySelector("p")!;
-      renderAppUpdate(node, state, automatic);
-      assert.equal(node.textContent, expected);
-      assert.equal(node.dataset.updateState, state.phase);
-      assert.equal(node.getAttribute("aria-live"), "polite");
-      const text = node.firstChild;
-      renderAppUpdate(node, state, automatic);
-      assert.equal(node.firstChild, text, "unchanged status does not replace its live-region text");
-    } finally { dom.window.close(); }
-  });
-}
+/** The reason a released service sends while it never activates the installed version, read from where it is written. */
+const STUCK_SERVICE_REASON = JSON.parse(/if \(!owned\(\)\) throw new Error\(("(?:[^"\\]|\\.)*")\)/.exec(readFileSync(new URL("../../bin/daemon/command.ts", import.meta.url), "utf8"))![1]!) as string;
+
 test("a current phase without a check time claims no latest version, whatever the preference, and keeps the unreadable guidance", () => {
   assert.equal(appUpdateSummary({ phase: "current" }, true), "Latest version unknown.");
   assert.equal(appUpdateSummary({ phase: "current" }, false), "Automatic updates are off. Latest version unknown.");
@@ -43,6 +14,12 @@ test("a current phase without a check time claims no latest version, whatever th
   assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, "unreadable"), "You are up to date. Could not read the automatic update preference.");
   assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, "unknown"), "You are up to date.", "a lost choice is told beside its own button");
   assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, true), "You are up to date.", "a dated check keeps its claim");
+});
+test("every reason that the record of an update gives is one that the window shows", () => {
+  const code = readFileSync(new URL("../src-tauri/src/update_run.rs", import.meta.url), "utf8").split("mod tests {")[0]!;
+  const said = code.split(/\r?\n/).filter(line => !/^\s*\/\//.test(line)).flatMap(line => [...line.matchAll(/"([A-Z][^"]+ [^"]+)"/g)].map(found => found[1]!));
+  assert.equal(said.length, 7);
+  for (const sentence of said) assert.equal(forTerminal(sentence), false, sentence);
 });
 test("publication gaps cannot turn a registry-only version into a main-view notice", () => {
   assert.equal(appUpdateNotice({ phase: "preparing" }), undefined);
@@ -65,6 +42,23 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, agents: [{ state: "unreadable", space: "team" }] }), "Checking agent apps…");
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] }), "Checking agent apps…");
   assert.equal(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready), "Cotal 0.164.9 couldn't finish installing.");
+});
+
+test("an update is over on a computer where no agent app is ready, because no update brings one back", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
+  const frame = (manager: Record<string, unknown>) => ({
+    state: "ready", version: "0.164.9", agents: [],
+    managers: [{ space: "team", hostingIntent: true, instanceId: "team-1", state: "answering", ...manager }],
+    account: { mode: "account", spaces: [{ space: "team", desired: true, observed: "connected" }] },
+  });
+  const none: [string, unknown[]][] = [["none is installed", []], ["the one that is known isn't installed", [{ agent: "claude", state: "unavailable" }]], ["the one that is installed couldn't be made ready", [{ agent: "claude", state: "unavailable", reason: "setup failed: no answer" }]]];
+  for (const [name, connectors] of none) {
+    assert.equal(appliedUpdateProgress(receipt, frame({ connectors })), undefined, name);
+    assert.equal(appliedUpdateSummary(receipt, "0.164.9", frame({ connectors })), "Updated to Cotal 0.164.9.", name);
+  }
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...frame({ connectors: [] }), managers: [{ state: "answering", connectors: [] }], account: undefined }), "Updated to Cotal 0.164.9.", "where no account lists the space");
+  for (const [name, manager] of [["the agent host still starts", { state: "starting" }], ["it hasn't said which apps it found", {}]] as const)
+    assert.equal(appliedUpdateProgress(receipt, frame(manager))?.text, "Starting team…", name);
 });
 
 test("a space whose broker cannot be reached is offline after an update, not a step the update waits on", () => {
@@ -136,22 +130,33 @@ test("a pending retained handover names continuity while the target service is a
 test("code 23 readiness and continuity loss are distinct outcomes", () => {
   const base = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true, code: 23 } as const;
   const receipt = (outcome: string, state: string, lost: unknown[] = []) => ({ ...base, outcome, continuity: { state, lost } }) as unknown as AppUpdateReceipt;
-  assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", undefined), "Cotal 0.164.9 is installed, but its background service has not answered. Repair starts it.");
+  assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", undefined), "Cotal 0.164.9 is installed, but its background service has not answered.");
   for (const [lost, expected] of [
     [[{ kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but writer stopped while it was installing."],
     [[{ kind: "agent", name: "writer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but writer was restarted while it was installing."],
     [[{ kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) stopped while it was installing."],
     [[{ kind: "agent", name: "writer", space: "team", now: "restarted" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) were restarted while it was installing."],
     [[{ kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) stopped or were restarted while it was installing."],
-    [[{ kind: "manager", name: "team", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but the agent host for team stopped while it was installing."],
-    [[{ kind: "manager", name: "team", space: "team", now: "absent" }, { kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but the agent host for team stopped while it was installing, and writer stopped with it."],
-    [[{ kind: "manager", name: "team", space: "team", now: "restarted" }, { kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: the agent host for team, writer, reviewer."],
-    [[{ kind: "agent", name: "writer", space: "other", now: "absent" }, { kind: "manager", name: "team", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: writer, the agent host for team."],
+    [[{ kind: "manager", name: "team", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but team was disconnected while it was installing."],
+    [[{ kind: "manager", name: "team", space: "team", now: "absent" }, { kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but team was disconnected while it was installing, and writer stopped with it."],
+    [[{ kind: "manager", name: "team", space: "team", now: "restarted" }, { kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: the connection to team, writer, reviewer."],
+    [[{ kind: "agent", name: "writer", space: "other", now: "absent" }, { kind: "manager", name: "team", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: writer, the connection to team."],
   ] as const) {
     assert.equal(appliedUpdateSummary(receipt("updated-with-loss", "lost", [...lost]), "0.164.9", undefined), expected);
   }
   const targetReady = { state: "ready", version: "0.164.9", managers: [], agents: [] };
   assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", targetReady), "Updated to Cotal 0.164.9.");
+});
+
+test("a version that setup took back is named with the one that runs again", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: false, reason: "Setup code 26: The update to Cotal 0.164.9 did not work, so Cotal 0.164.8 is installed again and its background service is running. What happened: Its background service ended twice right after its start." };
+  assert.equal(updateWentBack(receipt), true);
+  const row = appliedUpdateSummary(receipt, "0.164.8", undefined)!;
+  assert.equal(row, "The update to Cotal 0.164.9 didn't work, so Cotal went back to 0.164.8.");
+  assert.equal(forTerminal(row), false);
+  assert.deepEqual([{ ...receipt, phase: "installed" as const }, { ...receipt, reason: "Setup code 25: x" }, undefined].map(updateWentBack), [false, false, false]);
+  // Trying that version again is one press. A newer one is downloaded first, as always.
+  assert.deepEqual(["0.164.9", "0.165.0"].map(version => updateNeedsDownload({ phase: "available", version }, receipt)), [false, true]);
 });
 
 test("a program still running from the installation is named as the thing to close, with one Try again", () => {
@@ -208,7 +213,7 @@ test("a program still running from the installation is named as the thing to clo
 test("connector repair progress follows the Manager's startup phase and nothing else", () => {
   const startedAt = "2026-12-05T07:00:00.000Z";
   const repairing = { space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "connector-repair", startedAt } };
-  assert.deepEqual(connectorRepairProgress({ managers: [repairing] }), { text: "Updating agent app connectors for acme-team", startedAt: Date.parse(startedAt) });
+  assert.deepEqual(connectorRepairProgress({ managers: [repairing] }), { text: "Updating the connections to your agent apps for acme-team", startedAt: Date.parse(startedAt) });
   assert.equal(connectorRepairProgress({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, reason: "Updating agent app connectors" }] }), undefined);
   assert.equal(connectorRepairProgress(undefined), undefined);
 });
@@ -224,7 +229,7 @@ test("connector repair progress ignores Managers the account does not host", () 
   const repairing = { space: "acme-team", state: "starting", startupPhase: { kind: "connector-repair", startedAt: "2026-12-05T07:00:00.000Z" } };
   assert.equal(connectorRepairProgress({ managers: [{ ...repairing, hostingIntent: false }] }), undefined);
   assert.equal(connectorRepairProgress({ managers: [{ ...repairing, hostingIntent: false }, { space: "other", state: "refused", hostingIntent: false }] }), undefined);
-  assert.equal(connectorRepairProgress({ managers: [{ space: "other", state: "refused", hostingIntent: false }, { ...repairing, hostingIntent: true }] })?.text, "Updating agent app connectors for acme-team");
+  assert.equal(connectorRepairProgress({ managers: [{ space: "other", state: "refused", hostingIntent: false }, { ...repairing, hostingIntent: true }] })?.text, "Updating the connections to your agent apps for acme-team");
 });
 
 test("connector repair progress ignores a phase without a readable start", () => {
@@ -299,19 +304,13 @@ function unsupportedSentence(word: string): string {
   if (typeof value !== "string") assert.fail(`result-cases.json holds the unsupported sentence for ${word}`);
   return value;
 }
-type RenderWithPlatform = (node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference, retrying?: boolean, platform?: string) => void;
 type SummaryWithPlatform = (state: AppUpdate, automatic: AutomaticUpdatePreference, platform?: string) => string;
 type AppliedSummaryWithPlatform = (receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, automatic?: AutomaticUpdatePreference, statusRead?: boolean, platform?: string) => string | undefined;
-const renderWithPlatform = renderAppUpdate as unknown as RenderWithPlatform;
 const summaryWithPlatform = appUpdateSummary as unknown as SummaryWithPlatform;
 const appliedSummaryWithPlatform = appliedUpdateSummary as unknown as AppliedSummaryWithPlatform;
+/** The update row on Linux: the sentence, and the phase the row colours itself by. */
 function renderLinux(state: unknown, automatic: AutomaticUpdatePreference = true): { text: string; state: string | undefined } {
-  const dom = new JSDOM('<p aria-live="polite"></p>');
-  try {
-    const node = dom.window.document.querySelector("p")!;
-    renderWithPlatform(node, state as AppUpdate, automatic, false, "linux");
-    return { text: node.textContent ?? "", state: node.dataset.updateState };
-  } finally { dom.window.close(); }
+  return { text: summaryWithPlatform(state as AppUpdate, automatic, "linux"), state: (state as AppUpdate).phase };
 }
 async function appUpdateModule(): Promise<Record<string, unknown>> {
   return await import("../src/app-update") as Record<string, unknown>;
@@ -338,7 +337,7 @@ test("Linux unsupported says for each reason what is missing and what the person
     "no-systemd": /needs systemd and its systemctl tool.*couldn’t find both.*install the newest Cotal package/,
     "no-polkit": /needs polkit.*An administrator can install it/,
     "no-apt": /needs APT.*An administrator can install it/,
-    "no-dnf": /needs DNF.*An administrator can install it/,
+    "no-dnf": /needs DNF 4\.20 or newer.*install the newest Cotal package/,
     "unknown-format": /couldn’t tell how it was installed.*Install the newest Cotal package/,
   };
   assert.deepEqual(resultWords.unsupportedReasons, Object.keys(says), "every reason has its row here");
@@ -515,25 +514,6 @@ test("Linux ready says the version is installed on disk, with no restart or rela
   assert.doesNotMatch(view.text, /Restart to update|downloaded and verified|restarting|close the window|\bUpdated\b/i);
 });
 
-test("Linux unconfigured preserves the existing non-package behavior and reason", () => {
-  assert.equal(resultWords.sentences.unconfigured, "existing");
-  const dom = new JSDOM('<p aria-live="polite"></p>');
-  try {
-    const node = dom.window.document.querySelector("p")!;
-    renderWithPlatform(node, { phase: "unconfigured" }, true, false, "linux");
-    const plainDom = new JSDOM('<p aria-live="polite"></p>');
-    try {
-      const plain = plainDom.window.document.querySelector("p")!;
-      renderAppUpdate(plain, { phase: "unconfigured" }, true);
-      assert.equal(node.textContent, plain.textContent);
-      assert.equal(node.textContent, "This build cannot update itself. Use the installer to update Cotal.");
-      assert.equal(node.dataset.updateState, "unconfigured");
-    } finally { plainDom.window.close(); }
-  } finally { dom.window.close(); }
-  const reason = "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer.";
-  assert.equal(renderLinux({ phase: "unconfigured", reason }).text, reason);
-});
-
 test("Linux failed unreadable-result reads as the check error, distinct from setup-unreadable", () => {
   const expected = resultFailureSentence("unreadable-result");
   const view = renderLinux({ phase: "failed", reason: "unreadable-result" });
@@ -570,18 +550,7 @@ test("Linux boundary accepts the closed result contract, policy word, and each r
   assert.deepEqual(parse({ phase: "unconfigured", reason: "This Linux build cannot update itself." }, "linux"), { phase: "unconfigured", reason: "This Linux build cannot update itself." });
 });
 
-test("Linux keeps a running check visible before it knows the version", async () => {
-  const parse = await linuxBoundary();
-  const checking = parse({ phase: "installing", policy: "on" }, "linux");
-  assert.ok(checking);
-  assert.deepEqual(renderLinux(checking), { text: "Checking for updates…", state: "installing" });
-  assert.equal(homeAppUpdateSummary(checking, true, "Update", "linux"), undefined);
-});
-
-// An earlier install whose result was never confirmed pauses automatic installs: the worker refuses `unresolved`. The reader
-// marks exactly that state `unresolved: true` (the gate's own predicate, display only); the phase stays 'unconfirmed'. Only
-// then does the window say the updates are paused, in every setting, and offer "Install as administrator", which
-// starts the administrator unit. An 'unconfirmed' without the field (a run stopped before the install command) is not paused.
+// The worker's pause answer controls the pause sentence and administrator action independently of the run phase.
 const PAUSED = resultWords.pausedSentences.on!;
 async function resolveAction(): Promise<(state: AppUpdate) => { label: string; mode: string } | undefined> {
   const module = await appUpdateModule();
@@ -590,8 +559,8 @@ async function resolveAction(): Promise<(state: AppUpdate) => { label: string; m
 }
 test("Linux says automatic updates are paused, and offers Install as administrator, only when the result is unresolved", async () => {
   const parse = await linuxBoundary();
-  const pending = parse({ phase: "unconfirmed", unresolved: true, policy: "on" }, "linux");
-  assert.ok(pending, "the boundary accepts unconfirmed with unresolved true");
+  const pending = parse({ phase: "unconfirmed", installPause: "paused", policy: "on" }, "linux");
+  assert.ok(pending, "the boundary accepts the worker pause answer");
   assert.deepEqual(renderLinux(pending), { text: PAUSED, state: "unconfirmed" });
   assert.deepEqual((await resolveAction())(pending!), { label: "Install as administrator", mode: "admin-install" });
 });
@@ -600,7 +569,7 @@ test("Linux says updates are paused, with the same administrator install, when a
   const parse = await linuxBoundary();
   const resolve = await resolveAction();
   for (const policy of ["off", "unknown"]) {
-    const pending = parse({ phase: "unconfirmed", unresolved: true, policy }, "linux");
+    const pending = parse({ phase: "unconfirmed", installPause: "paused", policy }, "linux");
     assert.ok(pending, policy);
     const view = renderLinux(pending);
     assert.deepEqual(view, { text: resultWords.pausedSentences[policy], state: "unconfirmed" }, policy);
@@ -618,7 +587,7 @@ test("control: an unconfirmed result that is not unresolved offers no administra
   assert.ok(plain);
   assert.equal(resolve(plain!), undefined);
   assert.notEqual(renderLinux(plain).text, PAUSED);
-  assert.equal(parse({ phase: "unconfirmed", unresolved: "yes", policy: "on" }, "linux"), undefined, "unresolved is a boolean or absent");
+  assert.equal(parse({ phase: "unconfirmed", installPause: "yes", policy: "on" }, "linux"), undefined, "pause answer is a closed word or absent");
   for (const phase of ["available", "current", "idle", "failed", "installing", "ready"] as const)
     assert.equal(resolve({ phase, version: "0.207.0", reason: "network" } as AppUpdate), undefined, phase);
 });
@@ -651,18 +620,6 @@ test("a Linux view the app refused is its own failure: same words, Check again, 
   const native = parse({ phase: "failed", reason: "unreadable-result", policy: "on" }, "linux");
   assert.ok(native);
   assert.deepEqual(resolve(native!), { label: "Install as administrator", mode: "admin-install" });
-});
-
-test("Linux offers another check when the package result is unconfirmed", async () => {
-  const parse = await linuxBoundary();
-  const view = { phase: "unconfirmed", policy: "on" };
-  const pending = parse(view, "linux");
-  assert.ok(pending);
-  assert.deepEqual(renderLinux(pending), { text: resultSentence("unconfirmed"), state: "unconfirmed" });
-  assert.equal(linuxNeedsCheckAgain(pending, "on", false), true);
-  assert.equal(homeAppUpdateSummary(pending, true, "Update", "linux"), undefined);
-  assert.equal(parse(view, "darwin"), undefined);
-  assert.equal(parse(view, "windows"), undefined);
 });
 
 test("Linux boundary rejects malformed, unknown, bad-policy and raw-reason results before rendering", async () => {
@@ -760,6 +717,11 @@ test("Linux closed request words map by initiating action with no raw word or En
   assert.notEqual(mapRequest("request-unconfirmed", "install"), resultSentence("unconfirmed"), "unknown start stays distinct from unknown finish");
   assert.equal(mapRequest("request-unconfirmed", "switch"), "Cotal couldn’t confirm whether automatic updates are on.");
   assert.equal(mapRequest("request-unconfirmed", "check"), "Cotal couldn’t check for updates.");
+  assert.ok(resultWords.requestWords.includes("request-refused"));
+  assert.equal(mapRequest("request-refused", "install"), "The update didn’t start. If the system asks for a password, it needs an administrator’s.");
+  assert.equal(mapRequest("request-refused", "switch"), "This change to automatic updates didn’t start. If the system asks for a password, it needs an administrator’s.");
+  for (const action of ["install", "switch"] as const) assert.doesNotMatch(mapRequest("request-refused", action), /because|approve|chang(ed|ing)/, "a start beside another run ends the same way, so neither a cause nor what changed is named");
+  assert.equal(mapRequest("request-refused", "check"), "Cotal couldn’t check for updates.");
   for (const unmapped of ["denied", "Permission denied", "Authentication failed", "", null, undefined, new Error("polkit denied")]) {
     const installText = mapRequest(unmapped, "install");
     assert.equal(installText, "Cotal couldn’t confirm whether the update started.", String(unmapped));
@@ -814,4 +776,19 @@ test("Linux applied receipt installed on disk while older window runs is history
     const other = appliedSummaryWithPlatform(receipt, "0.156.0", olderService, false, true, platform);
     assert.equal(other, "Cotal 0.160.0 has not been confirmed. Download the installer to finish updating.", String(platform));
   }
+});
+
+test("on macOS and Windows the row says what the update is doing and what the person can choose", () => {
+  for (const [state, automatic, expected] of [
+    [{ phase: "available", version: "0.161.0" }, true, "Version 0.161.0 is available. Download update, or close the window to update automatically."],
+    [{ phase: "available", version: "0.161.0" }, false, "Version 0.161.0 is available. Automatic updates are off. Choose Download update."],
+    [{ phase: "downloading", version: "0.161.0", downloaded: 25, total: 100 }, true, "Downloading Cotal 0.161.0 (25%)…"],
+    [{ phase: "ready", version: "0.161.0" }, false, "Cotal 0.161.0 is downloaded and verified. Choose Restart to update."],
+    [{ phase: "download-failed", version: "0.161.0", reason: "The download was interrupted." }, true, "The download was interrupted."],
+    [{ phase: "preparing" }, true, "The newest release is still being prepared."],
+    [{ phase: "installing", version: "0.161.0" }, true, "Installing Cotal 0.161.0 and restarting…"],
+    [{ phase: "current", checkedAt: 1 }, false, "Automatic updates are off. You are up to date."],
+    [{ phase: "failed", version: "0.161.0", reason: "Signature verification failed" }, true, "Desktop update failed: Signature verification failed. It will retry at the next check."],
+    [{ phase: "available", version: "0.161.0", moveRequired: true }, true, "Version 0.161.0 is available. This copy is running from a disk image or a temporary App Translocation folder. Move it to Applications to update it."],
+  ] as const) assert.equal(appUpdateSummary(state as AppUpdate, automatic), expected);
 });

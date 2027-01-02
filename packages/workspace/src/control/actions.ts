@@ -48,7 +48,7 @@ export type ControlOp = keyof typeof OPS;
  *  click), an open mesh connects bare. No manager involved. The name must be the one the mesh
  *  uses, concrete and valid: a wildcard is refused (it would purge channels the operator did not
  *  name) and a name the wire would rewrite is refused rather than quietly rewritten. */
-export async function deleteChannel(ctx: ControlCtx, channel: string): Promise<{ ok: true; purged: number } | { ok: false; error: string }> {
+export async function deleteChannel(ctx: ControlCtx, channel: string): Promise<{ ok: true; purged: number; displayLabels: Awaited<ReturnType<typeof clearChannel>>["displayLabels"] } | { ok: false; error: string }> {
   try {
     assertValidChannel(channel);
     if (!isConcreteChannel(channel)) return { ok: false, error: `"${channel}" is a wildcard, not a deletable channel` };
@@ -60,7 +60,7 @@ export async function deleteChannel(ctx: ControlCtx, channel: string): Promise<{
         )
       : await clearChannel({ ...target, creds: conn.creds,
           staticLabelCreds: await staticLabelPurgerCreds(conn) });
-    return { ok: true, purged: r.purged };
+    return { ok: true, purged: r.purged, displayLabels: r.displayLabels };
   } catch (e) {
     return { ok: false, error: purgeFailureText(e) };
   }

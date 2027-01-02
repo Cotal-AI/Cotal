@@ -2,8 +2,6 @@
  *  same thing. The briefing drops any sentence that names a `cotal_*` tool the session lacks, so a session
  *  without spawn or run still reads the sentences that name neither. It has no imports so both can load it. */
 export const DELEGATION_GUIDANCE =
-  "When you delegate work that someone needs to see, steer, or pick up later, use a Cotal peer. " +
-  "Contact an existing peer or start one with cotal_spawn, setting persona.description to one or two lines about what the agent owns, what to send it and who supervises it if applicable. " +
-  "For a workflow with handoffs, waits, or approval steps, use cotal_run so it can resume where it stopped. " +
-  "Keep private subagents for scratch work inside your own turn. " +
-  "If you lack spawn or run, say what's missing instead of silently switching to a private helper.";
+  "Others can see, steer and pick up the work of a Cotal peer, but not the work of a private subagent that your harness runs inside your own turn. " +
+  "When you start a peer with cotal_spawn, persona.description is what others read about it: one or two lines about what the agent owns, what to send it and who supervises it if applicable. " +
+  "A workflow started with cotal_run keeps its handoffs, waits and approval steps, and resumes where it stopped.";

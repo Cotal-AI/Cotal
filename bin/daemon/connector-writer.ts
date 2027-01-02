@@ -1,7 +1,7 @@
 /**
  * One connector writer at a time, for the agent hosts this service runs.
  *
- * - A launch reconciles the connectors before it starts (`reconcile`). Launches share one reconcile.
+ * - A launch reconciles the connectors before it starts (`reconcile`). Launches share one reconcile, also with one that runs ahead of them.
  * - A local repair (`repair`) waits for a running reconcile, and later launches wait for it.
  * - A repair one account asked for (`repairFor`) also waits for a running reconcile. While it runs, a launch for
  *   one of the account's spaces joins it. A launch for any other space waits for it to end and then runs its own
@@ -18,8 +18,8 @@ export class ConnectorRepairRefusal extends Error {
 
 export interface ConnectorWriter {
   busy(): boolean;
-  /** Reconcile before launching the agent host of `space`. */
-  reconcile(space: string): Promise<void>;
+  /** Reconcile before launching the agent host of `space`, or ahead of any launch. */
+  reconcile(space?: string): Promise<void>;
   /** Local repair. If supplied, check `needed` while taking the writer slot. */
   repair(needed?: () => boolean): Promise<void>;
   /** The repair one account asked for. `updating` reads whether an update is in progress, which refuses it, and
@@ -43,7 +43,7 @@ export function connectorWriter(run: { readonly reconcile: () => Promise<void>; 
   return {
     busy: () => task !== undefined,
     async reconcile(space) {
-      while (account && !account.spaces.has(space)) await account.done.catch(() => undefined);
+      while (account && !(space !== undefined && account.spaces.has(space))) await account.done.catch(() => undefined);
       return task ?? hold(run.reconcile);
     },
     async repair(needed) {

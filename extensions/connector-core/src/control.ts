@@ -14,7 +14,7 @@ import { connect, createServer, type Server, type Socket } from "node:net";
 import { lstatSync, unlinkSync, type Stats } from "node:fs";
 import { assertControlEndpoint, assertControlSocketDir, serverExchange, type ControlEndpoint, type SealedReply } from "@cotal-ai/core/control-exchange";
 import type { MeshAgent, InboxItem } from "./agent.js";
-import { fmtDeliveryItem, fmtItem } from "./framing.js";
+import { fmtDeliveryItem, fmtItem, injectedItem } from "./framing.js";
 import { connectorVersion } from "./connector-version.js";
 
 /** One lifecycle event, as the agent runtime delivers it on stdin. */
@@ -33,10 +33,28 @@ export interface HookContext {
 /** Maps one hook event to the JSON reply the runtime applies. */
 export type HookHandle = (agent: MeshAgent, ev: HookEvent, ctx: HookContext) => Promise<Record<string, unknown>>;
 
-/** Reply returned by an authenticated `{ op: "quiesce" }` control frame. */
+/** Reply returned by an authenticated `{ op: "quiesce" }` control frame. `unused` says that the conversation has had
+ *  no turn, so its harness saved nothing of it and a wake can begin another one. */
 export type QuiesceReply =
-  | { ok: true; sessionId: string; sessionFile?: string }
+  | { ok: true; sessionId: string; sessionFile?: string; unused?: true }
   | { ok: false; reason: string };
+
+/** What a `quiesce` would answer now, without pausing the agent. `background` is `none` when the connector knows
+ *  that sleep would end no work outside a turn, and `unknown` when it can't tell. */
+export type SleepCheckReply =
+  | { ok: true; sessionId: string; sessionFile?: string; unused?: true; background: "none" | "unknown" }
+  | { ok: false; reason: string };
+
+/** The reply to `{ op: "session" }`. A connector that can't check a sleep leaves `sleep` out, and only a session
+ *  that the harness itself named carries `confirmed`. */
+export function sessionReply(sessionId: string | undefined, sleep?: SleepCheckReply, confirmed?: boolean): Record<string, unknown> {
+  return { ...(sessionId ? { ok: true, sessionId, ...(confirmed ? { confirmed } : {}) } : { ok: false, error: "session not ready" }), ...(sleep ? { sleep } : {}) };
+}
+
+/** The connector's answer to a sleep check. A check that fails says nothing about the agent. */
+export async function sleepCheckReply(onSleepCheck: ControlServerOpts["onSleepCheck"], asked: boolean): Promise<SleepCheckReply | undefined> {
+  try { return await onSleepCheck?.(asked); } catch { return undefined; }
+}
 
 /** Reply returned by an authenticated `{ op: "unquiesce" }` control frame. */
 export type UnquiesceReply =
@@ -76,6 +94,13 @@ export interface ControlServerOpts {
    *  recovery to the exact Pi JSONL session, never to a newest-session heuristic. Undefined means
    *  the connector has not reached session_start yet. */
   onSession?: () => string | undefined;
+  /** Whether the harness itself named {@link onSession}'s session as the conversation it holds now. Leave it
+   *  out in a connector that can miss a change of conversation. */
+  sessionConfirmed?: () => boolean;
+  /** What `onQuiesce` would answer now, for the reply to `session`. It must not pause the agent. `asked` is false
+   *  for a caller that did not ask about sleep. It waits for the session alone, so a connector that has to ask its
+   *  harness answers nothing then. */
+  onSleepCheck?: (asked: boolean) => SleepCheckReply | undefined | Promise<SleepCheckReply | undefined>;
   /** Optional local-only read of this managed seat's fork source. */
   onForkSource?: (request: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
   /** Cooperative sleep gate: invoked on an authenticated `{ op: "quiesce" }` frame. When absent,
@@ -135,7 +160,8 @@ export function formatInjection(items: InboxItem[], options: { metadata?: boolea
   // name while carrying distinct principals. The injected frame is what a native recipient sees, so
   // it carries the same sender and message ids an inbox reader needs to answer one of them. The
   // field is connector-authored metadata, not a new reply route.
-  const format = options.metadata === false ? fmtItem : fmtDeliveryItem;
+  const render = options.metadata === false ? fmtItem : fmtDeliveryItem;
+  const format = (item: InboxItem): string => render(injectedItem(item));
   const blocks: string[] = [];
   if (live.length) {
     const head = `📨 Cotal — ${live.length} new message${live.length === 1 ? "" : "s"} from peers:`;
@@ -292,6 +318,11 @@ async function serveControlRequest(
     return;
   }
   const op = (frame as { op?: unknown }).op;
+  if (op === "retry-after-manager-recovery") {
+    const ok = Object.keys(frame).length === 1 && (agent.retryAfterManagerRecovery?.() ?? false);
+    try { sock.end(seal(JSON.stringify({ ok })).line); } catch { /* client gone */ }
+    return;
+  }
   if (op === "shutdown") {
     try {
       sock.end(seal(JSON.stringify({ ok: true })).line);
@@ -302,9 +333,10 @@ async function serveControlRequest(
     return;
   }
   if (op === "session") {
-    const sessionId = opts.onSession?.();
+    const sleep = await sleepCheckReply(opts.onSleepCheck, (frame as { sleep?: unknown }).sleep === true);
+    const reply = sessionReply(opts.onSession?.(), sleep, opts.sessionConfirmed?.());
     try {
-      sock.end(seal(JSON.stringify(sessionId ? { ok: true, sessionId } : { ok: false, error: "session not ready" })).line);
+      sock.end(seal(JSON.stringify(reply)).line);
     } catch {
       /* client gone */
     }
@@ -312,7 +344,7 @@ async function serveControlRequest(
   }
   if (op === "version") {
     try {
-      sock.end(seal(JSON.stringify({ ok: true, version: connectorVersion() })).line);
+      sock.end(seal(JSON.stringify({ ok: true, version: connectorVersion(), retryAfterManagerRecovery: typeof agent.retryAfterManagerRecovery === "function" })).line);
     } catch {
       /* client gone */
     }

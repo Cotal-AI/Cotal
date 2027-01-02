@@ -1,5 +1,149 @@
 # @cotal-ai/tmux
 
+## 0.255.1
+
+No changes in this release.
+
+## 0.255.0
+
+No changes in this release.
+
+## 0.254.0
+
+### Patch Changes
+
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+
+## 0.253.0
+
+No changes in this release.
+
+## 0.252.0
+
+No changes in this release.
+
+## 0.251.0
+
+### Patch Changes
+
+- ef47e3b: A Manager that ends while it stops an agent no longer leaves that agent's name taken for good. The next Manager sees whether the agent's program ended, and frees the name. In tmux, Herdr, Orca and cmux it also ends a program that still runs, if the agent was stopped on purpose. Before, such a program could go on in its terminal, and the name was free only after somebody deleted the agent's files by hand. A pane that you opened in the agent's tmux window stays open. An agent that an earlier version stopped still needs the manual steps, and so does every agent on Windows.
+
+## 0.250.2
+
+No changes in this release.
+
+## 0.250.1
+
+No changes in this release.
+
+## 0.250.0
+
+No changes in this release.
+
+## 0.249.2
+
+No changes in this release.
+
+## 0.249.1
+
+No changes in this release.
+
+## 0.249.0
+
+No changes in this release.
+
+## 0.248.0
+
+No changes in this release.
+
+## 0.247.0
+
+No changes in this release.
+
+## 0.246.0
+
+No changes in this release.
+
+## 0.245.0
+
+No changes in this release.
+
+## 0.244.0
+
+No changes in this release.
+
+## 0.243.1
+
+No changes in this release.
+
+## 0.243.0
+
+No changes in this release.
+
+## 0.242.0
+
+No changes in this release.
+
+## 0.241.0
+
+No changes in this release.
+
+## 0.240.0
+
+No changes in this release.
+
+## 0.239.1
+
+No changes in this release.
+
+## 0.239.0
+
+No changes in this release.
+
+## 0.238.0
+
+No changes in this release.
+
+## 0.237.0
+
+No changes in this release.
+
+## 0.236.1
+
+No changes in this release.
+
+## 0.236.0
+
+No changes in this release.
+
+## 0.235.0
+
+No changes in this release.
+
+## 0.234.0
+
+No changes in this release.
+
+## 0.233.0
+
+No changes in this release.
+
+## 0.232.1
+
+No changes in this release.
+
+## 0.232.0
+
+No changes in this release.
+
+## 0.231.0
+
+No changes in this release.
+
+## 0.230.0
+
+No changes in this release.
+
 ## 0.229.1
 
 No changes in this release.

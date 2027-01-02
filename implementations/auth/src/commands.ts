@@ -11,7 +11,7 @@ import { SERVICE_ENDPOINT_USAGE, serviceEndpointHostCall, type ServiceEndpointVa
  */
 import * as prompts from "@clack/prompts";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidOwnerToken, assertValidRole, registry, resolveAuthProvider, resolveSpaceCatalogConsumer, type Command, type FlagSpec, type ParsedArgs, type SecretStore, type Subcommand } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, computerRecordNotice, resolvePreference, STORE_CONTENTS, storeContentsText, credentialMintFlags, validateCredentialMintArguments, validateCredentialRevokeArguments, exportSpaceSigner, signerExportFlags, validateSignerExportInput, inputDisabledByFlag, isWorkspaceTargetError, resolveMeshTarget, targetErrorCode, spaceFlag, isCommandFailure, oneLine, boundedValue, SHOWN_VALUE_MAX, jsonFlag, plainFlag, presentationOf, renderReport, writeResult, findCotalRoot, getSpaceAuth, homeCotalDir, keptCatalogCredentials, loadMeshes, removeCatalogAccount, untilInputEnds, userAuthStateDir, deprecatedDaemonEntry, workspaceErrorParts, workspaceSecretStore, type ComputerRecordOutcome, type CredentialAction, type MeshEntry, type MeshTarget, type RefusalCode } from "@cotal-ai/workspace";
 import {
   type DeviceLoginPrompt,
   stageIdpSession,
@@ -23,10 +23,12 @@ import {
   IdpDeviceApprovalDeniedError,
   IdpDeviceAuthorizationRefusedError,
   IdpDeviceCodeExpiredError,
+  IdpSessionRejectedError,
   IdpUnreachableError,
   listIdpAccounts,
   normalizeIdpUrl,
 } from "./login.js";
+import { mcpAfterSignIn } from "./kept-sign-ins.js";
 import { refreshServiceSessions } from "./service-sessions.js";
 import { conversationLogoutWarnings, previousAccountConversationsNotice, retryConversationCleanup, signOutIdpSession } from "./logout.js";
 import { inspectHandleFile } from "./handle-inspect.js";
@@ -35,6 +37,7 @@ import { checkedEviction } from "./barrier-evict.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { withDeliveryAdminEndpoint } from "./delivery-admin.js";
 import { findInteractiveActor, findManagedActor, loadActorLedger, withManagedGrantTransaction, type ActorRow } from "./ledger.js";
+import { unsupportedEventReads } from "./managed-event-reads.js";
 import { INTERACTIVE_RETIRE_PATH } from "./service.js";
 import { runAuthService } from "./service-host.js";
 import { loadAuthServiceInfo, loadOwnerSecret, loadPinnedIdp } from "./store.js";
@@ -251,6 +254,14 @@ async function runNativeMigration(args: ParsedArgs, from: string): Promise<void>
   console.log(`Migrated ${entries.length} registered spaces to ${idp}. Legacy sessions and authority records were retained. No manager service sessions were refreshed.`);
 }
 
+/** A refresh of the account's spaces that failed after the sign-in was saved, with its own reason and remedy.
+ *  An unclassified reason can name processes and files, so it is a detail, which telemetry doesn't send. */
+function refreshFailed(error: unknown, idp: string): CommandFailure {
+  const saved = "the sign-in was saved, and then the refresh of your spaces failed";
+  if (isCommandFailure(error)) return new CommandFailure("partial", "OPERATION_PARTIAL", `${saved}: ${error.message}`, { target: error.target ?? { idp }, remedy: error.remedy, native: error.native });
+  return new CommandFailure("partial", "OPERATION_PARTIAL", saved, { target: { idp }, remedy: `run ${codeSpan("cotal sync")} to try the refresh again`, native: { detail: error instanceof Error ? error.message : String(error) } });
+}
+
 async function runLogin(args: ParsedArgs): Promise<void> {
   const values = args.values as { idp?: string; "client-id"?: string };
   validateAccountArguments(args, "login");
@@ -287,6 +298,7 @@ async function runLogin(args: ParsedArgs): Promise<void> {
     const skippedServices: string[] = [];
     await retryConversationCleanup(homeCotalDir(), idp, session);
     const refreshedServices = refreshServiceSessions(homeCotalDir(), idp, session, skippedServices);
+    const mcpNote = mcpAfterSignIn(previousSub !== undefined);
     const provider = resolveAuthProvider();
     let credentialsKept: ReturnType<typeof removeCatalogAccount>["credentialsKept"] = [];
     if (previousSub) {
@@ -300,7 +312,17 @@ async function runLogin(args: ParsedArgs): Promise<void> {
     let discovered: MeshEntry[] = [];
     if (provider.hasSpaceCatalog?.({ dir: homeCotalDir(), idpUrl: idp, sub })) {
       const consumer = resolveSpaceCatalogConsumer();
-      const results = await provider.syncSpaceCatalogAfterLogin?.({ dir: homeCotalDir(), idpUrl: idp, validate: consumer.validate, apply: consumer.apply }) ?? [];
+      const results = await provider.syncSpaceCatalogAfterLogin?.({ dir: homeCotalDir(), idpUrl: idp, validate: consumer.validate, apply: consumer.apply }).catch((error: unknown) => {
+        // This failure ends the login, so what the report below would have said is named beside it.
+        if (mcpNote) recordOperationWarning({ code: "OPERATION_PARTIAL", target: { idp }, message: mcpNote });
+        if (credentialsKept.length) {
+          const { message, remedy } = keptCatalogCredentials(credentialsKept);
+          recordOperationWarning({ code: "OPERATION_PARTIAL", target: { idp }, message: oneLine(`${message}; ${remedy}`) });
+        }
+        // A session the provider rejects, or one that was signed out meanwhile, needs another sign-in.
+        if (error instanceof IdpSessionRejectedError || (isCommandFailure(error) && error.code === "AUTH_REQUIRED")) throw error;
+        throw refreshFailed(error, idp);
+      }) ?? [];
       const owners = new Set(results.map((r) => r.account.ownerKey));
       discovered = loadMeshes().filter((m) => m.origin === "catalog" && owners.has(m.catalogOwner ?? "")).sort((a, b) => a.space.localeCompare(b.space));
     }
@@ -329,6 +351,7 @@ async function runLogin(args: ParsedArgs): Promise<void> {
       ] },
       ...(refreshedServices.length ? [{ title: "Manager services signed in", blocks: [{ kind: "lines" as const, lines: refreshedServices.map(service => `Signed in ${oneLine(service)} with the same approval.`) }] }] : []),
       ...(skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: skippedServices }] }] : []),
+      ...(mcpNote ? [{ title: "MCP servers from Cloud", blocks: [{ kind: "lines" as const, lines: [mcpNote] }] }] : []),
       ...(discovered.length ? [{ title: "Your spaces", blocks: [{ kind: "fields" as const, rows: discovered.map((m): [string, string] => [m.space, [m.catalogName ?? m.space, m.catalogRole].filter(Boolean).join(" · ")]) }] }] : []),
       ...(selected ? [{ title: "Selected space", blocks: [{ kind: "lines" as const, lines: [`Selected ${oneLine(selected)}. Change it with \`cotal use <name>\`.`] }] }] : []),
       { title: "Next", blocks: [{ kind: "commands", items: selected
@@ -360,7 +383,7 @@ type ReviewedLogout = Pick<LogoutReview, "idp" | "mode" | "account"> & {
 };
 type DaemonLogoutOutcome =
   | { readonly handled: false }
-  | { readonly handled: true; readonly result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[] } }
+  | { readonly handled: true; readonly result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[]; readonly computerRecord?: ComputerRecordOutcome } }
   | { readonly handled: true; readonly needsConfirm: true; readonly agents: readonly DaemonLogoutAgent[] };
 
 export interface DaemonLogoutCoordinator {
@@ -399,7 +422,7 @@ export function renderLogoutResult(
   presentation: ReturnType<typeof presentationOf>,
   idp: string,
   local: boolean,
-  result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[] },
+  result: Awaited<ReturnType<typeof signOutIdpSession>> & { readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[]; readonly computerRecord?: ComputerRecordOutcome },
 ): void {
   if ("localLogin" in result) {
     writeResult(presentation, { command: "logout", target: { idp }, result, noOp: !result.disconnectedSpaces?.length && !result.skippedServices?.length }, () => ({ sections: [{ title: "No cached sign-in", blocks: [{ kind: "fields", rows: [["Provider", idp], ...(result.disconnectedSpaces?.length ? [["Spaces disconnected", result.disconnectedSpaces.join(", ")] as [string, string]] : [])] }, { kind: "lines", lines: [{ text: "No local session was found. Other server sessions were not checked or revoked.", tone: "hint" }] }] }, ...(result.skippedServices?.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: [...result.skippedServices] }] }] : [])] }));
@@ -407,7 +430,7 @@ export function renderLogoutResult(
   }
   const { localLoginCleared } = result;
   const title = localLoginCleared ? (local ? "Signed out on this computer" : "Signed out") : "Newer sign-in kept";
-  const conversationWarnings = conversationLogoutWarnings(result);
+  const conversationWarnings = conversationLogoutWarnings(result), recordNotice = computerRecordNotice(result.computerRecord);
   writeResult(presentation, { command: "logout", target: { idp }, result }, (data) => ({ sections: [
     { title, blocks: [{ kind: "fields", rows: [
       ["Provider", idp],
@@ -418,6 +441,7 @@ export function renderLogoutResult(
     ] }, ...(localLoginCleared ? [{ kind: "lines" as const, lines: [{ text: "Sign in again to use this computer from your spaces.", tone: "hint" as const }] }] : [])] },
     ...(data.skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: data.skippedServices }] }] : []),
     ...(conversationWarnings.length ? [{ title: "Conversation retirements not confirmed", blocks: [{ kind: "lines" as const, lines: conversationWarnings }] }] : []),
+    ...(recordNotice ? [{ title: "This computer's record", blocks: [{ kind: "lines" as const, lines: [recordNotice] }] }] : []),
     ...(localLoginCleared ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal login", description: "Sign in deliberately when needed" }] }] }] : []),
   ] }));
 }
@@ -520,7 +544,7 @@ async function resolveGrantOwner(
 
 /** The two explicit shapes of a grant in either spelling, printed by its usage refusal. */
 const grantForms = (command: "auth" | "actor"): string =>
-  `cotal ${command} grant <actor> --sub <IdP subject> --full   (all channels, scope spawn,run,tags,role:default; a named flag still overrides its field), or cotal ${command} grant <actor> --sub <IdP subject> --scope a,b --allow-subscribe a,b --allow-publish a,b   ('' = none, e.g. --scope '' --allow-subscribe general --allow-publish ''). [--role r] [--label l]`;
+  `cotal ${command} grant <actor> --sub <IdP subject> --full   (all channels, scope spawn,run,tags,artifacts,role:default; a named flag still overrides its field), or cotal ${command} grant <actor> --sub <IdP subject> --scope a,b --allow-subscribe a,b --allow-publish a,b   ('' = none, e.g. --scope '' --allow-subscribe general --allow-publish ''). [--role r] [--label l]`;
 
 /** The grant verbs of each spelling. */
 const grantUsage = (command: "auth" | "actor"): string =>
@@ -557,8 +581,18 @@ async function evictRevokedPrincipal(space: string, principal: string, rootOverr
   }
 }
 
-function publicActor(row: ActorRow & { kind?: string }) {
-  return { owner: row.owner, actor: row.actor, kind: row.kind, role: row.role ?? null, label: row.label ?? null, parent: row.parent ?? null, scope: row.scope, allowSubscribe: row.allowSubscribe, allowPublish: row.allowPublish };
+function publicActor(row: ActorRow & { kind?: string }, activityOnlySubscribe: string[] = []) {
+  return { owner: row.owner, actor: row.actor, kind: row.kind, role: row.role ?? null, label: row.label ?? null, parent: row.parent ?? null, scope: row.scope, allowSubscribe: row.allowSubscribe, allowPublish: row.allowPublish,
+    ...(row.channelProfile === "service-checked" ? { channelProfile: row.channelProfile } : {}),
+    ...(activityOnlySubscribe.length ? { activityOnlySubscribe } : {}) };
+}
+
+function listedActors(dir: string, owner?: string) {
+  const rows = loadActorLedger(dir, { includeUnconfirmedServiceChecked: true });
+  const byPrincipal = new Map<string, ActorRow>(rows.map(row => [`${row.owner}.${row.actor}`, row] as const));
+  return rows.filter(row => owner === undefined || row.owner === owner)
+    .sort((a, b) => (a.owner + a.actor).localeCompare(b.owner + b.actor))
+    .map(row => publicActor(row, row.kind === "managed-agent" ? unsupportedEventReads((owner, actor) => byPrincipal.get(`${owner}.${actor}`), row) : []));
 }
 
 /** The ledger rows of one IdP subject, as `--sub` names them: the ledger keeps no subject, so the
@@ -567,10 +601,14 @@ type SubjectRows = { subject: string; owner: string };
 
 function grantView(space: string, rows: readonly ReturnType<typeof publicActor>[], only?: SubjectRows) {
   const title = only ? `Rows for ${oneLine(boundedValue(only.subject, SHOWN_VALUE_MAX))} (owner ${only.owner})` : "Recorded actor grants";
+  const serviceChecked = rows.filter(row => row.channelProfile === "service-checked");
+  const reads = (row: ReturnType<typeof publicActor>) => row.allowSubscribe
+    .map(channel => row.activityOnlySubscribe?.includes(channel) ? `${channel} (activity only)` : channel).join(", ") || "none";
   return { sections: [{ title, blocks: [
     { kind: "fields" as const, rows: [["Space", space], ["Source", "local authoritative actor ledger"]] as [string, string][] },
+    { kind: "lines" as const, lines: [`Service-checked grants: ${serviceChecked.length}`, ...serviceChecked.map(row => `${row.owner}.${row.actor}`)] },
     // A re-grant replaces the whole row, so every field it must spell again is shown.
-    rows.length ? { kind: "table" as const, columns: [{ key: "principal", label: "Principal" }, { key: "kind", label: "Kind" }, { key: "scope", label: "Capabilities" }, { key: "read", label: "May read" }, { key: "post", label: "May post" }, { key: "role", label: "Role" }, { key: "label", label: "Label" }, { key: "parent", label: "Parent" }], rows: rows.map((row) => ({ principal: `${row.owner}.${row.actor}`, kind: row.kind ?? "not recorded", scope: row.scope.join(", ") || "none", read: row.allowSubscribe.join(", ") || "none", post: row.allowPublish.join(", ") || "none", role: row.role ?? "none", label: row.label ?? "none", parent: row.parent ?? "none" })) } : { kind: "lines" as const, lines: [only ? "No rows for this owner in this authoritative ledger snapshot." : "No rows in this authoritative ledger snapshot."] },
+    rows.length ? { kind: "table" as const, columns: [{ key: "principal", label: "Principal" }, { key: "kind", label: "Kind" }, { key: "scope", label: "Capabilities" }, { key: "read", label: "May read" }, { key: "post", label: "May post" }, { key: "role", label: "Role" }, { key: "label", label: "Label" }, { key: "parent", label: "Parent" }], rows: rows.map((row) => ({ principal: `${row.owner}.${row.actor}`, kind: row.kind ?? "not recorded", scope: row.scope.join(", ") || "none", read: reads(row), post: row.allowPublish.join(", ") || "none", role: row.role ?? "none", label: row.label ?? "none", parent: row.parent ?? "none" })) } : { kind: "lines" as const, lines: [only ? "No rows for this owner in this authoritative ledger snapshot." : "No rows in this authoritative ledger snapshot."] },
     { kind: "lines" as const, lines: [{ text: "Recorded grants are not proof of current connections, task progress or the authority of a cached account session.", tone: "hint" as const }] },
   ] }] };
 }
@@ -672,8 +710,9 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
       if (!(await loadOwnerSecret(st.store, space)) || !loadPinnedIdp(dir)) throw noLedger(st, "an empty grant list was not inferred");
       // `--sub` derives its owner as a grant does, so a subject's rows are found with no subject stored.
       const only = values.sub === undefined ? undefined : { subject: values.sub, owner: await resolveGrantOwner(st, { sub: values.sub }, "an empty grant list was not inferred") };
-      const items = loadActorLedger(dir).filter((row) => !only || row.owner === only.owner).sort((a, b) => (a.owner + a.actor).localeCompare(b.owner + b.actor)).map(publicActor);
-      writeResult(presentationOf(args.values), { command, target: only ? { space, owner: only.owner } : { space }, result: { kind: "actor-grants", ...only, items } }, (result) => grantView(space, result.items, only));
+      const items = listedActors(dir, only?.owner);
+      const serviceCheckedCount = items.filter(row => row.channelProfile === "service-checked").length;
+      writeResult(presentationOf(args.values), { command, target: only ? { space, owner: only.owner } : { space }, result: { kind: "actor-grants", ...only, items, serviceCheckedCount } }, (result) => grantView(space, result.items, only));
       return;
     }
     if (sub === "grant") {
@@ -695,7 +734,7 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
       const grantRow = {
         owner,
         actor,
-        scope: csv(values.scope, ["spawn", "run", "tags", "role:default"]),
+        scope: csv(values.scope, ["spawn", "run", "tags", "artifacts", "role:default"]),
         allowSubscribe: csv(values["allow-subscribe"], [">"]),
         allowPublish: csv(values["allow-publish"], [">"]),
         ...(values.role ? { role: values.role } : {}),
@@ -826,8 +865,8 @@ const authCommands: Command[] = [
       { name: "space", type: "string", value: "<s>", description: "space whose ledger to manage (default: the resolved mesh, as for auth grants)" },
       { name: "sub", type: "string", value: "<subject>", description: "the IdP subject (shown by `cotal login`) the actor belongs to; with list, only that subject's rows" },
       { name: "owner", type: "string", value: "<u_…>", description: "the derived owner token (alternative to --sub)" },
-      { name: "full", type: "boolean", description: "grant: the full row - every ACL flag left off takes its wide default (all channels; scope spawn,run,tags,role:default). Without it, grant needs --scope, --allow-subscribe and --allow-publish" },
-      { name: "scope", type: "string", value: "<a,b>", description: "capability scope for the bearer, from admin, agent-apps, artifacts, run, spawn, supervise, tags and role:<r> (with --full: default spawn,run,tags,role:default; '' = none; spawn = may run agents, role:<r> = may delegate role r)" },
+      { name: "full", type: "boolean", description: "grant: the full row - every ACL flag left off takes its wide default (all channels; scope spawn,run,tags,artifacts,role:default). Without it, grant needs --scope, --allow-subscribe and --allow-publish" },
+      { name: "scope", type: "string", value: "<a,b>", description: "capability scope for the bearer, from admin, agent-apps, agent-apps-account, agent-apps-manage, agent-skills, artifacts, artifacts-read, run, spawn, supervise, tags and role:<r> (with --full: default spawn,run,tags,artifacts,role:default; '' = none; spawn = may run agents, artifacts-read = may open files and not send them, role:<r> = may delegate role r)" },
       { name: "allow-subscribe", type: "string", value: "<a,b>", description: "channel read ACL (with --full: default > = all channels) - the user's envelope: their agents can never read beyond it" },
       { name: "allow-publish", type: "string", value: "<a,b>", description: "channel post ACL (with --full: default > = all channels) - also the envelope for their agents' posting" },
       { name: "role", type: "string", value: "<r>", description: "role (scopes the task-queue consumer)" },
@@ -987,7 +1026,7 @@ function validateGrantUsage(command: "auth" | "actor", mode: string | undefined,
   const values = flags as { owner?: string; sub?: string; role?: string; parent?: string; scope?: string; full?: boolean; "allow-subscribe"?: string; "allow-publish"?: string };
   const problems: string[] = [];
   const omitted = mode === "grant" && !values.full ? (["scope", "allow-subscribe", "allow-publish"] as const).filter((flag) => values[flag] === undefined) : [];
-  if (omitted.length) problems.push(`with ${omitted.map((flag) => `--${flag}`).join(", ")} left off: an omitted flag would be the WIDE default (scope spawn,run,tags,role:default, read '>', post '>')`);
+  if (omitted.length) problems.push(`with ${omitted.map((flag) => `--${flag}`).join(", ")} left off: an omitted flag would be the WIDE default (scope spawn,run,tags,artifacts,role:default, read '>', post '>')`);
   if (values.owner === undefined && values.sub === undefined) problems.push("with no --sub <IdP subject> (shown by `cotal login`) or --owner <u_…> to say whose actor it is");
   else if (values.owner !== undefined && values.sub !== undefined) problems.push("with both --sub and --owner: choose one explicit authority target");
   else if (values.owner === "" || values.sub === "") problems.push("with an empty --sub or --owner");
@@ -1021,7 +1060,7 @@ function validateGrantUsage(command: "auth" | "actor", mode: string | undefined,
 
 /** The ledger capabilities a grant's `--scope` may name, besides `role:<role>`: what the auth
  *  service, the manager and the views check a row's scope for. */
-const GRANT_CAPABILITIES = ["admin", "agent-apps", "artifacts", "run", "spawn", "supervise", "tags"] as const;
+const GRANT_CAPABILITIES = ["admin", "agent-apps", "agent-apps-account", "agent-apps-manage", "agent-skills", "artifacts", "artifacts-read", "run", "spawn", "supervise", "tags"] as const;
 
 function isGrantCapability(scope: string): boolean {
   if ((GRANT_CAPABILITIES as readonly string[]).includes(scope)) return true;

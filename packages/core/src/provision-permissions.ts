@@ -1,11 +1,16 @@
 import { spaceQuiescenceReaderGrants } from "./space-quiescence-resources.js";
 import { eventPayloadStream, eventPayloadSubject } from "./event-payloads.js";
+import { eventChannel } from "./event-channel.js";
 import { channelPolicy, routesClearOf, routesNotCovered } from "./channel-policy.js";
+import { LIVE_CHANNEL_ENDPOINT, LIVE_CHANNEL_FOLLOW } from "./live-channel-contract.js";
+import { LIVE_RIGHTS_ASK_COMMAND, LIVE_RIGHTS_ASK_MINT_ENABLED } from "./live-rights-wire.js";
+import { ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT } from "./artifacts-contract.js";
+import { CHECKED_ENDPOINT_INGRESS } from "./checked-endpoint-contract.js";
 import { lowerCallForbids } from "./call-forbid.js";
 import { observerPermissions } from "./provision-observer-permissions.js";
-import { spacePrefix, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
+import { spacePrefix, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, fanoutDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
-import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow, pinBaselineSelfLifecycleCapabilities, type EpCapability } from "./endpoint-grants.js";
+import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, artifactsReadCallerCapabilities, mayFetchArtifacts, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow, pinBaselineSelfLifecycleCapabilities, BASELINE_LIFECYCLE_ENDPOINT, personManagerScope, type EpCapability } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
 import { assertGeneration, epCallerReplyFilter, AUTH_ENDPOINT, EP_CMD_RETIRE_LIFECYCLE, type EpCaller } from "./endpoint-subjects.js";
 import { acceptedReadGrant, issuedHorizon } from "./issued-authority.js";
@@ -18,8 +23,8 @@ import { backupProfilePermissions, restoreProfilePermissions } from "./backup.js
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 import { channelRoute } from "./plugin-channel-route.js";
 import { pluginChannelProjectionSubject } from "./provision-service-permissions.js";
-import { channelHistoryRows, staticLabelPurgePermissions, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
-import { managerCallerPermissions, agentCallerPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, boundaryPauserPermissions, deliveryPermissions, membershipRwPermissions, presenceKeeperPermissions } from "./provision-permission-builders.js";
+import { channelHistoryRows, displayLabelHistoryReaderPermissions, staticLabelPurgePermissions, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
+import { managerCallerPermissions, agentCallerPermissions, fileSharerPermissions, sessionTransferPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, boundaryPauserPermissions, deliveryPermissions, membershipRwPermissions, presenceKeeperPermissions } from "./provision-permission-builders.js";
 
 
 /** Cred profiles. Each profile has an explicit permission arm and a lifetime classification. */
@@ -52,6 +57,7 @@ export type Profile =
   | "channel-writer" // channel-registry value-writes (channels set/default, spawn -f seed)
   | "channel-purger" // channel-writer + STREAM.PURGE.CHAT (web channel-delete)
   | "static-label-purger" // direct label-store cleanup on a space without an Auth service
+  | "display-label-history-reader" // host-only reader of one space's whole label store
   | "teardown" // the space-wide STREAM.DELETE holder (down -f space teardown)
   // Explicit legacy derived-membership File -> Memory conversion. The only other membership
   // STREAM.DELETE holder, exact to that backing stream and never standing.
@@ -67,6 +73,14 @@ export type Profile =
   // The person's caller of their agents' `agent` endpoints on a static space (SPEC 13.21): the
   // `owner` rows and their reply read, nothing else. Only the person's own command mints it.
   | "agent-caller"
+  // A service that stores files and gives each to one agent (SPEC 13.23): six `artifacts` commands
+  // (`describe` is one), their replies, a contract by its digest and its own inbox, nothing else. Its
+  // access ends with its rights row ({@link openFileSharer}).
+  | "file-sharer"
+  // One side of a saved session's way to another computer (SPEC 13.22): the `artifacts` commands of that side,
+  // their replies, a contract by its digest and its own inbox, nothing else. The name says the transfer and the
+  // side, and only the space's host gives it out.
+  | "session-transfer"
   // v0.4 control surface (SPEC §13.9): the per-instance endpoint serve credential — EXACTLY the
   // instance's registered rails + epoch-pinned egress, no agent baseline. Consumes only an
   // authorizeServeGrant-branded tuple; re-minted on takeover with the new epoch.
@@ -144,12 +158,13 @@ export function capabilityRole(token: string): string | undefined {
   return ROLE_CAPABILITY.exec(token)?.[1];
 }
 
-/** The `artifacts` capability (A1, draft): the `artifacts` endpoint's request rows, for an agent
- *  minted with this token only, appended without duplicates. The baseline never carries them, so a
+/** The `artifacts` capability (A1, draft): the `artifacts` endpoint's request rows, or with
+ *  `artifacts-read` alone the two that open a file. For an agent minted with one of the tokens only, appended without duplicates. The baseline never carries them, so a
  *  credential without the token is byte-identical to one minted before the endpoint existed. */
 function addArtifactsCapabilityRows(space: string, opts: MintOpts, caller: EpCaller, pub: string[], sub: string[]): void {
-  if (!opts.capabilities?.includes(ARTIFACTS_CAPABILITY)) return;
-  const rows = epCallerGrantRows(space, artifactsCallerCapabilities(), caller);
+  if (!mayFetchArtifacts(opts.capabilities)) return;
+  const all = opts.capabilities!.includes(ARTIFACTS_CAPABILITY);
+  const rows = epCallerGrantRows(space, all ? artifactsCallerCapabilities() : artifactsReadCallerCapabilities(), caller);
   for (const p of rows.pub) if (!pub.includes(p)) pub.push(p);
   for (const s of rows.sub) if (!sub.includes(s)) sub.push(s);
 }
@@ -159,12 +174,32 @@ function addAgentListingRows(space: string, opts: MintOpts, caller: EpCaller, pu
   const rows = listingGrantRows(space, caller, opts.listing);
   pub.push(...rows.pub);
   sub.push(...rows.sub);
-  if (opts.displayLabels || opts.displayLabelPurge) {
-    const issued = { ...caller, generation: assertGeneration(opts.listing.generation) };
-    const commands = [...(opts.displayLabels ? [...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY] : []),
-      ...(opts.displayLabelPurge ? [DISPLAY_LABEL_PURGE] : [])];
-    for (const command of commands)
-      pub.push(...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, issued));
+}
+
+/** The display label requests ride the generation that also carries the credential's listing question. */
+function addDisplayLabelRows(space: string, opts: MintOpts, caller: EpCaller, pub: string[]): void {
+  if (!opts.displayLabels && !opts.displayLabelPurge) return;
+  const issued = { ...caller, generation: assertGeneration(listingGenerationOf(opts)!) };
+  const commands = [...(opts.displayLabels ? [...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY] : []),
+    ...(opts.displayLabelPurge ? [DISPLAY_LABEL_PURGE] : [])];
+  for (const command of commands)
+    pub.push(...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, issued));
+}
+
+/** The generation a credential lists under: its listing generation, or its own when that one carries the listing. */
+function listingGenerationOf(opts: MintOpts): string | undefined {
+  return opts.listing?.generation ?? (opts.issued?.listing === true ? opts.issued.generation : undefined);
+}
+
+function addExplicitAgentCallerRows(space: string, opts: MintOpts, caller: EpCaller, caps: EpCapability[], pub: string[], sub: string[]): void {
+  if (opts.lifecycleUid !== undefined && assertLifecycleToken(opts.lifecycleUid) !== caller.uid)
+    throw new Error(`permissionsFor: opts.lifecycleUid "${opts.lifecycleUid}" disagrees with the principal's lifecycleUid "${caller.uid}" - one credential names ONE incarnation on the caller rail (SPEC 13.1/13.2)`);
+  const rows = epCallerGrantRows(space, caps, caller);
+  pub.push(...rows.pub);
+  for (const subject of rows.sub) if (!sub.includes(subject)) sub.push(subject);
+  if (opts.listing && opts.listingEndpointCalls === true) {
+    const listingCaller = { ...caller, generation: assertGeneration(opts.listing.generation) };
+    for (const cap of caps) pub.push(...epRequestGrantRows(space, cap, listingCaller));
   }
 }
 
@@ -182,9 +217,9 @@ export function taskRoles(role: string | undefined, capabilities: readonly strin
 /** The profiles whose credential carries caller rails, and can therefore be minted as an
  *  issuance (SPEC 13.15). Everything else is infrastructure or a one-shot with no rail to bind. */
 const ISSUABLE_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["agent", "control-caller-privileged", "control-caller-admin", "deployer", "manager-caller"]);
-/** The profiles whose credential holds endpoint request rows, issuable or not, and so the only ones a `call` forbid can lower into (SPEC 15.4). The six besides the issuable ones hold them for fixed endpoints only, and the channel purger holds its row with its listing generation, so a purger minted without one refuses the input. */
+/** The profiles whose credential holds endpoint request rows, issuable or not, and so the only ones a `call` forbid can lower into (SPEC 15.4). The seven besides the issuable ones hold them for fixed endpoints only, and the channel purger holds its row with its listing generation, so a purger minted without one refuses the input. */
 const CALLER_RAIL_PROFILES: ReadonlySet<Profile> = new Set<Profile>([
-  ...ISSUABLE_PROFILES, "channel-purger", "teardown", "retirement-requester", "environment-bootstrap", "environment-manager-executor", "run-mediator",
+  ...ISSUABLE_PROFILES, "channel-purger", "teardown", "retirement-requester", "environment-bootstrap", "environment-manager-executor", "run-mediator", "file-sharer", "session-transfer",
 ]);
 /** The operator instruments: the only profiles issued with no source and no presence key of their own. */
 const INSTRUMENT_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["control-caller-privileged", "control-caller-admin", "deployer"]);
@@ -248,6 +283,30 @@ export function refuseRemovedMintOptions(opts: MintOpts): void {
 
 function loweredPermissions(profile: Profile, space: string, pr: MintPrincipal, opts: MintOpts, seeActivation: SeeActivation): Record<string, unknown> {
   refuseRemovedMintOptions(opts);
+  if (opts.mediatedChannels !== undefined && (opts.mediatedChannels !== true || profile !== "agent" || opts.ledgerKind === "interactive"))
+    throw new Error("mediatedChannels requires a non-interactive agent credential");
+  if (opts.mediatedOwnEvents !== undefined && (opts.mediatedOwnEvents !== true || profile !== "agent" ||
+      opts.mediatedChannels !== true || opts.ledgerKind !== "managed-agent"))
+    throw new Error("mediatedOwnEvents requires a mediated managed-agent credential");
+  if (opts.mediatedChannelFollow !== undefined && (opts.mediatedChannelFollow !== true || profile !== "agent" ||
+      opts.mediatedChannels !== true || opts.ledgerKind !== "managed-agent"))
+    throw new Error("mediatedChannelFollow requires a mediated managed-agent credential");
+  if (opts.endpointCapabilities?.some(cap => cap.endpoint === LIVE_CHANNEL_ENDPOINT &&
+      (cap.command === LIVE_CHANNEL_FOLLOW || cap.command === "*")) && !opts.mediatedChannelFollow)
+    throw new Error("follow requires the mediated channel profile");
+  if (opts.mediatedChannelPost !== undefined && (opts.mediatedChannelPost !== true ||
+      (profile !== "delivery" && (profile !== "agent" || opts.mediatedChannels !== true))))
+    throw new Error("mediatedChannelPost requires the delivery or mediated agent credential");
+  if (opts.mediatedManagerIngress !== undefined && (opts.mediatedManagerIngress !== true || profile !== "agent" || opts.mediatedChannels !== true))
+    throw new Error("mediatedManagerIngress requires a mediated agent credential");
+  if (opts.mediatedArtifactIngress !== undefined && (opts.mediatedArtifactIngress !== true || profile !== "agent" || opts.mediatedChannels !== true))
+    throw new Error("mediatedArtifactIngress requires a mediated agent credential");
+  if (opts.checkedEndpointIngress !== undefined && (opts.checkedEndpointIngress !== true || profile !== "agent" ||
+      opts.ledgerKind !== "managed-agent" || opts.mediatedChannels !== true || !opts.issued))
+    throw new Error("checkedEndpointIngress requires an issued service-checked managed agent credential");
+  if (!LIVE_RIGHTS_ASK_MINT_ENABLED && opts.endpointCapabilities?.some(cap =>
+    cap.endpoint === LIVE_CHANNEL_ENDPOINT && (cap.command === LIVE_RIGHTS_ASK_COMMAND || cap.command === "*")))
+    throw new Error("the delivery right request is not enabled for credential minting");
   const built = profilePermissions(profile, space, pr, opts, seeActivation);
   const lowered = opts.callForbids === undefined ? built : lowerCallForbids(space, built, opts.callForbids);
   return withLegacyPluginChannelDeny(space, lowered, opts.pluginChannelsEnabled);
@@ -267,7 +326,7 @@ export function mintPermissionsFor(
 }
 
 function agentResolveGeneration(opts: MintOpts): string {
-  const generation = opts.listing?.generation ?? (opts.issued?.listing === true ? opts.issued.generation : undefined);
+  const generation = listingGenerationOf(opts);
   if (generation === undefined) throw new Error("mintPermissionsFor: an activated agent requires a listing generation");
   if (issuedHorizon(generation) <= Math.floor(Date.now() / 1000))
     throw new Error("mintPermissionsFor: an activated agent requires a live listing generation");
@@ -285,11 +344,19 @@ function checkSeeSwap(profile: Profile, opts: MintOpts, seeActivation: SeeActiva
     throw new Error("mintPermissionsFor: an activated profile cannot add explicit registry resolve or unpinned describe grants");
 }
 
+function refusePersonCommands(opts: MintOpts): void {
+  for (const { endpoint, command } of opts.endpointCapabilities ?? []) {
+    const scope = endpoint === BASELINE_LIFECYCLE_ENDPOINT ? personManagerScope(command) : undefined;
+    if (scope) throw new Error(`${command} requires a signed-in person's explicit ${scope} scope on a Manager.`);
+  }
+}
+
 function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, opts: MintOpts, seeActivation: SeeActivation): Record<string, unknown> {
   // Guard the connId BEFORE any profile builds `_INBOX_<connId>.>`: in user mode connId is a client-
   // chosen nonce (untrusted), so a metacharacter here would escalate the inbox grant to every inbox.
   // Assert once, for all profiles (each early-returning profile builds its own inbox from pr.connId).
   assertInboxConnId(pr.connId);
+  refusePersonCommands(opts);
   // Extraneous serve-artifact refusal, hoisted ABOVE the profile dispatch: every early-return
   // profile (delivery/supervisor/observer/...) must refuse it too, not just the agent tail, or a
   // misconfigured sensitive mint is silently masked (MintOpts: every other profile refuses it).
@@ -304,8 +371,10 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     throw new Error(`permissionsFor: a listing generation does not ride the "${profile}" view (SPEC 13.15)`);
   if (opts.listing && opts.issued)
     throw new Error("permissionsFor: an issued credential lists under its own generation; a listing generation beside it is refused (SPEC 13.15)");
+  if (opts.listingEndpointCalls && (profile !== "agent" || !opts.listing || !opts.ledgerKind))
+    throw new Error("permissionsFor: listing endpoint calls require a ledger-backed agent with a listing generation");
   checkSeeSwap(profile, opts, seeActivation);
-  if (opts.displayLabels && (profile !== "agent" || !opts.listing || !opts.ledgerKind || !opts.capabilities?.includes(TAGS_CAPABILITY)))
+  if (opts.displayLabels && (profile !== "agent" || !listingGenerationOf(opts) || !opts.ledgerKind || !opts.capabilities?.includes(TAGS_CAPABILITY)))
     throw new Error("permissionsFor: display labels require a ledger-backed user callout mint with tags and a listing generation");
   if (opts.displayLabelPurge && (profile !== "agent" || !opts.listing || opts.ledgerKind !== "interactive" || !opts.capabilities?.includes(DISPLAY_LABEL_PURGE_SCOPE)))
     throw new Error("permissionsFor: display label purge requires a ledger-backed user callout mint with admin and a listing generation");
@@ -331,11 +400,13 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     throw new Error(`permissionsFor: governedRead is the observer and admin read policy and "${profile}" mints no governed rows, so it would be dropped (SPEC 15.4)`);
   if (isEnvironmentManagerProfile(profile)) return environmentManagerPermissions(profile, space, pr, opts.environmentManager);
   if (opts.environmentManager) throw new Error(`permissionsFor: environmentManager pins cannot ride ${profile}`);
-  if (profile === "delivery") return deliveryPermissions(space, pr, opts.pluginChannelsEnabled); // scoped server-side Plane-3 infra
+  if (profile === "delivery") return deliveryPermissions(space, pr, opts.pluginChannelsEnabled, opts.mediatedChannelPost); // scoped server-side Plane-3 infra
   if (profile === "artifact-data") return artifactDataPermissions(space, pr);
   if (profile === "artifact-sweeper") return artifactSweeperPermissions(space, pr);
   if (profile === "manager-caller") return managerCallerPermissions(space, pr, opts);
   if (profile === "agent-caller") return agentCallerPermissions(space, pr);
+  if (profile === "file-sharer") return fileSharerPermissions(space, pr);
+  if (profile === "session-transfer") return sessionTransferPermissions(space, pr);
   if (profile === "membership-rw") return membershipRwPermissions(space, pr); // scoped graph-feed reader/writer
   if (profile === "supervisor") return supervisorPermissions(space, pr); // always-on daemon
   if (profile === "provisioner") return provisionerPermissions(space, pr, opts); // ephemeral onboarding authority
@@ -460,6 +531,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "channel-writer") return channelWriterPermissions(space, pr); // channel-registry writes
   if (profile === "channel-purger") return channelPurgerPermissions(space, pr, opts.listing);
   if (profile === "static-label-purger") return staticLabelPurgePermissions(space, pr);
+  if (profile === "display-label-history-reader") return displayLabelHistoryReaderPermissions(space, pr);
   if (profile === "teardown") return teardownPermissions(space, pr, opts.transferStreams ?? []); // space-wide STREAM.DELETE holder
   if (profile === "membership-store-recreate") return membershipStoreRecreatePermissions(space, pr);
   if (profile === "issued-store-recreate") return issuedStoreRecreatePermissions(space, pr); // the two issued-authority stores only
@@ -479,7 +551,10 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "run-mediator") {
     if (!opts.runMediator) throw new Error("permissionsFor: run-mediator requires opts.runMediator for one run and attempt");
     const g = runMediatorGrants(space, opts.runMediator, pr.connId);
-    return { pub: { allow: g.publish, deny: [pluginChannelProjectionSubject(space)] }, sub: { allow: g.subscribe } };
+    // An auth-service mint keeps the chat-stream delete row, and that row also names the delivery
+    // service's one shared consumer. Deny exactly that subject.
+    const fanout = opts.runMediator.channelPart === "none" ? [`$JS.API.CONSUMER.DELETE.${chatStream(space)}.${fanoutDurable()}`] : [];
+    return { pub: { allow: g.publish, deny: [pluginChannelProjectionSubject(space), ...fanout] }, sub: { allow: g.subscribe } };
   }
   if (profile === "run-operator") {
     if (!opts.runOperator)
@@ -514,7 +589,10 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // participant, reachable by DM and visible on the roster. channelPolicy re-asserts every channel at
   // the mint chokepoint: a policy channel must equal its wire token, or the grant would alias the ACL.
   const mode = opts.pluginChannelsEnabled ? "isolated" : "legacy";
-  const policy = channelPolicy(space, pr, opts, mode);
+  const nativeChannels = opts.mediatedChannels !== true;
+  const policy = channelPolicy(space, pr, nativeChannels ? opts : {
+    ...opts, allowSubscribe: [], allowPublish: [], literalSubscribe: [], literalPublish: [],
+  }, mode);
   const allowPublish = policy.publish, allowSubscribe = policy.subscribe;
   if (!pr.lifecycleUid)
     throw new Error("permissionsFor(agent): a lifecycleUid is required - the agent's dm/dlv/chathist grants are lifecycle-keyed exact names (SPEC 13.1)");
@@ -523,10 +601,12 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   const DLV = dlvStream(space), dlvD = dlvDurable(pr.owner, pr.actor, uid); // Plane-3 per-member delivery (bind-only when channel-readable)
   const roles = taskRoles(opts.role, opts.capabilities);
   const readRoutes = allowSubscribe.map(channel => channelRoute(space, "*", "*", channel, mode));
+  const ownEventRoute = opts.mediatedOwnEvents === true ? channelRoute(space, pr.owner, pr.actor, eventChannel(pr), mode) : undefined;
   const pubAllow = [
     // peer publish — owner+actor identity + channel scope, built from the real builders. Default-deny:
     // ONLY the declared allowPublish channels (none by default) get a chat-publish grant.
     ...allowPublish.map((ch) => channelRoute(space, pr.owner, pr.actor, ch, mode).subject),
+    ...(ownEventRoute ? [ownEventRoute.subject] : []),
     unicastSubject(space, "*", "*", pr.owner, pr.actor), // inst.*.*.<o>.<a> — DM any instance, as me
     anycastSubject(space, "*", pr.owner, pr.actor), //  svc.*.<o>.<a>   — anycast any role, as me
     // Self stop/despawn rides the v0.4 ep baseline (`stop` self-mode) — the manager `ctl` rail is
@@ -572,10 +652,12 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     // CONSUMER.CREATE.<CHAT> / .> deny here: NATS deny beats allow, which would also kill these.
     // A create whose filter overlaps a read deny is omitted: the allowed part of a wider filter is not a finite set of
     // filters, and a consumer holds every message its filter matches (SPEC 15.4). The names go to the trusted reader.
-    ...channelHistoryRows(chatHistD, routesClearOf(readRoutes, policy.subscribeDeny)),
-    `$JS.API.CONSUMER.INFO.${CHAT}.${chatHistD}`,
-    `$JS.API.CONSUMER.MSG.NEXT.${CHAT}.${chatHistD}`,
-    `$JS.API.CONSUMER.DELETE.${CHAT}.${chatHistD}`,
+    ...(nativeChannels || ownEventRoute ? [
+      ...channelHistoryRows(chatHistD, routesClearOf(ownEventRoute ? [ownEventRoute] : readRoutes, policy.subscribeDeny)),
+      `$JS.API.CONSUMER.INFO.${CHAT}.${chatHistD}`,
+      `$JS.API.CONSUMER.MSG.NEXT.${CHAT}.${chatHistD}`,
+      `$JS.API.CONSUMER.DELETE.${CHAT}.${chatHistD}`,
+    ] : []),
     // DM consumer: BIND ONLY — info/fetch/ack its own pre-created durable, never create.
     `$JS.API.CONSUMER.INFO.${DM}.${dmD}`,
     `$JS.API.CONSUMER.MSG.NEXT.${DM}.${dmD}`,
@@ -673,12 +755,14 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     seeActivation === "activated" ? agentResolveGeneration(opts) : undefined,
     staticManagerInstanceId);
   pubAllow.push(...baseline.pub);
+  addMediatedCallerRows(space, opts, epCaller, pubAllow);
   if (opts.issued) pubAllow.push(acceptedReadGrant(space, opts.issued.acceptedToken));
   const epSub: string[] = [...baseline.sub];
   // The registry's listing question rides the issued rail (SPEC 13.20): under the credential's own
   // generation when its issuance carries it, else under a listing generation.
   if (opts.issued?.listing) pubAllow.push(...epRequestGrantRows(space, REGISTRY_ENDPOINTS_GRANT, epCaller));
   addAgentListingRows(space, opts, epCaller, pubAllow, epSub);
+  addDisplayLabelRows(space, opts, epCaller, pubAllow);
   // BOTH HALVES OF THE ROLLUP, NOT JUST `pub`. `epCallerGrantRows` returns `{pub, sub}` and its
   // `sub` is the per-goal progress row its own docblock promises: "a goal-bearing capability
   // (spawn/launch) adds ONE per-endpoint epGoalProgressGrantRow - the caller may follow its OWN
@@ -687,20 +771,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // terminal had already been committed (#610). `spawn` is goal-bearing, so this `sub` is never
   // empty here - the row was computed correctly and discarded one property access short of the
   // credential.
-  if (opts.capabilities?.includes("spawn")) {
-    const rows = epCallerGrantRows(space, routedCaps(spawnCallerCapabilities(pr.owner)), epCaller);
-    pubAllow.push(...rows.pub);
-    for (const s of rows.sub) if (!epSub.includes(s)) epSub.push(s);
-  }
-  // The `run` capability (SPEC 14.3): the manager-hosted workflow-run rows PLUS the spawn set a
-  // program's own spawns need. Rows already minted by `spawn` above are exact duplicates and the
-  // dedupe below folds them; the `sub` half carries the same goal-follow row for the same reason
-  // the spawn branch keeps it.
-  if (opts.capabilities?.includes("run")) {
-    const rows = epCallerGrantRows(space, routedCaps(runCallerCapabilities(pr.owner)), epCaller);
-    for (const p of rows.pub) if (!pubAllow.includes(p)) pubAllow.push(p);
-    for (const s of rows.sub) if (!epSub.includes(s)) epSub.push(s);
-  }
+  addAgentStartRows(space, opts, epCaller, routedCaps, pubAllow, epSub);
   addArtifactsCapabilityRows(space, opts, epCaller, pubAllow, epSub);
   if (opts.capabilities?.includes("admin"))
     // The admin capability grants the admin instrument set on the ep rails, the set a
@@ -717,13 +788,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   const principalRoute = principalRouteRows(space, pr, opts, uid);
   pubAllow.push(...principalRoute.pub);
   epSub.push(...principalRoute.sub);
-  if (opts.endpointCapabilities?.length) {
-    if (opts.lifecycleUid !== undefined && assertLifecycleToken(opts.lifecycleUid) !== uid)
-      throw new Error(`permissionsFor: opts.lifecycleUid "${opts.lifecycleUid}" disagrees with the principal's lifecycleUid "${uid}" - one credential names ONE incarnation on the caller rail (SPEC 13.1/13.2)`);
-    const rows = epCallerGrantRows(space, routedCaps(opts.endpointCapabilities), epCaller);
-    pubAllow.push(...rows.pub);
-    for (const s of rows.sub) if (!epSub.includes(s)) epSub.push(s);
-  }
+  if (opts.endpointCapabilities?.length) addExplicitAgentCallerRows(space, opts, epCaller, routedCaps(opts.endpointCapabilities), pubAllow, epSub);
   // Explicit create-deny (defense-in-depth over default-deny) on the two streams whose
   // create-time filter_subject is the attack surface — DM (private content) and TASK
   // (cross-role work-stealing). Covers the bare ephemeral form (no trailing token), the
@@ -748,7 +813,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // with NO manager: join = nc.subscribe, broker-enforced per-subscribe, no consumer name to confine,
   // so an open ACL needs no enumeration. This sub.allow grant IS the live read path — there is no
   // per-instance chat durable; the durable backstop is Plane-3 (delivery-daemon fan-out → per-member DELIVER).
-  const subChat = readRoutes.map(({ subject }) => subject);
+  const subChat = [...readRoutes.map(({ subject }) => subject), ...(ownEventRoute ? [ownEventRoute.subject] : [])];
   const payloadReads = policy.payloadReads;
   if (opts.eventPayloads !== false) pubAllow.push(eventPayloadSubject(space, pr.owner, pr.actor));
   const payloadReaders = Array.from({ length: HISTORY_READERS }, (_, i) => historyReaderConsumer(pr.readerId ?? pr.connId, i));
@@ -785,6 +850,39 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   const takeReplies = roles.map((role) => `${takeSubject(space, role, pr.owner, pr.actor)}.>`);
   const subDeny = [...policy.subscribeDeny, ...policy.payloadDeny];
   return { pub: { allow: pubAllow, deny: pubDeny }, sub: { allow: [inbox, deliveryReplies, ...takeReplies, ...livenessReplies, ...subChat, ...payloadReads, ...epSub], ...(subDeny.length ? { deny: subDeny } : {}) } };
+}
+
+function addMediatedCallerRows(space: string, opts: MintOpts, caller: EpCaller, publish: string[]): void {
+  if (opts.mediatedChannelFollow) publish.push(...epRequestGrantRows(space, { endpoint: LIVE_CHANNEL_ENDPOINT, command: LIVE_CHANNEL_FOLLOW }, caller));
+  if (opts.checkedEndpointIngress) publish.push(...epRequestGrantRows(space, CHECKED_ENDPOINT_INGRESS, caller));
+  if (opts.mediatedChannelPost) publish.push(...epRequestGrantRows(space, { endpoint: LIVE_CHANNEL_ENDPOINT, command: "post" }, caller));
+  if (LIVE_RIGHTS_ASK_MINT_ENABLED && opts.mediatedChannels)
+    publish.push(...epRequestGrantRows(space, { endpoint: LIVE_CHANNEL_ENDPOINT, command: LIVE_RIGHTS_ASK_COMMAND }, caller));
+  if (opts.mediatedManagerIngress) {
+    for (const command of ["live-spawn", "live-run-start"])
+      publish.push(...epRequestGrantRows(space, { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }, caller));
+    publish.push(...epRequestGrantRows(space, { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "despawn",
+      target: { mode: "owner", tOwner: caller.owner } }, caller));
+  }
+  if (opts.mediatedArtifactIngress) {
+    for (const command of ARTIFACTS_COMMANDS)
+      publish.push(...epRequestGrantRows(space, { endpoint: ARTIFACTS_ENDPOINT, command: `live-${command}` }, caller));
+  }
+}
+
+/** Run includes spawn; keep each request and goal-follow row only once. */
+function addAgentStartRows(space: string, opts: MintOpts, caller: EpCaller, route: (caps: EpCapability[]) => EpCapability[],
+  publish: string[], subscribe: string[]): void {
+  if (opts.capabilities?.includes("spawn")) {
+    const rows = epCallerGrantRows(space, route(spawnCallerCapabilities(caller.owner)), caller);
+    publish.push(...rows.pub);
+    for (const subject of rows.sub) if (!subscribe.includes(subject)) subscribe.push(subject);
+  }
+  if (opts.capabilities?.includes("run")) {
+    const rows = epCallerGrantRows(space, route(runCallerCapabilities(caller.owner)), caller);
+    for (const subject of rows.pub) if (!publish.includes(subject)) publish.push(subject);
+    for (const subject of rows.sub) if (!subscribe.includes(subject)) subscribe.push(subject);
+  }
 }
 
 export { INSTRUMENT_PROFILES };

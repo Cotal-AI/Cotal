@@ -2,7 +2,9 @@
  *  turn and ask): poll and deadline bounds, seat and agent-handle readings, the permit and supervise
  *  readers, and the spawn despawn target. A leaf: it imports no sibling of the handler. */
 import {
+  AGENT_ASLEEP_DETAIL,
   replyTargetUnmapped,
+  type EpAttributedReply,
   type EpError,
   type GoalResultFact,
 } from "@cotal-ai/core";
@@ -38,14 +40,21 @@ export const WAIT_POLL_MS = 2_000;
 /** The budgets this host meters for an agent, read from the spawn's `permits` record. */
 export type AgentPermits = { turns?: number; wallClockMs?: number };
 
-/** What an `expired` turn refusal shows. The placed host speaks for its own seat. A class-rail
- *  target-unmapped refusal says only that no member the call reached maps the seat: in a space with
- *  more than one manager a live seat on a member it missed answers the same as a dead one. */
-export function seatDownReading(err: EpError, host: string | undefined): string {
+/** The Manager refused a turn because its agent is asleep or is being put to sleep. Nothing was submitted. */
+export const isAsleepRefusal = (err: EpError): boolean => err.details?.some((d) => d.kind === AGENT_ASLEEP_DETAIL) ?? false;
+
+/** What an `expired` turn refusal shows. The placed host speaks for its own seat, and so does the
+ *  `allocator`, the manager that started it. A target-unmapped refusal from another member says only
+ *  that this member does not map the seat: a live seat on a manager that did not answer reads the
+ *  same as a dead one. */
+export function seatDownReading({ reply, responder }: EpAttributedReply, host: string | undefined, allocator: string | undefined): string {
   if (host !== undefined) return `found the agent down on its placed host ${host}`;
-  return replyTargetUnmapped(err)
-    ? "found the agent down or unreachable (no manager the class rail reached maps it; a live seat on a member the call missed answers the same)"
-    : "found the agent down";
+  if (reply.ok || !replyTargetUnmapped(reply.error)) return "found the agent down";
+  if (allocator === undefined)
+    return "found the agent down or unreachable (no manager the class rail reached maps it; a live seat on a member the call missed answers the same)";
+  return responder.instanceId === allocator
+    ? `found the agent down on the manager that started it, ${allocator}`
+    : `found the agent unreachable (the manager that started it, ${allocator}, did not answer, and no other manager the call reached runs it)`;
 }
 
 /** The restart budget this host asks the manager to enforce for a spawn. */
@@ -115,13 +124,20 @@ export const GOAL_POLL_MS = 2_000;
  *  broker, not the spawn itself — the spawn's own outcome rides the goal terminal. */
 export const SPAWN_ACCEPT_DEADLINE_MS = 30_000;
 
-export const SPAWN_CWD_DESCRIBE_DEADLINE_MS = 10_000;
+/** How long a describe of the manager's commands goes on asking. */
+export const DESCRIBE_DEADLINE_MS = 10_000;
 export const SPAWN_CWD_LOOKUP_ATTEMPTS = 2;
 /** Combined budget for describing the pinned manager and timing out on every directory lookup. */
-export const SPAWN_CWD_TIMEOUT_BUDGET_MS = SPAWN_CWD_DESCRIBE_DEADLINE_MS + SPAWN_CWD_LOOKUP_ATTEMPTS * SPAWN_ACCEPT_DEADLINE_MS;
+export const SPAWN_CWD_TIMEOUT_BUDGET_MS = DESCRIBE_DEADLINE_MS + SPAWN_CWD_LOOKUP_ATTEMPTS * SPAWN_ACCEPT_DEADLINE_MS;
 
 /** Bound on the manager's synchronous `turn` ACCEPT reply (the relay registration, not the yield). */
 export const TURN_ACCEPT_DEADLINE_MS = 30_000;
+
+/** How many times a turn bound to the manager that started its seat is sent on the class rail. Another
+ *  member refuses the bind before anything runs, so each trip reaches that manager with probability
+ *  1/m in a space of m managers: all of them miss with probability about 1e-16 for m = 4 and 3e-4 for
+ *  m = 16. */
+export const ALLOCATOR_TRIPS = 128;
 
 /** How many class-rail calls a despawn, a relay withdrawal or a lapse's inspect sends before it stops
  *  waiting for the one manager that holds its goal (the spawn's allocator, the relay's accepter) to

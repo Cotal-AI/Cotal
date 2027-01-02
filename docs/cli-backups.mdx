@@ -172,10 +172,15 @@ link or use a path that avoids it.
 A full artifact of an authenticated space
 restores only into a root that still holds the trust state it was taken under, so it cannot move to
 another machine or a fresh root. `backup create`, `backup inspect` and `backup verify` say so in a
-`Restores into` row, and their JSON carries `trustBound`. A registry restore does not check the trust
-state, so `--only registry` still restores such an artifact's channel settings. When a full restore
-refuses `CONFLICT` because the trust state moved, its Next names that `--only registry` restore for an
-artifact that holds the registry.
+`Restores into` row, and their JSON carries `trustBound`. A full restore can succeed after later
+revocations of the same account. The root records revocations from `cotal auth revoke-credential`
+and from the files service taking over a registration when the space starts. It keeps the last 64
+records per space. Restore reports how many revocations occurred since the backup. It refuses if
+the backup needs a record beyond those 64 or if an intervening change was never recorded.
+A backup taken before a revocation that an earlier release did not record still cannot be restored in full.
+A registry restore does not check the trust state, so `--only registry` still restores such an
+artifact's channel settings. When a full restore refuses `CONFLICT` because the trust state moved,
+its Next names that `--only registry` restore for an artifact that holds the registry.
 
 File integrity is not a signature or a restore proof. Matching a manifest does not authenticate
 its author, verify snapshot semantics or prove existing trust will accept a restore. `backup
@@ -538,6 +543,19 @@ anything starts, naming the value given and the recorded one. The Next resumes w
 
 ## Seat checkpoint admission
 
+On a user-auth mesh, a retained agent starts with the capabilities and channel permissions its
+lifecycle holds at resume time. It joins only channels it may still read.
+
+The reference Manager leaves agents asleep after a computer restart. Automatic recovery is off.
+A Manager that checks for automatic recovery must save a Stop even before its first recovery
+check. If it cannot identify the run or confirm the cancellation, it reports `unavailable`.
+A launch reservation alone does not prove that the agent ran or opened its conversation.
+
+The Manager records restart decisions on the computer that ran the agent. Backups don't contain
+these local records. After a restore an agent that ended without a start stays asleep.
+A whole-disk rollback can replace the local records too. A restored access ledger cannot prove
+whether someone revoked access after the backup.
+
 **Admitting a seat checkpoint.** An ordinary `up` from a preserved cut admits that cut's seat
 checkpoints before it journals the resume attempt and before any process starts, so a refusal costs
 nothing. Three gates run in order, each naming what it saw.
@@ -550,8 +568,10 @@ nothing. Three gates run in order, each naming what it saw.
    this host's. A differing revision is refused with both digests and the remedy, and there is no
    override: the checkpoint carries the recorded digest and not the config bytes, so nothing could
    run the seat under the recorded revision, and the manager re-digests the same file and refuses
-   drift on its own. This gate has no blanket override, which is the only reason the next one may
-   have one.
+   drift on its own. The shipped default persona is an exception at both places: an update replaces
+   an untouched older copy, and an agent that started from it resumes with the permissions it had.
+   A launch config that is now a link, or anything else that is not a regular file, is refused too.
+   This gate has no blanket override, which is the only reason the next one may have one.
 3. *Recency.* `capturedAt` is compared to this host's clock against the horizon the record carries.
    Inside it, the seat resumes. Outside it, `up` refuses and prints the capture instant, the clock
    reading and the horizon; `--accept-stale-checkpoint` admits it anyway and the exercised consent
@@ -590,13 +610,15 @@ single generation is claimed, `up` puts each admitted seat's captured bytes back
 costs nothing for the same reason a gate failure does: no claim has been made and nothing has
 started.
 
-A restore never moves or replaces the destination's own control directory. Promotion replaces the
-entire seat working directory, so restore refuses a seat whose `cwd` holds a `.cotal/` directory
-directly or contains the workspace being resumed. The check runs before that seat is staged and
-before any working tree moves. The refusal names the control directory and asks you to give the
-seat a working tree that is not a workspace root and does not contain the workspace being resumed.
+A folder-only checkpoint leaves the working folder in place. The folder must already exist and can
+be the Manager's workspace root with its `.cotal/` directory. Resume places any captured session
+files and claims custody as usual.
 
-Each seat is staged beside its own `cwd`, in `<cwd>.incoming`:
+A Git checkpoint replaces the entire working directory. Before staging it, restore refuses if the
+working directory holds its own `.cotal/` or would move the active workspace's `.cotal/` aside. The
+refusal names the control directory.
+
+Each Git working tree is staged beside its own `cwd`, in `<cwd>.incoming`:
 
 1. every recorded digest is verified again over the files as they are now;
 2. the bundle is cloned into `<cwd>.incoming`, which is refused when that path already exists;
@@ -607,7 +629,7 @@ Each seat is staged beside its own `cwd`, in `<cwd>.incoming`:
    worktree, and `--allow-empty` is why a seat with a clean tree is still restorable;
 5. the untracked archive is extracted.
 
-Every seat stages before any seat is promoted. Promotion moves an existing `cwd` aside to
+Every Git working tree is staged before any is promoted. Promotion moves an existing `cwd` aside to
 `<cwd>.superseded.<timestamp>` and renames the staging directory into place, then puts the session
 pointer and store files where the destination's connector reads them, then re-reads
 `git status --porcelain` in the promoted tree and compares it to the status the checkpoint recorded.
@@ -648,7 +670,8 @@ space trust bundle before staging, including nkeys, seed matches, JWTs, signers,
 full restores commit to the validated operator, system-account, data-account, and active-signer root
 chain in addition to the static/user authority fingerprint. Because the system account is part of that
 commitment, a [`cotal up --rotate-sys`](cli-startup-reference.mdx#up) makes every full artifact taken before it unrestorable
-against this root: take a fresh full backup after each rotation. [`cotal clean all`](cli-shutdown.mdx#clean) removes
+against this root. Take a fresh full backup after each rotation. A change to the services the account
+imports also blocks a full restore of a backup taken before that change. [`cotal clean all`](cli-shutdown.mdx#clean) removes
 the space trust itself, so it does the same. Such an artifact still restores its registry with
 `--only registry`, and chat and DM history start empty. The composed commitment is revalidated
 immediately before store mutation and never includes secret seeds. Restore never creates fresh auth.
@@ -667,6 +690,13 @@ state into attempt-owned sanitized files, and the target is restored solely from
 the attempt-owned target; after it, ambiguity preserves both stores and records forward-repair
 recourse. The cooperative maintenance lock excludes Cotal commands, not arbitrary raw NATS processes.
 
+A full restore gives the local Manager and files service a new epoch when the backup contains their
+registration and the root has their serving identity. If the replaced store's epochs cannot be read,
+the restore uses the clock and the evidence it could read. If startup is interrupted, `cotal up` from
+the same folder continues with the recorded epoch.
+Registry restores still start with empty service records. A restore already begun by an older release
+keeps that release's recovery behavior. The new epoch does not revoke old credentials or prove that
+it was never used if all newer evidence was lost.
 
 ## Bootstrap broker authority
 

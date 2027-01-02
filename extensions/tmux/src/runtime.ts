@@ -3,9 +3,11 @@ import {
   registry,
   SpawnRefused,
   confirmWatch,
+  pinProcess,
   type AgentHandle,
   type ConfirmPane,
   type LaunchSpec,
+  type PinnedProcess,
   type Runtime,
   type RuntimeProvider,
   type RuntimeReference,
@@ -18,6 +20,17 @@ const GRACE_MS = 1_500;
 /** Bounds the startup-confirm watch's Enter and close, because the watch runs on the manager's event
  *  loop; the driver bounds its reads. */
 const CONFIRM_CALL = { timeoutMs: 1_000 };
+
+/** The pane's own process, for {@link AgentHandle.program}. Its pid is read from tmux right before, so it is still that process.
+ *  It is pinned only when it leads its own process group, as the program of a pane does: ending it then reaches no other pane. */
+function pinPane(pid: string | undefined): PinnedProcess | undefined {
+  try {
+    const pinned = pid === undefined ? undefined : pinProcess(Number(pid));
+    return pinned?.group === pinned?.pid ? pinned : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Spawns each agent into its own new tmux window in a shared per-space session, so
@@ -71,7 +84,7 @@ export class TmuxRuntime implements Runtime {
     } finally {
       this.closeBootstrap(bootstrap);
     }
-    const { windowId, paneId, serverPid } = window;
+    const { windowId, paneId, serverPid } = window, program = pinPane(window.panePid);
 
     // A restarted tmux server reuses window and pane ids, so the watch acts only on the one that opened
     // this window. It ends the seat's pane, wherever it is now: the window may hold another pane by then.
@@ -92,7 +105,7 @@ export class TmuxRuntime implements Runtime {
       },
     });
 
-    return this.handle(name, windowId, paneId, serverPid, () => startup);
+    return this.handle(name, windowId, paneId, serverPid, program, () => startup);
   }
 
   /** Close the shell window a spawn's new session opened with, by its exact `=session:@N` target. A
@@ -107,7 +120,7 @@ export class TmuxRuntime implements Runtime {
   }
 
   /** The handle follows its seat's pane on the server that opened it, for both spawn and adoption. */
-  private handle(name: string, windowId: string, paneId: string, serverPid: string, startupOutcome?: () => StartupOutcome): AgentHandle {
+  private handle(name: string, windowId: string, paneId: string, serverPid: string, program: PinnedProcess | undefined, startupOutcome?: () => StartupOutcome): AgentHandle {
     const call = { server: serverPid };
     return {
       name,
@@ -115,6 +128,7 @@ export class TmuxRuntime implements Runtime {
       ...(startupOutcome ? { startupOutcome } : {}),
       // Durable enough for a successor manager to close this window if this one dies (see reap).
       reference: { kind: "tmux", id: `${serverPid}.${windowId}.${paneId}` },
+      ...(program ? { program } : {}),
       status: () => {
         try {
           return tmux.paneState(paneId, serverPid);
@@ -171,7 +185,13 @@ export class TmuxRuntime implements Runtime {
     if (!tmux.windowSessions(windowId).includes(this.session))
       throw new Error(`tmux runtime: window ${windowId} is not in session "${this.session}"`);
     if (tmux.paneState(paneId, serverPid) !== "running") throw new Error(`tmux runtime: pane ${paneId} has exited`);
-    return this.handle(windowId, windowId, paneId, serverPid);
+    let pid: string | undefined;
+    try {
+      pid = tmux.panePid(paneId, serverPid);
+    } catch {
+      // The pane was listed as running above, so the agent is taken back without its program.
+    }
+    return this.handle(windowId, windowId, paneId, serverPid, pinPane(pid));
   }
 
   /** Close a window an earlier manager opened, by the reference its handle carried, and prove the

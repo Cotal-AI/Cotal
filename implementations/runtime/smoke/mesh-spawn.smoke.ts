@@ -61,6 +61,10 @@ import {
   readRunRecord,
   newTakeoverId,
   EpEnvelopeError,
+  lifecycleBlocked,
+  parseEndpointReply,
+  parseEpSubject,
+  replyRefusedBeforeEffect,
   BIND_SPLIT_REISSUES,
   type EpCommandDef,
   type ResolvedService,
@@ -68,7 +72,7 @@ import {
   type EpCaller,
   type GoalRef,
 } from "@cotal-ai/core";
-import { Cancelled, EffectError, digest, type JournalEntry } from "@cotal-ai/lang";
+import { Cancelled, EffectError, digest, type EffectContext, type JournalEntry } from "@cotal-ai/lang";
 import { MeshHandler, EpfSettleWatcher, startRun, driveRun, migrateRun, commitMigration, canonicalCwd } from "../src/index.js";
 import { SPAWN_ACCEPT_DEADLINE_MS, SPAWN_CWD_LOOKUP_ATTEMPTS, SPAWN_CWD_TIMEOUT_BUDGET_MS } from "../src/mesh-handler-shared.js";
 // Package imports, not sibling source paths: this package's typecheck pins rootDir to its own tree,
@@ -153,6 +157,8 @@ const SPAWN_INPUT = {
     runtime: { type: "string" },
     // The run id a run's spawn names, as the manager's contract declares it.
     runId: { type: "string", pattern: "^\\s*\\S" },
+    // What a run asks for after a refused file permission, as the manager's contract declares it.
+    callerCapabilities: { type: "array", items: { type: "string" } },
     // The manager's inline persona record, as its own contract declares it.
     persona: {
       type: "object", additionalProperties: false, required: ["prompt"],
@@ -161,6 +167,7 @@ const SPAWN_INPUT = {
         description: { type: "string" }, save: { type: "boolean" },
         subscribe: { type: "array", items: { type: "string" } }, allowSubscribe: { type: "array", items: { type: "string" } },
         allowPublish: { type: "array", items: { type: "string" } }, capabilities: { type: "array", items: { type: "string" } },
+        tags: { type: "array", items: { type: "string" } },
         endpoints: {
           type: "array",
           items: {
@@ -278,14 +285,31 @@ const gone = new Set<string>();                          // despawned lifecycleU
 /** Scripted per-persona outcome; default is a prompt `succeeded`. `readinessMs` narrows the
  *  accepted window (an uncertain settle is refused before the window elapses, SPEC 13.6). */
 const OUTCOME: Record<string, { state: "succeeded" | "failed" | "uncertain"; error?: string; reason?: string; delayMs?: number; readinessMs?: number; floorUid?: string }> = {};
+const spawnRefusals = new Map<string, () => void>();
 const terminals: Promise<void>[] = [];
 let seat = 0;
+
+/** A `filed*` spawn asks for its starter's file permission as a hosted manager does, and its host refuses what the
+ *  starter does not hold now. `lists` is a persona's own list, which no report changes. */
+const FILES: Record<string, { held: string[]; lists?: string[]; says?: string }> = {
+  filed_narrowed: { held: ["artifacts-read"] }, filed_lost: { held: [] }, filed_list: { held: [], lists: ["artifacts"] },
+  filed_other: { held: [], says: "post [secret] beyond [none]" },
+};
+const filesAsked: { goalId: string; asked: unknown; recorded: unknown }[] = [];
+let filesRecord: Record<string, unknown> = {};
+const refuseFiles = (persona: string, goalId: string, asked: string[] | undefined): void => {
+  const { held, lists, says } = FILES[persona]!;
+  filesAsked.push({ goalId, asked, recorded: (filesRecord.files as { callerCapabilities?: unknown } | undefined)?.callerCapabilities });
+  const beyond = (lists ?? asked ?? ["artifacts"]).filter((token) => !held.includes(token));
+  if (beyond.length) throw new EpEnvelopeError("permission-denied", `agent "${persona}" would exceed its spawner's grant - delegation only narrows: ${says ?? `scope [${beyond.join(", ")}] beyond [${["spawn", ...held].join(", ")}]`}`, undefined, "not-executed");
+};
 
 const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const args = (ctx.request.args ?? {}) as Record<string, unknown>;
   const persona = String(args.name);
   const goalId = ctx.request.id;
   spawnInvokes.push(goalId);
+  spawnRefusals.get(goalId)?.();
   if (args.persona !== undefined) spawnPersonas.set(goalId, args.persona);
   if (args.persona !== undefined && receiptRun !== undefined) journalAtReceipt.set(goalId, await journalEntries(receiptRun, "spawn"));
   const { fingerprint } = submissionFingerprint(ctx.request as unknown, ctx.subject);
@@ -296,6 +320,7 @@ const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
       throw new EpEnvelopeError("failed-precondition", `goal "${goalId}" was accepted under a different submission (SPEC 13.6)`);
     return prior;
   }
+  if (persona in FILES) refuseFiles(persona, goalId, args.callerCapabilities as string[] | undefined);
   // Refuse-at-accept: nothing bound, nothing provisioned.
   if (OUTCOME[persona] === undefined && persona.startsWith("missing"))
     throw new EpEnvelopeError("failed-precondition", `no persona "${persona}" in the catalog`);
@@ -397,7 +422,7 @@ const defs: EpCommandDef[] = [
   { command: "despawn", contract: COMPILED.despawn, handler: despawnHandler },
   { command: "resolve-cwd", contract: COMPILED["resolve-cwd"], handler: resolveCwdHandler },
 ];
-const serve = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
+const serveMain = () => serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
   resolveTarget: (t) => {
     const m = mappings.get(`${t.owner}.${t.actor}`);
     // A despawned seat keeps no current mapping: the target check answers `expired`, which the
@@ -405,6 +430,7 @@ const serve = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
     return m !== undefined && !gone.has(m.lifecycleUid) ? m : undefined;
   },
 });
+let serve = serveMain();
 
 /**
  * A SECOND (or third) live instance of the same endpoint, served from this process under its own
@@ -671,18 +697,18 @@ const journalEntries = async (runId: string, kind: string): Promise<JournalEntry
   receiptRun = "sp-1b";
   const out = await withDeadline(driven({
     space: SPACE, endpoint: EP, kv, runId: "sp-1b", lease: lease(),
-    source: `const d = await spawn({ name: "inliner", prompt: "You check diffs.", allowPublish: ["t"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] });\nlog("spawned", d.agent);`,
+    source: `const d = await spawn({ name: "inliner", prompt: "You check diffs.", allowPublish: ["t"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }], tags: ["code", "area:billing"] });\nlog("spawned", d.agent);`,
     handler: mk("sp-1b"),
   }), 30_000, "the inline spawning run");
   receiptRun = undefined;
   c("an inline spawn completes", out?.status === "completed", JSON.stringify(out));
   const alloc = allocations.find((a) => a.persona === "inliner");
   c("the manager is asked for the helper by name, with the definition as its persona record",
-    alloc !== undefined && JSON.stringify(spawnPersonas.get(alloc.goalId)) === JSON.stringify({ prompt: "You check diffs.", allowPublish: ["t"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] }),
+    alloc !== undefined && JSON.stringify(spawnPersonas.get(alloc.goalId)) === JSON.stringify({ prompt: "You check diffs.", allowPublish: ["t"], tags: ["code", "area:billing"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] }),
     spawnPersonas.get(alloc?.goalId ?? ""));
   const entries = await journalEntries("sp-1b", "spawn");
   const binds = entries.filter((e) => e.state === "pending" && e.external !== undefined);
-  const definition = { name: "inliner", prompt: "You check diffs.", allowPublish: ["t"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] };
+  const definition = { name: "inliner", prompt: "You check diffs.", allowPublish: ["t"], tags: ["code", "area:billing"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] };
   const first = binds[0]?.external as { inline?: { definition?: unknown; digest?: unknown }; goalId?: unknown } | undefined;
   // What the journal held when the manager received the request, so a bind after the submission fails.
   const received = journalAtReceipt.get(alloc?.goalId ?? "")?.find((e) => e.state === "pending" && e.external !== undefined)?.external as { inline?: { digest?: unknown } } | undefined;
@@ -856,6 +882,29 @@ async function checkResolveWait(phase: "first" | "between" | "second" | "timeout
 
 for (const phase of ["first", "between", "second", "timeout", "malformed"] as const)
   await checkResolveWait(phase);
+
+// The directory lookup only reads, so a Manager that is not at the broker again itself is asked again.
+{
+  const own = await connect({ servers: `nats://127.0.0.1:${PORT}`, reconnectTimeWait: 100 });
+  const ownJsm = await jetstreamManager(own);
+  const handler = new MeshHandler(own, await openRecordsBucket(own, SPACE), jetstream(own), ownJsm,
+    { space: SPACE, endpoint: EP, runId: "sp-resolve-away", caller: CALLER, instanceId: "i".repeat(26), epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    new EpfSettleWatcher(ownJsm, SPACE, 3_000), () => Date.now());
+  const step = stepCtx(token("cwdaway")), asked = resolveRequests.length, submits = spawnInvokes.length;
+  scriptedResolve = async () => {
+    scriptedResolve = undefined;
+    const before = own.info?.client_id;
+    await own.reconnect();
+    // The answer goes out once the caller can receive it. A flush that is under way when a connection ends is refused.
+    while (!await own.flush().then(() => own.info?.client_id !== before, () => false)) await wait(20);
+    throw new EpEnvelopeError("internal", "timeout");
+  };
+  const out = await withDeadline(handler.spawn({ persona: "placed", cwd: preparedRoot, placement: PLACE }, step.ctx).catch((e: unknown) => e), 30_000, "the lookup over a dropped connection");
+  c("a directory lookup whose broker went away is made again, and the spawn is submitted once",
+    out !== undefined && !(out instanceof Error) && resolveRequests.length === asked + 2 && spawnInvokes.length === submits + 1
+      && (step.bound.resolution as { cwd?: string } | undefined)?.cwd === realpathSync(preparedRoot), { out: out instanceof Error ? out.message : out, asked: resolveRequests.length - asked });
+  await own.close();
+}
 
 // ── 3c) malformed and missing placement refuse before allocation, never falling back ──────────
 {
@@ -1253,6 +1302,185 @@ for (const phase of ["first", "between", "second", "timeout", "malformed"] as co
   c("a refuse-at-accept allocated no seat and bound no goal", allocations.length === before, allocations.length - before);
 }
 
+{
+  for (const scenario of ["held", "cancelled", "other-barrier"] as const) {
+    const goalId = token(`retirement-${scenario}`);
+    const handler = mk(`sp-retirement-${scenario}`);
+    const step = stepCtx(goalId);
+    const before = allocations.length;
+    let waitBegan = 0;
+    let cancelledAt = 0;
+    let now = 0;
+    let calls = 0;
+    let waiting = false;
+    const message = scenario === "other-barrier" ? "another retirement op froze the issuance gate" : "the name is reserved pending retirement";
+    const error = lifecycleBlocked("failed-precondition", message, {
+      blockedOp: "retirement", remedy: "retry", opId: "retirement-op",
+      ...(scenario === "other-barrier" ? { gateState: "frozen" as const } : {}),
+    }, scenario === "other-barrier" ? undefined : "not-executed");
+    handler["spawnComponent"]["retirementNow"] = () => {
+      if (!waiting) {
+        waiting = true;
+        waitBegan = performance.now();
+        if (scenario === "cancelled") setImmediate(() => {
+          cancelledAt = performance.now();
+          step.cancel("cancelled while the name was held");
+        });
+      }
+      return now;
+    };
+    spawnRefusals.set(goalId, () => {
+      calls++;
+      if (calls === 2) now = 30_000;
+      throw error;
+    });
+    try {
+      const end = await withDeadline(handler.spawn({ persona: "builder", placement: PLACE }, step.ctx)
+        .then(() => undefined, (e: unknown) => e), 5_000, `retirement ${scenario}`);
+      const endedAt = performance.now();
+      // Give a stale backoff callback time to fire before counting again.
+      if (scenario === "cancelled") await wait(600);
+      const diagnostic = end instanceof Error ? end.message : null;
+      console.log(`RUN_SPAWN_RETIREMENT ${JSON.stringify({ cell: scenario, tries: calls, error: diagnostic })}`);
+      const unchanged = allocations.length === before && step.bound.goalId === undefined;
+      if (scenario === "held") {
+        c("a held name keeps the same goal and fails with the original refusal when the wait expires", unchanged && calls === 2
+          && end instanceof EffectError && end.code === "L4000" && diagnostic?.includes(`${message} Waited 30000 ms`) === true);
+      } else if (scenario === "cancelled") {
+        c("cancelling during the retirement wait stops before a second submission", unchanged && calls === 1
+          && end instanceof Cancelled && end.reason === "cancelled while the name was held"
+          && cancelledAt >= waitBegan && endedAt - cancelledAt < 400);
+      } else {
+        c("a foreign retirement barrier with unknown outcome does not repeat the spawn", unchanged && calls === 1
+          && end instanceof EffectError && end.code === "L4000" && diagnostic?.endsWith(message) === true);
+      }
+    } finally {
+      spawnRefusals.delete(goalId);
+    }
+  }
+}
+
+{
+  for (const scenario of ["narrow", "cancel", "split"] as const) {
+    const tag = scenario === "narrow" ? "retirement-files" : `retirement-files-${scenario}`;
+    const goalId = token(tag);
+    const handler = mk(`sp-${tag}`);
+    const step = stepCtx(goalId);
+    const ctx: EffectContext = step.ctx;
+    const priorFilesRecord = filesRecord;
+    const publish = nc.publish;
+    const before = allocations.length;
+    const cancelled = "cancelled while recording the narrowed file grant";
+    let now = 0;
+    let calls = 0;
+    let servingMain = true;
+    let sibling: ExtraManager | undefined;
+    let siblingStopped: Promise<void> | undefined;
+    let splitCode: string | undefined;
+    handler["spawnComponent"]["retirementNow"] = () => now;
+    filesRecord = step.bound;
+    spawnRefusals.set(goalId, () => {
+      calls++;
+      if (calls === 1) throw lifecycleBlocked("failed-precondition", "the name is reserved pending retirement", {
+        blockedOp: "retirement", remedy: "retry", opId: "retirement-files-op",
+      }, "not-executed");
+      if (calls === 2) now = 30_000;
+    });
+    try {
+      if (scenario === "split") {
+        nc.publish = (subject, data, options) => {
+          publish.call(nc, subject, data, options);
+          const route = parseEpSubject(subject);
+          if (sibling === undefined || siblingStopped !== undefined || route?.plane !== "reply"
+            || route.instanceId !== sibling.instanceId || !(data instanceof Uint8Array)) return;
+          const reply = parseEndpointReply(JSON.parse(new TextDecoder().decode(data)));
+          if (reply.id !== goalId || reply.ok || !replyRefusedBeforeEffect(reply.error)) return;
+          splitCode = reply.error.code;
+          siblingStopped = sibling.stop();
+          serve = serveMain();
+          servingMain = true;
+        };
+      }
+      const end = await withDeadline(handler.spawn({ persona: "filed_narrowed", ...(scenario === "split" ? {} : { placement: PLACE }) }, {
+        ...ctx,
+        bind: async (external) => {
+          await ctx.bind(external);
+          if (external.files === undefined) return;
+          if (scenario === "cancel") step.cancel(cancelled);
+          if (scenario === "split" && sibling === undefined) {
+            // Give the sibling the class queue only after the narrowed grant is on record.
+            await serve.stop();
+            servingMain = false;
+            sibling = await extraManager("f".repeat(26), "mesh-spawn-smoke-host-files");
+            await nc.flush();
+          }
+        },
+      }).then((handle) => ({ handle }), (error: unknown) => ({ error })), 10_000, `retirement files (${scenario})`);
+      const asks = filesAsked.filter((ask) => ask.goalId === goalId);
+      const files = step.bound.files as { callerCapabilities?: string[]; notice?: string } | undefined;
+      const diagnostic = { calls, asks, bound: step.bound, end };
+      const error = end && "error" in end ? end.error : undefined;
+      console.log(`RUN_SPAWN_RETIREMENT ${JSON.stringify({ cell: `files-${scenario}`, calls, splitCode, allocations: allocations.length - before,
+        error: error instanceof Error ? error.message : null })}`);
+      if (scenario === "cancel") {
+        c("cancelling while recording the narrower grant stops before that spawn is sent", calls === 2
+          && asks.length === 1 && asks[0]?.asked === undefined && allocations.length === before
+          && step.bound.goalId === undefined && error instanceof Cancelled && error.reason === cancelled, diagnostic);
+      } else {
+        const startedOnce = end !== undefined && "handle" in end
+          && calls === 3 && allocations.length === before + 1 && allocations.at(-1)?.goalId === goalId && step.bound.goalId === goalId
+          && JSON.stringify(asks.map((ask) => ask.asked ?? null)) === JSON.stringify([null, ["artifacts-read"]])
+          && JSON.stringify(asks.at(-1)?.recorded) === JSON.stringify(["artifacts-read"])
+          && JSON.stringify(files?.callerCapabilities) === JSON.stringify(["artifacts-read"])
+          && files?.notice?.includes("permission to send files was not handed on") === true;
+        if (scenario === "split") {
+          c("after retirement a narrowed spawn survives a sibling bind refusal and starts once on the same Manager",
+            startedOnce && splitCode === "failed-precondition" && sibling?.invokes.length === 0, { ...diagnostic, splitCode, siblingInvokes: sibling?.invokes });
+        } else {
+          c("a file refusal at the retirement deadline narrows once and starts the helper", startedOnce, diagnostic);
+        }
+      }
+    } finally {
+      nc.publish = publish;
+      await (siblingStopped ?? sibling?.stop());
+      if (!servingMain) serve = serveMain();
+      filesRecord = priorFilesRecord;
+      spawnRefusals.delete(goalId);
+      if (scenario === "split") await serve.bound();
+    }
+  }
+}
+
+// ── 4b) the run's starter lost its file permission while the run went on ──────────────────────
+{
+  console.log("• 4b — a helper whose starter lost the file permission starts with what is left");
+  const spawned = async (persona: string, T: string, resume?: Record<string, unknown>) => {
+    const step = stepCtx(T, resume);
+    filesRecord = step.bound;
+    const from = filesAsked.length;
+    const out = await withDeadline(mk(`sp-${persona}`).spawn({ persona }, step.ctx).then((handle) => ({ handle }), (e: unknown) => ({ error: e as { code?: string; message?: string } })), 20_000, `the ${persona} spawn`);
+    return { ...(out as { handle?: { agent: string }; error?: { code?: string; message?: string } } | undefined), step, asks: filesAsked.slice(from).filter((a) => a.goalId === T) };
+  };
+  const files = (of: Record<string, unknown>) => of.files as { callerCapabilities: string[]; notice: string } | undefined;
+  const narrowed = await spawned("filed_narrowed", token("n"));
+  c("where the starter may only open files now, the same spawn goes again with that, and the helper starts",
+    narrowed.handle !== undefined && JSON.stringify(narrowed.asks.map((a) => a.asked ?? null)) === JSON.stringify([null, ["artifacts-read"]]), { asks: narrowed.asks, error: narrowed.error?.message });
+  c("the run's record says so beside the goal", narrowed.step.bound.goalId === token("n") && /permission to send files was not handed on: .*scope \[artifacts\] beyond .*can only open files\.$/.test(files(narrowed.step.bound)?.notice ?? ""), narrowed.step.bound);
+  const lost = await spawned("filed_lost", token("k"));
+  c("where the starter has no file permission now, the helper starts without one",
+    lost.handle !== undefined && JSON.stringify(lost.asks.map((a) => a.asked ?? null)) === JSON.stringify([null, ["artifacts-read"], []]) && /^The starter's file permission was not handed on/.test(files(lost.step.bound)?.notice ?? ""), { asks: lost.asks, error: lost.error?.message });
+  c("each repeat is recorded before it is submitted", [...narrowed.asks, ...lost.asks].every((a) => JSON.stringify(a.recorded) === JSON.stringify(a.asked)), [...narrowed.asks, ...lost.asks]);
+  // A crash between the acceptance and its bind leaves only that record.
+  const resumed = await spawned("filed_lost", token("k"), { files: files(lost.step.bound) });
+  c("a resume from that record submits the accepted request again and gets the same helper",
+    resumed.handle?.agent === lost.handle?.agent && resumed.handle !== undefined && resumed.asks.length === 0 && spawnInvokes.filter((id) => id === token("k")).length === 4 && files(resumed.step.bound)?.notice === files(lost.step.bound)?.notice,
+    { resumed: resumed.handle, first: lost.handle, error: resumed.error?.message });
+  const listed = await spawned("filed_list", token("u"));
+  c("control: a persona that lists the permission itself is refused", listed.handle === undefined && listed.error?.code === "L4000" && listed.asks.length === 3, { asks: listed.asks, error: listed.error?.message });
+  const other = await spawned("filed_other", token("m"));
+  c("control: a refusal that names something else is not asked again", other.handle === undefined && other.error?.code === "L4000" && other.asks.length === 1 && other.step.bound.files === undefined, { asks: other.asks, error: other.error?.message });
+}
+
 // ── 5) a failed terminal carries the manager's own reason ─────────────────────────────────────
 {
   console.log("• 5 — a failed terminal is catchable and carries the recorded reason");
@@ -1309,6 +1537,11 @@ for (const phase of ["first", "between", "second", "timeout", "malformed"] as co
     allocations.length === allocationsBeforeUnavailable && placements.length === placementsBeforeUnavailable,
     { allocations: allocations.length - allocationsBeforeUnavailable, placements: placements.length - placementsBeforeUnavailable });
 }
+// A spawn that starts while the run's Manager is not back yet. One describe is asked again for ten seconds by itself.
+const T6 = token("Q6b");
+const waiting = withDeadline(mk("sp-6b").spawn({ persona: "builder" }, stepCtx(T6).ctx).then((v) => v, (e: unknown) => e as Error), 40_000, "the waiting spawn");
+const early = await Promise.race([waiting.then(() => true), wait(12_000).then(() => false)]);
+const sent = spawnInvokes.filter((g) => g === T6).length;
 console.log("  (restarting the suite endpoint for the discharge cells)");
 const serve2 = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
   resolveTarget: (t) => {
@@ -1316,6 +1549,13 @@ const serve2 = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
     return m !== undefined && !gone.has(m.lifecycleUid) ? m : undefined;
   },
 });
+
+{
+  const got = await waiting;
+  c("a spawn waits while nobody serves, is submitted once when the Manager is back and returns its handle",
+    !early && sent === 0 && spawnInvokes.filter((g) => g === T6).length === 1 && typeof (got as { agent?: unknown } | undefined)?.agent === "string",
+    { early, sent, invokes: spawnInvokes.filter((g) => g === T6).length, got: (got as Error)?.message ?? got });
+}
 
 // ── 7) cancellation mid-await, and the discharge that releases the seat ───────────────────────
 {
@@ -1633,7 +1873,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 114;
+const EXPECTED_CELLS = 129;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

@@ -100,6 +100,11 @@ export function requireOlderCodexFolder(dir: string): void {
   }
 }
 
+function oldFolderStays(dir: string): boolean {
+  try { return lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() === true; }
+  catch { return false; }
+}
+
 export async function replaceStandaloneCodex(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string, signal?: AbortSignal) {
   requireOlderCodexFolder(dir);
   const runId = randomUUID();
@@ -123,8 +128,9 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
   if (result.unexpectedPrompt) throw codexReplacementFailure("Cotal stopped because OpenAI’s installer asked a question it could not approve. Choose Check again.", `${result.unexpectedPrompt}\n${detail}`, "check-again");
   if (detail.includes("Could not download OpenAI’s Codex installer")) throw codexReplacementFailure("Check your internet connection because Cotal couldn’t download OpenAI’s Codex installer.", detail);
   if (result.timedOut) throw codexReplacementFailure("OpenAI’s installer took too long and was stopped.", detail);
+  // The folder is only offered while it is there and no link: a finished swap leaves a link, whatever an earlier line says.
   const nonEmpty = `Refusing to replace non-empty directory at ${dir} with a junction.`.toLowerCase();
-  if (result.lines.some(line => line.toLowerCase() === nonEmpty || `${line.toLowerCase()}.` === nonEmpty)) throw codexReplacementFailure("Cotal couldn't finish installing Codex. The installer stopped before finishing.", detail);
+  if (oldFolderStays(dir) && result.lines.some(line => line.toLowerCase() === nonEmpty || `${line.toLowerCase()}.` === nonEmpty)) throw codexReplacementFailure("Other files are in the older Codex folder, so OpenAI’s installer left it as it is. Open the folder and move them out, then try again.", detail, "folder");
   const folderPath = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const locksFolder = new RegExp(`(?:^|[\\s'\"])${folderPath}(?=$|[\\s'\"\\\\])`, "i");
   if (beforeSwap && result.lines.some(line => locksFolder.test(line) && /being used by another process|sharing violation/i.test(line)

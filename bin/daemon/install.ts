@@ -36,14 +36,14 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { applyDecidedHome, changedHome, checkRecordedInstallHome, classifyHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, withCreatedUninstallHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
+import { applyDecidedHome, assertServiceNodeRuns, changedHome, checkRecordedInstallHome, classifyHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, startNewService, withCreatedUninstallHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
 export { pinnedPath } from "./desktop-path.js";
 export { disableFailedPersonStart, windowsPersonStartFailure } from "./install-win32.js";
 import { removeAllServiceRecords } from "./service-records.js";
-import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
+import { assertServiceRepairPair, namesVersion, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { presenceRounds, serviceSource } from "./install-presence-observe.js";
 import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked, UNFINISHED_MOVE } from "./install-source-edit.js";
@@ -73,6 +73,8 @@ export interface UnitReceipt {
 import { damagedReceiptRecovery, InvalidServiceReceipt, readReceipt, restoreDamagedReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 export { unitReceiptFile } from "./install-receipt.js";
 import { clearPersonStop, personStopped } from "./service-stop.js";
+import { repairMovesFrom } from "./installation-version.js";
+import { recordedPackageRemoved } from "./recorded-program.js";
 export { clearPersonStop, personStopped, serviceToStop, startInstalled, stopInstalled } from "./service-stop.js";
 
 interface RenderedUnit {
@@ -190,7 +192,7 @@ export interface NativeService extends LeftoverControls {
   publish(plan: NativePlan): void;
   register(plan: Pick<NativePlan, "unit" | "unitPath">): void;
   finishInstall(receipt: UnitReceipt): void;
-  check(receipt: UnitReceipt): void;
+  check(receipt: UnitReceipt, stopping?: boolean): void;
   stopped(receipt: UnitReceipt): boolean;
   isEnabled?(receipt: UnitReceipt): boolean;
   start(receipt: UnitReceipt, resume?: boolean): void;
@@ -290,10 +292,9 @@ function planInstallRead(paths: DaemonPaths, daemonHome: string | undefined, hel
   const existing = readReceipt(paths);
   if (existing) {
     const recorded = recordedUnit(paths, daemonHome);
-    const checkHome = process.platform === "linux" && held === undefined && daemonHome === undefined
-      ? (state: string) => checkRecordedInstallHome(state, snapshot) : undefined;
-    if (!recordedDaemonIdentity(recorded, undefined, checkHome).same) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon service belongs to another Cotal installation or pins a different Node runtime; nothing was changed", {
-      remedy: `to replace the recorded service with this installation, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome, ["--yes"]) + " && " + daemonCommandCopy("install", daemonHome))}`,
+    const checkHome = process.platform === "linux" && held === undefined && daemonHome === undefined ? (state: string) => checkRecordedInstallHome(state, snapshot) : undefined, owner = recordedDaemonIdentity(recorded, undefined, checkHome);
+    if (!owner.same) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon service belongs to another Cotal installation or pins a different Node runtime; nothing was changed", {
+      remedy: repairMovesFrom(owner.installedEntry) ? `to run the service from this installation, run ${codeSpan(daemonCommandCopy("repair", daemonHome))}` : `to replace the recorded service with this installation, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome, ["--yes"]) + " && " + daemonCommandCopy("install", daemonHome))}`,
     });
     const source = readFileSync(existing.unitPath, "utf8");
     return { mechanism: "systemd-user", unit: existing.unit, unitPath: existing.unitPath, sha256: existing.unitSha256, user, lingerAlready: lingerEnabled(user), restart: directive(source, "Restart"), wantedBy: directive(source, "WantedBy"), ...(daemonHome !== undefined ? { daemonHome } : {}), alreadyInstalled: true };
@@ -363,7 +364,7 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
     return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
   }
   const plan = planInstallRead(paths, daemonHome, held);
-  if (plan.alreadyInstalled) return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
+  if (plan.alreadyInstalled && assertServiceNodeRuns(paths, readReceipt(paths), daemonHome)) return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
   if (plan.recovered) {
     const receipt = recoveredLinuxUnit(daemonHome, undefined, held ?? { dryRun: true });
     if (!receipt || receipt.unitSha256 !== plan.sha256) throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed; no service record was restored");
@@ -394,7 +395,7 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
   assertSystemdSource(rendered.unitPath, rendered.sha256);
   submitSystemdUnitRegistration("reload", rendered.unit);
   submitSystemdUnitRegistration("enable", rendered.unit);
-  submitSystemdUnitControl("start", rendered.unit);
+  startNewService(paths, rendered.unit);
   clearPersonStop(paths);
   return { ...plan, lingerEnabled: true, ...omitted, state: "installed" };
 }
@@ -496,7 +497,7 @@ export function restoreServiceReceipt(paths: DaemonPaths, home: string | undefin
 }
 
 /** The recorded unit, refused unless this OS runs its mechanism and its source and job are unchanged. */
-export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure, held?: HeldRead): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
+export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure, held?: HeldRead, stopping = false): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
   if (held && classifyHome(paths.state, held) !== "lost") throw changedHome(paths.state);
   if (repairing !== true) assertNoServiceRepair(paths, undefined, repairing);
   const service = nativeService(run);
@@ -518,8 +519,8 @@ export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: stri
       remedy: denied ? "keep the install receipt, restore access to the unit file's directory and retry" : "keep the install receipt, check the unit file's path and retry",
     });
   }
-  if (service) service.check(receipt);
-  else assertLinuxRecordedUnit(paths, daemonHome, receipt);
+  if (service) service.check(receipt, stopping);
+  else assertLinuxRecordedUnit(paths, daemonHome, receipt, stopping);
   return { receipt, plan: { mechanism, unit: receipt.unit, unitPath: receipt.unitPath, installedAt: receipt.installedAt }, service, recovered: saved === undefined };
 }
 
@@ -831,17 +832,15 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
     const previousSource = intent?.previousSource ?? readFileSync(receipt.unitPath, "utf8");
     const { argv, node } = repairServiceProgram(paths, node => daemonServeArgv(daemonHome, node), intent?.argv);
     const entry = argv[argv.indexOf("daemon") - 1]!;
-    const manifest = JSON.parse(readFileSync(join(dirname(dirname(entry)), "package.json"), "utf8"));
-    if (manifest.name !== "cotal-ai" || typeof manifest.version !== "string" || !manifest.version) throw failure("this Cotal installation's package could not be verified");
-    const installedVersion = manifest.version as string;
-    const version = intent?.version ?? installedVersion;
-    if (installedVersion !== version) throw new Error("the recorded repair destination version changed; no service was stopped");
+    // What this installation starts now. After a self-update the package's own number is the one before. A record's number decides nothing.
+    // Loaded here, not at the top: the worker that looks who started this service loads this file, and there the entry file would start the program.
+    const version = (await import("../cotal.js")).observeExecutionVersion(dirname(dirname(entry)));
     let hostedSpaces = intent?.hostedSpaces ?? [];
     const renderedUnit = linux && !intent ? renderDaemonUnit(dirname(receipt.unitPath), daemonHome, undefined, node) : undefined;
     const next = intent ? { text: intent.nextSource, sha256: sourceDigest(intent.nextSource) }
       : renderedUnit ? { text: renderedUnit.bytes, sha256: renderedUnit.sha256 }
       : renderLaunchAgent({ label: receipt.unit, argv, searchPath: serviceApplicationPath(), workingDirectory: homedir(), logPath: join(paths.state, "daemon.log") });
-    const published = !!intent && readFileSync(receipt.unitPath, "utf8") === intent.nextSource;
+    const published = !!intent && readFileSync(receipt.unitPath, "utf8") === intent.nextSource, putBack = !intent && !!node && recordedSourceIdentity(receipt, plan.mechanism, argv).same;
     const enabled = intent?.enabled ?? (linux ? systemd(receipt).enabled : service!.isEnabled!(receipt));
     owner = readLifetimeRecord(paths.lock);
     try {
@@ -852,9 +851,11 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
       if (!owner?.start || answer.pid !== owner.pid || processBirth(owner.pid) !== owner.start) throw new Error("the daemon lifetime changed before service repair");
       const matchedInvocation = linux ? systemd(receipt) : undefined;
       if ((matchedInvocation?.pid ?? nativePid(receipt)) !== answer.pid || (linux && processBirth(owner.pid) !== owner.start)) throw new Error("the answering daemon is not the recorded native job");
-      if (intent && published && recordedSourceIdentity(receipt, plan.mechanism, intent.argv).same && answer.version === version) {
+      // The service that the record published runs again, or one whose own Node was gone and is back. So the repair is done. After an npm update
+      // it can still be the program from before; then the usual change of version follows, as on every other computer.
+      if (putBack || intent && published && recordedSourceIdentity(receipt, plan.mechanism, intent.argv).same && namesVersion(answer.version)) {
         if (hostedSpaces.some(space => !answer.managers?.some(manager => manager.space === space && manager.state === "answering"))) throw new Error("the repaired daemon's recorded Managers have not answered yet");
-        rmSync(serviceRepairFile(paths.state));
+        rmSync(serviceRepairFile(paths.state), { force: true });
         return true;
       }
       hostedSpaces = [...new Set([...hostedSpaces, ...(answer.managers ?? []).filter(manager => manager.pid !== undefined).map(manager => manager.space)])];
@@ -868,7 +869,7 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
       if (linux) exclusion = excludeLifetime(paths.lock);
     }
     const current = recordedUnit(paths, daemonHome, nativeRun, false, true).receipt;
-    if (JSON.stringify(current) !== JSON.stringify(receipt) || (!intent && !missing(current))) throw new Error("the daemon installation changed before repair");
+    if (JSON.stringify(current) !== JSON.stringify(receipt) || (!intent && !missing(current) && !putBack)) throw new Error("the daemon installation changed before repair");
     if (owner?.start && processBirth(owner.pid) !== owner.start) throw new Error("the daemon lifetime changed before repair");
     const native = linux ? systemd(current, published ? previousSource : undefined) : undefined;
     if (native) {
@@ -876,7 +877,7 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
       if (published && !native.settled) throw new Error("the previously repaired unit has an unconfirmed native start");
     }
     intent ??= { v: 1, receipt, previousSource, nextSource: next.text, enabled, argv, version, hostedSpaces, phase: "prepared" };
-    intent = { ...intent, hostedSpaces };
+    intent = { ...intent, version, hostedSpaces };
     writeSecretFileAtomic(serviceRepairFile(paths.state), `${JSON.stringify(intent)}\n`);
     if (!linux) service!.remove(current, true);
     else if (!published && !native!.settled) {
@@ -1064,12 +1065,9 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
   const owner = readLifetimeRecord(paths.lock);
   const priorOwner = startOnly ? undefined : owner;
   let phase = "prepare";
-  let pauseAttempted = false;
-  let stopCommitted = false;
-  let startAttempted = false;
+  let pauseAttempted = false, stopCommitted = false, startAttempted = false, foundOn = false;
   const progress = (detail: string) => { phase = detail; report?.(detail); };
-  const startedAt = Date.now();
-  const heartbeat = setInterval(() => report?.(`${phase} (${Math.floor((Date.now() - startedAt) / 1000)}s elapsed)`), 5000);
+  const startedAt = Date.now(), heartbeat = setInterval(() => report?.(`${phase} (${Math.floor((Date.now() - startedAt) / 1000)}s elapsed)`), 5000);
   let exclusion: ReturnType<typeof excludeLifetime> | undefined;
   let startGate: number | undefined;
   const request = (op: "daemon-stop" | "status", commit = false) => requestInstalledDaemon(socket, op, commit);
@@ -1077,6 +1075,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
     let version = expectedVersion;
     if (socket && (!startOnly || (owner?.start && before?.pid === owner.pid && before.start === owner.start && processBirth(owner.pid) === owner.start))) {
     if (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start || processBirth(owner.pid) !== owner.start) throw new Error("the daemon lifetime changed while opening its endpoint");
+    phase = "read-status";
     const initial = await request("status");
     if (startOnly) {
       if (expectedVersion !== undefined && initial.version !== expectedVersion) throw new Error("replacement version or protocol did not match");
@@ -1085,6 +1084,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       if (!currentTask.present || currentTask.enabled !== true || currentTask.instances !== 1) throw new Error("the replacement does not have one enabled native task instance");
       return plan;
     }
+    phase = "prepare";
     version ??= initial.version;
     await request("daemon-stop");
     progress("pausing the owned scheduled task and confirming native instances stopped");
@@ -1136,7 +1136,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
         progress(startOnly ? "starting the verified owned scheduled task" : "enabling and starting the verified owned scheduled task");
         // A pause this restart made itself is not the person's stop. resume refuses anything but the disabled idle task that pause left.
         if (pauseAttempted) task.resume(receipt);
-        else task.start(receipt, resume, () => { startAttempted = true; }, restoreRegistration && !native.present);
+        else task.start(receipt, resume, enabled => { startAttempted = true; foundOn = enabled && !personStopped(paths); }, restoreRegistration && !native.present);
       } else if (!startOnly || native.instances !== 1 || native.enabled !== true) {
         throw new Error("the owned task is absent or still has native instances");
       }
@@ -1166,7 +1166,8 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       }
     }
   } catch (error) {
-    if (startOnly) throw windowsPersonStartFailure(error, startAttempted, () => disableFailedPersonStart(task, receipt), phase);
+    if (startOnly) throw windowsPersonStartFailure(error, startAttempted, () => disableFailedPersonStart(task, receipt), phase, () => foundOn && !personStopped(paths) && task.inspect(receipt).enabled === true);
+    if (phase === "read-status" && error instanceof CommandFailure && error.native) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal couldn't read the background service's status, so nothing was restarted.", { native: { code: "RESTART_FAILED" }, cause: error });
     let recovery = "ownership is ambiguous; the task was not enabled";
     try {
       if (!pauseAttempted) throw new Error("no task pause was attempted");
@@ -1313,7 +1314,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
     ? { remedy: uninstallUnconfirmedRemedy(daemonHome) }
     : { native: { code: "MOVE_UNCONFIRMED" } });
   // Approved for a stopped service: one that runs again is not covered, and the lifetime taken below keeps it from starting later.
-  const runsAgain = () => new CommandFailure("refused", "CONFLICT", "the background service runs again; nothing was changed. Look at the Repair plan again", { native: { code: "PLAN_CHANGED" } });
+  const runsAgain = () => new CommandFailure("refused", "CONFLICT", "the background service runs again; nothing was changed. Check it again", { native: { code: "PLAN_CHANGED" } });
   try {
     if (stopped && (socket || owner?.start && processBirth(owner.pid) === owner.start)) throw runsAgain();
     if (socket && (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start))
@@ -1407,11 +1408,9 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
  * move refuses `MOVE_ROLLED_BACK`. If that restore fails too, it refuses `MOVE_RESTORE_FAILED`: no
  * service may run, and the next Repair finds the service not set up or not running and offers to fix it.
  *
- * The restore covers a failure this process sees. A process that dies after the previous unit is
- * removed and before this one is published leaves no unit; the next Repair finds the service not
- * set up and offers to set it up.
+ * If this process dies between removing the old unit and publishing the new one, Repair offers setup.
  */
-export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string; retain?: RetainedMoveReview; stopped?: boolean }, report?: (detail: string) => void): Promise<MoveResult> {
+export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string; retain?: RetainedMoveReview; stopped?: boolean; removed?: boolean; still?: () => boolean }, report?: (detail: string) => void): Promise<MoveResult> {
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try {
     const before = recordedUnit(paths, daemonHome, nativeRun, false);
@@ -1420,6 +1419,7 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
     const identity = recordedDaemonIdentity(before);
     if (identity.same) throw changed("the background service already belongs to this installation");
     if (identity.installed !== expected.from) throw changed("the background service changed since it was checked");
+    if (expected.still?.() === false || expected.removed && (personStopped(paths) || !recordedPackageRemoved(paths))) throw changed("the recorded package or stop state changed since it was checked");
     if (expected.retain) return await moveServiceInPlace(paths, daemonHome, before.receipt, identity.installed, expected.version, expected.retain);
     const previous = { receipt: readFileSync(unitReceiptFile(paths)), source: readFileSync(before.receipt.unitPath), parsed: before.receipt, plan: before.plan, service: before.service };
     let spaces: string[] = [];

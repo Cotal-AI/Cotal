@@ -19,6 +19,12 @@ export function qualifiedOpenCode2Version(version: string | undefined): string |
   return reported && QUALIFIED_VERSIONS.includes(reported) ? reported : undefined;
 }
 
+/** Shared headless qualification does not qualify the private seat's native controls. */
+export function qualifiedSharedOpenCode2Version(version: string | undefined): string | undefined {
+  const reported = VERSION.exec(version?.trim() ?? "")?.[1];
+  return reported === "2.6.7" ? reported : qualifiedOpenCode2Version(version);
+}
+
 export function unqualifiedOpenCode2(version: string | undefined): string {
   const reported = VERSION.exec(version?.trim() ?? "")?.[1];
   return `OpenCode ${reported ?? "version unknown"} is unsupported here; use ${QUALIFIED_VERSIONS.join(" or ")}.`;

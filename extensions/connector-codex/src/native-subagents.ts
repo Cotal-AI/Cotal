@@ -1,13 +1,15 @@
 import type { NativeTaskRow } from "@cotal-ai/core";
 import type { NativeHost } from "./native.js";
 
-const LIMIT = 100;
+/** The most rows one native list is read for. */
+export const NATIVE_PAGE = 100;
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 
-function checkedPage(reply: unknown, method: string): unknown[] {
+/** The rows of a list that Codex answered whole. */
+export function checkedPage(reply: unknown, method: string): unknown[] {
   const page = record(reply);
-  if (!Array.isArray(page?.data) || page.data.length > LIMIT || page.nextCursor != null)
+  if (!Array.isArray(page?.data) || page.data.length > NATIVE_PAGE || page.nextCursor != null)
     throw new Error(`${method} did not return one bounded thread list`);
   return page.data;
 }
@@ -15,13 +17,13 @@ function checkedPage(reply: unknown, method: string): unknown[] {
 /** Use Codex's intersection of loaded threads and direct children, never its unbounded history. */
 export async function activeSubagentRows(host: NativeHost, thread: string, idOf: (child: string) => string): Promise<NativeTaskRow[]> {
   if (!host.supportsSubagentTasks) return [];
-  const loaded = checkedPage(await host.nativeRequest("thread/loaded/list", { limit: LIMIT }), "thread/loaded/list");
+  const loaded = checkedPage(await host.nativeRequest("thread/loaded/list", { limit: NATIVE_PAGE }), "thread/loaded/list");
   if (!loaded.every((id): id is string => typeof id === "string" && id.length > 0)) throw new Error("invalid loaded Codex thread id");
   if (loaded.length === 0) return [];
   if (host.thread !== thread) throw new Error("the Codex thread changed during the subagent read");
   const ids = new Set(loaded);
   const children = checkedPage(await host.nativeRequest("thread/list", {
-    parentThreadId: thread, includedThreadIds: loaded, archived: false, limit: LIMIT,
+    parentThreadId: thread, includedThreadIds: loaded, archived: false, limit: NATIVE_PAGE,
   }), "thread/list");
   const rows: NativeTaskRow[] = [];
   for (const item of children) {

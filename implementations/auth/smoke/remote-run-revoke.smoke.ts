@@ -99,6 +99,7 @@ try {
     enrollManagedAgent: async () => { throw new Error("no enrollment in this suite"); },
     prepareManagedAgentRetirement: plane.prepareManagedAgentRetirement, scanManagerGoalIndex: plane.scanManagerGoalIndex,
     authorizeManagerAdmin: plane.authorizeManagerAdmin, admitManagerRun: plane.admitManagerRun,
+    authorizeManagerSkills: plane.authorizeManagerSkills,
     issueManagerRunAttempt: plane.issueManagerRunAttempt, revokeManagerRun: plane.revokeManagerRun,
   };
   httpServer = createServer((req, res) => void handleManagerServiceAuthority(req, res, httpCtx, {

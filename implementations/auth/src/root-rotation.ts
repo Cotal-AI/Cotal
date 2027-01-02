@@ -42,7 +42,8 @@ import {
   rotateCurrentRootCredential,
   type LifecycleRegistry,
 } from "./lifecycle-registry.js";
-import { ROOT_CREDENTIAL_TTL_MS } from "./root-credential.js";
+import { checkRootRelease, ROOT_CREDENTIAL_TTL_MS } from "./root-credential.js";
+import type { CredentialRelease } from "./release-policy.js";
 
 interface RotateArgs {
   owner: string;
@@ -149,7 +150,7 @@ async function stageFinalizedRoot(reg: LifecycleRegistry, args: RotateArgs, now:
  * committed link, as `ensureRootCredential` does: the admission is read before any write and the link
  * is committed after the head moved.
  */
-export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateArgs): Promise<string> {
+export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateArgs, policy?: CredentialRelease): Promise<string> {
   const { owner, actor, lifecycleUid } = args;
   if (typeof args.from !== "string" || args.from.length === 0)
     throw new EpEnvelopeError("failed-precondition", "rotating the root credential requires the superseded id; an absent stamp is stamped by setCurrentRootCredential only");
@@ -182,6 +183,7 @@ export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateA
   }
   if (!args.widening) await revokeOlderRoots(reg, lifecycleUid, credentialId);
   await args.renewal?.beforeRelease(credentialId);
+  if (policy) await checkRootRelease(reg, lifecycleUid, policy, credentialId);
   if (linked) await commitAgentLinkAtRootMint(reg, { owner, actor, lifecycleUid }, now());
   return credentialId;
 }

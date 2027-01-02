@@ -101,6 +101,12 @@ Run `cotal login --idp <url>` with your own account. The operator must also gran
 
 Check the entry with `cotal space show <name>`. Pass `--space <name>` to target it or select it with `cotal use <name>`. For static auth, see [Register a remote mesh](register-a-mesh.mdx#meshes-you-did-not-start-here) before copying trust files.
 
+### A Manager's transfer store has another configuration
+
+On a user-auth space, the host prepares the transfer store after the Manager activates. A Manager already running when the host is upgraded receives an immediate refusal if its store is missing, until it activates again. If the host reports another configuration, the space administrator can run `nats stream info <stream>` against the space's broker using the stream name from the error. Check for a source, mirror, republish rule, subject transform, or subjects other than the bucket's chunk and metadata subjects. Cotal does not remove or change the store during issuance. The Manager can still start and run agents. After the administrator reconciles the store, try the session move again. The Manager waits at least 30 seconds between attempts to get a transfer login after a refusal.
+
+Whole-space deletion empties the transfer stores before deleting them last; a Manager with a still-valid transfer login may recreate its store.
+
 ## Good to know
 
 A prepared controller stack cannot serve broker TLS directly. To start a new TLS broker, use the [manifest route](cli-startup-reference.mdx#manifest-deploys) with a `tls://` broker address, `--tls-cert`, and `--tls-key`.

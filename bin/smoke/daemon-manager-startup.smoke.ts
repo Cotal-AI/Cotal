@@ -2,23 +2,26 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import dns from "node:dns";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { globalConfigDir } from "@cotal-ai/core";
 import { recordMesh, removeMeshes, spaceSegment } from "@cotal-ai/workspace";
-import { saveIdpSession } from "@cotal-ai/auth";
+import { IdpLoginCancelled, saveIdpSession } from "@cotal-ai/auth";
 import { createHostedManagers } from "../daemon/manager.js";
-import { daemonManagerIntentFile } from "../daemon/manager-withdrawal.js";
+import { clearWithdrawal, daemonManagerIntentFile } from "../daemon/manager-withdrawal.js";
 import { createServer, type AddressInfo } from "node:net";
 import { privateUserHome } from "@cotal-ai/smoke-kit";
-import { daemonPathsFor } from "../daemon/endpoint.js";
+import { DAEMON_PROTOCOL_VERSION, daemonPathsFor } from "../daemon/endpoint.js";
 import { platformManagerHost } from "../daemon/manager-host-platform.js";
 import { ManagerUnitIdentityTimeout } from "../daemon/manager-unit.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { DESKTOP_FEED } from "../daemon/desktop-latest.js";
+import { createLoginCoordinator } from "../daemon/login.js";
+import { createServiceConnections } from "../daemon/service.js";
+import { DAEMON_OWNER_PROTOCOLS } from "../daemon/worker-protocol.js";
 privateUserHome();
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), "manager-startup-")));
@@ -33,6 +36,7 @@ process.argv[1] = resolve("bin/cotal.ts");
 const control = join(home, "startup-mode");
 writeFileSync(control, "crash");
 const launches = join(home, "exit-launches");
+const chosen = join(home, "register-again");
 // Two spaces whose host exits at every start. `mixed-proof` cycles three different endings; `timeout-proof`
 // ends every start the same way: a typed failure frame, then the authority timeout line.
 const payload = `import { appendFileSync, readFileSync } from 'node:fs';
@@ -49,7 +53,11 @@ if (process.argv.includes('__machine-manager')) {
     if (step === 0) process.stderr.write('Error: Cannot find module node-pty (synthetic crash)\\n', () => process.exit(3));
     else if (step === 1) process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.stderr.write(refused, () => process.exit(1)));
     else process.stderr.write(refused, () => process.exit(1));
-  } else if (mode().startsWith('refused:')) process.send({ kind: 'manager-refusal', reason: 'the space refused this Manager', terminal: true, status: 403, code: 'permission-denied', ...JSON.parse(mode().slice(8)) }, () => process.exit(1));
+  } else if (mode().startsWith('refused:')) {
+    const at = process.argv.indexOf('--register-again');
+    appendFileSync(${JSON.stringify(chosen)}, (at < 0 ? 'nothing' : process.argv[at + 1]) + '\\n');
+    process.send({ kind: 'manager-refusal', reason: 'the space refused this Manager', terminal: true, status: 403, code: 'permission-denied', ...JSON.parse(mode().slice(8)) }, () => process.exit(1));
+  }
   else if (mode() === 'outage') process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.exit(1));
   else {
     process.stderr.write('Error: Cannot find module node-pty (synthetic crash)\\n');
@@ -118,8 +126,33 @@ try {
     assert.equal(refused.reason, "the space refused this Manager", "the host's own sentence stays the reason");
     assert.match(refused.next ?? "", next, JSON.stringify(answer));
   }
-  writeFileSync(control, "crash");
   console.log("PASS a refused start names the next step for the host's typed reason and a neutral one without it");
+
+  // The Manager names the instance that the space refused without a reason. The person can have that one replaced, and only their own
+  // start says so, to one launch.
+  const launchedWith = () => readFileSync(chosen, "utf8").trim().split("\n").at(-1);
+  const refusing = async (answer: object, again?: string) => {
+    writeFileSync(control, `refused:${JSON.stringify(answer)}`);
+    const { state, refusedInstance, next } = await managers.start("startup-proof", undefined, undefined, again);
+    assert.equal(state, "refused");
+    return { refusedInstance, next, with: launchedWith() };
+  };
+  const named = await refusing({ instanceId: "refused-instance" }), offered = /^choose Register again on this space in the app, or run `cotal daemon repair`; if the space refuses that too, /;
+  assert.deepEqual([named.refusedInstance, named.with], ["refused-instance", "nothing"]);
+  assert.match(named.next ?? "", offered);
+  assert.equal(JSON.parse(readFileSync(join(home, "daemon", spaceSegment("startup-proof"), "manager-refusal.json"), "utf8")).refusedInstance, "refused-instance", "the next service still knows it");
+  assert.equal((await refusing({ instanceId: "refused-instance" })).with, "nothing", "a start by itself asks for no new registration");
+  const second = await refusing({}, "refused-instance");
+  assert.deepEqual([second.refusedInstance, second.with], [undefined, "refused-instance"], "the space refused the new one too");
+  assert.match(second.next ?? "", /^ask the space owner to help with this refusal, then run /);
+  assert.equal((await refusing({ instanceId: "refused-instance" })).with, "nothing", "the choice counts for one launch");
+  for (const other of [{ status: 400, code: "start-failed" }, { status: 401, code: "sign-in-required" }, { status: 404, code: "start-failed" }])
+    assert.equal((await refusing({ instanceId: "refused-instance", ...other })).refusedInstance, undefined, JSON.stringify(other));
+  writeFileSync(control, "crash");
+  assert.equal((await managers.start("startup-proof")).refusedInstance, undefined, "a start that fails another way offers it no more");
+  await refusing({});
+  writeFileSync(control, "crash");
+  console.log("PASS an instance refused without a reason can be replaced, by the person's own start and once");
 
   // A host that exits at every start. The row says how many exits in a row, never a reason that belongs
   // to only some of them, and the agent list says the host is not running yet, not "could not read".
@@ -170,6 +203,8 @@ try {
   if (process.platform === "linux" || process.platform === "darwin") {
     process.execArgv.splice(0, process.execArgv.length, ...oldExec);
     const { createHostedManagers: createInstalledManagers } = await import(new URL("../dist/daemon/manager.js", import.meta.url).href) as typeof import("../daemon/manager.js");
+    const { createDaemonWorker: createInstalledWorker } = await import(new URL("../dist/daemon/worker.js", import.meta.url).href) as typeof import("../daemon/worker.js");
+    const { platformManagerHost: installedHost } = await import(new URL("../dist/daemon/manager-host-platform.js", import.meta.url).href) as typeof import("../daemon/manager-host-platform.js");
     const app = join(home, "app");
     const entry = join(app, "dist", "cotal.js");
     const version = JSON.parse(readFileSync(stamp, "utf8")).generation as string;
@@ -200,7 +235,7 @@ try {
       assert.equal(refusal.state, "refused");
       assert.equal(refusal.startupFailure, "connector-generation-mismatch");
       assert.match(refusal.reason ?? "", /no selected connector set/);
-      assert.equal(refusal.next, "Choose Repair in Background service in the app.");
+      assert.equal(refusal.next, "Open the Cotal app on this computer and choose Set up agent apps again.");
       assert.equal(refusal.restarts, 0);
       assert.equal(refusal.pid, undefined);
       assert.equal(readFileSync(repairAttempts, "utf8"), "repair\n");
@@ -237,7 +272,108 @@ try {
       assert.equal(JSON.parse(readFileSync(installedManifest, "utf8")).version, version);
       assert.ok(existsSync(launched), skew.lastExit ?? skew.reason ?? "the Manager child did not start");
       assert.equal(readFileSync(launched, "utf8"), "started");
-    } finally { await restored.close(); Reflect.deleteProperty(globalThis, key); }
+    } finally { await restored.close(); }
+    // A sign-in prepares what the first Manager waits for, and starts none.
+    const stores = ["daemon-runtimes", "app-manager-runtimes"].map(name => join(home, "daemon", name)), copies = () => stores.flatMap(store => existsSync(store) ? readdirSync(store) : []);
+    for (const store of stores) rmSync(store, { recursive: true, force: true });
+    rmSync(launched);
+    const early = createInstalledManagers(home, version);
+    try {
+      early.prepare();
+      assert.ok(early.connectorWriteBusy(), "a stop that keeps the agents waits for it");
+      const until = Date.now() + 60_000;
+      while (early.connectorWriteBusy() && Date.now() < until) await pause(25);
+      const kept = copies();
+      assert.equal(kept.length, 1, `one copy of the program: ${kept.join()}`);
+      assert.deepEqual([existsSync(launched), early.hasLiveChild("startup-proof")], [false, false]);
+      const begun = await early.start("startup-proof");
+      assert.ok(existsSync(launched), begun.lastExit ?? begun.reason ?? "the Manager child did not start");
+      assert.deepEqual(copies(), kept, "the start uses that copy");
+    } finally { await early.close(); }
+    console.log("PASS what the first Manager waits for is prepared ahead, without a start");
+    // Connectors that have to be set up first, which takes two seconds here, or fails.
+    const unfinished = join(globalConfigDir(), "installs", createHash("sha256").update(entry).digest("hex"), "sets", version, "cotal", "seed", "reconcile.cursor.json");
+    const broken = join(home, "app-seed-broken");
+    writeFileSync(entry, `import { existsSync, rmSync } from "node:fs";
+      if (process.argv.slice(2).join(" ") !== "ext seed" || existsSync(${JSON.stringify(broken)})) process.exit(61);
+      setTimeout(() => rmSync(${JSON.stringify(unfinished)}), 2_000);`);
+    const again = () => { writeFileSync(unfinished, "{}"); rmSync(launched, { force: true }); };
+    const slow = createInstalledManagers(home, version), space = "startup-proof";
+    const turnedOff = async () => { await slow.disconnect(space, { local: true }); clearWithdrawal(home, space); };
+    const shown = async (wanted: () => boolean) => { for (const end = Date.now() + 30_000; Date.now() < end && !wanted();) await pause(25); assert.ok(wanted(), JSON.stringify(slow.status(space))); };
+    try {
+      for (const [before, prepare] of [
+        [undefined, async () => {}],
+        ["stopped", turnedOff],
+        ["refused", async () => { await turnedOff(); again(); writeFileSync(broken, ""); await slow.start(space); rmSync(broken); }],
+      ] as const) {
+        await prepare();
+        if (before) assert.equal(slow.status(space).state, before);
+        again();
+        const seen: string[] = [];
+        let over = false;
+        const starting = slow.start(space).finally(() => { over = true; });
+        while (!over) {
+          const { state, startupPhase } = slow.status(space), now = startupPhase ? `${state}, ${startupPhase.kind}` : state;
+          if (seen.at(-1) !== now) seen.push(now);
+          await pause(25);
+        }
+        const begun = await starting;
+        assert.ok(existsSync(launched), begun.lastExit ?? begun.reason ?? "the Manager child did not start");
+        assert.deepEqual(seen.slice(0, 3), ["starting", "starting, connectors", "starting"], `it is on its way, and says what it waits for while that lasts (${before ?? "first"})`);
+      }
+      console.log("PASS a start says what it waits for when that takes more than a moment, however the space stood before");
+      // An update holds the service back meanwhile, and then doesn't happen.
+      await turnedOff();
+      again();
+      const starting = slow.start(space);
+      await shown(() => slow.status(space).startupPhase?.kind === "connectors");
+      const preparing = slow.prepareGenerationRestart("fixture");
+      assert.equal((await starting).state, "restarting");
+      await preparing;
+      assert.equal(existsSync(launched), false, "nothing starts while the update holds it back");
+      await slow.abortGenerationRestart("fixture");
+      await shown(() => existsSync(launched));
+      console.log("PASS a start that an update held back goes on after it");
+    } finally { await slow.close(); }
+    // A sign-in is called off, and the service ends or hands over, while what it began ahead of any Manager still runs.
+    const runtime = mkdtempSync(join(tmpdir(), "mgr-")), { assertAvailable } = installedHost;
+    installedHost.assertAvailable = async () => {};
+    try {
+      for (const way of process.platform === "linux" ? ["close", "handover"] as const : ["close"] as const) {
+        rmSync(join(home, "daemon", spaceSegment(space)), { recursive: true, force: true });
+        for (const store of stores) rmSync(store, { recursive: true, force: true });
+        again();
+        const services = createServiceConnections(home), noop = () => {};
+        const worker = await createInstalledWorker(DAEMON_OWNER_PROTOCOLS, {
+          opts: { paths: daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime }), sessionDir: home, version, independentManagerUnits: way === "handover",
+            login: createLoginCoordinator({ sessionDir: home, establish: ({ signal }) => new Promise((_, reject) => signal!.addEventListener("abort", () => reject(new IdpLoginCancelled()))) }) },
+          machineHome: home, services, diskFull: createDiskFullState(noop), notifyStatusWatchers: noop,
+          counters: { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0,
+            connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 },
+        });
+        try {
+          worker.start(() => false, async () => {});
+          await worker.settled();
+          let attempt = "";
+          worker.handle({ v: DAEMON_PROTOCOL_VERSION, id: "sign-in", op: "login-start", idp }, { write: async () => {}, replyTask: noop, loginStarted: id => { attempt = id; }, loginFinished: noop, restartOwner: () => "" });
+          assert.equal((await worker.cancelLogin(attempt)).outcome, "cancelled");
+          assert.equal(existsSync(unfinished), true, "the connectors are still being set up");
+          if (way === "handover") {
+            // From here the service looks like an installation that keeps its Managers over an update.
+            Reflect.deleteProperty(globalThis, key);
+            const end = await worker.quiesce().then(() => "handed over", (error: Error) => error.message);
+            assert.equal(existsSync(unfinished), false, `the next service takes over only after that: ${end}`);
+            assert.equal(end, "handed over");
+            worker.resume();
+          }
+        } finally { await worker.close(() => false); await services.close(); Reflect.set(globalThis, key, Object.freeze({ logicalEntry: entry, loadedEntry: entry })); }
+        assert.equal(existsSync(unfinished), false, `${way}: the service ends only after that`);
+        // Only a service that ends its Managers with it copies the program in this checkout, so nothing can be seen of the handover here.
+        if (way === "close") assert.deepEqual(copies(), [], "nothing further begins");
+      }
+      console.log("PASS the service neither ends nor hands over while something is prepared ahead of a first Manager");
+    } finally { installedHost.assertAvailable = assertAvailable; rmSync(runtime, { recursive: true, force: true }); Reflect.deleteProperty(globalThis, key); }
     console.log("PASS failed connector repair persists a refusal without launching or retrying");
     console.log("PASS successful connector repair permits the Manager launch");
   }
@@ -267,7 +403,7 @@ async function preProcessStartRows(home: string, idp: string): Promise<void> {
   const hosted = createHostedManagers(home, undefined, undefined, undefined, { failed: diskFull.observe, wrote: diskFull.wrote }, paths);
   const native = { prepareLaunch: platformManagerHost.prepareLaunch, launch: platformManagerHost.launch, inactive: platformManagerHost.inactive, reap: platformManagerHost.reap };
   let preparations = 0, rechecks = 0;
-  let inactive = false;
+  let inactive = false, looked: Promise<void> | undefined;
   const full = Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
   try {
     platformManagerHost.prepareLaunch = async where => {
@@ -276,6 +412,7 @@ async function preProcessStartRows(home: string, idp: string): Promise<void> {
     platformManagerHost.launch = async () => { throw new ManagerUnitIdentityTimeout(); };
     platformManagerHost.inactive = async () => {
       rechecks++;
+      await looked;
       if (inactive) return true;
       throw new Error("fixture: native unit identity is still unconfirmed");
     };
@@ -305,7 +442,17 @@ async function preProcessStartRows(home: string, idp: string): Promise<void> {
     assert.ok(first.state === "starting" && !first.pid);
     // The unit later reports inactive. Adoption frees the retained unit, then starts again.
     inactive = true;
-    await hosted.attachUnits();
+    // Until then it isn't known whether an agent host runs, so a status read waits for that.
+    let found = () => {}, read = false;
+    looked = new Promise(resolve => { found = resolve; });
+    const lookedBefore = rechecks, attaching = hosted.attachUnits();
+    const asked = hosted.refresh(identitySpace).then(() => { read = true; });
+    for (const end = Date.now() + 15_000; rechecks === lookedBefore && Date.now() < end;) await pause(25);
+    assert.ok(rechecks > lookedBefore, "the running agent hosts are being looked for");
+    await pause(100);
+    assert.equal(read, false, "it waits for the adoption");
+    found();
+    await Promise.all([attaching, asked]);
     await hosted.disconnect(identitySpace, { local: true });
     assert.equal(hosted.status(identitySpace).state, "stopped");
     assert.equal(hosted.status(identitySpace).unitUnconfirmedSince, undefined);

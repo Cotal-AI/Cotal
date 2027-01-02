@@ -64,7 +64,7 @@ export async function resumeInterruptedRemoval(paths: DaemonPaths, home: string 
   try {
     const intent = planInterruptedRemoval(paths, home, unit);
     if (expected !== undefined && intent?.digest !== expected)
-      throw new CommandFailure("refused", "CONFLICT", "The background service changed since Repair checked it. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+      throw new CommandFailure("refused", "CONFLICT", "The background service changed since it was checked. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
     if (!intent) return;
     const { receipt } = intent;
     const exclusion = excludeLifetime(paths.lock);

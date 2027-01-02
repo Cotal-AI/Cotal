@@ -65,10 +65,11 @@ if (process.argv[2] === "agent-bearer") {
 await import("../src/index.js");
 const { runCli } = await import("../src/command.js");
 const { registry, eventChannel } = await import("@cotal-ai/core");
-const { recordMesh } = await import("@cotal-ai/workspace");
+const { extensionPackageDir, extensionsManifestPath, importInstalledExtension, OFFICIAL_CONNECTORS, recordMesh } = await import("@cotal-ai/workspace");
 type LaunchOpts = import("@cotal-ai/core").LaunchOpts;
 type LaunchSpec = import("@cotal-ai/core").LaunchSpec;
 type Connector = import("@cotal-ai/core").Connector;
+type InstalledExtension = import("@cotal-ai/workspace").InstalledExtension;
 
 let pass = 0;
 let fail = 0;
@@ -296,6 +297,15 @@ console.log("cotal spawn (foreground): the launch bag an armed session needs");
 
 try {
   await checkPersonaRefusals();
+  const tagged = join(root, ".cotal", "agents", "tagged.md");
+  writeFileSync(tagged, "---\nname: tagged\nmodel: !typo example/model\n---\nCheck the release.\n");
+  try {
+    const launch = await run(["spawn", "tagged", "--foreground", "--space", "fgevents", "--harness", "fg-probe-live"]);
+    check("foreground spawn warns about an unresolved YAML tag and still passes the model to the application",
+      launch.opts?.model === "example/model" && launch.exited === undefined &&
+      launch.stderr.includes(`${JSON.stringify(tagged)}:3:8: unresolved YAML tag "!typo" in "model"`) &&
+      !/example\/model|TAG_RESOLVE_FAILED|trace-warnings/.test(launch.stderr), launch.stderr);
+  } finally { rmSync(tagged); }
   {
     const previous = process.cwd();
     const previousDefault = process.env.COTAL_DEFAULT_PERSONA;
@@ -369,6 +379,36 @@ try {
       process.env.COTAL_OPENCODE_BIN = join(root, "missing-opencode");
       const invalid = await openRun(["--agent", "fg-probe-binary"]);
       check("an invalid executable pin refuses before launch construction", invalid.opts === undefined && invalid.exited === 2, invalid.stderr);
+      if (process.platform === "linux") {
+        // As the Claude desktop app lays out the Claude Code that it downloads for itself. This config folder is the suite's own.
+        const copy = join(process.env.XDG_CONFIG_HOME!, "Claude", "claude-code", "2.1.400", "0123456789ab"), program = join(copy, "claude");
+        mkdirSync(copy, { recursive: true });
+        writeFileSync(join(copy, ".verified"), "");
+        writeFileSync(program, "#!/bin/sh\n", { mode: 0o755 });
+        // Each is loaded from its installed package, as a launch loads it. The list on disk names Cotal's own package for both.
+        const manifest = extensionsManifestPath(), entry = (pkg: string): InstalledExtension => ({ pkg, version: "1.0.0", commands: [], provides: [{ kind: "connector", name: "claude" }], connectors: [{ name: "claude", requires: ["claude"], eventPlane: false, setup: null }] });
+        const register = () => {
+          const claude: Connector = { ...liveProbe, name: "claude", requires: ["claude"] };
+          registry.register(claude);
+        };
+        Object.assign(globalThis, { registerFixture: register });
+        mkdirSync(join(manifest, ".."), { recursive: true });
+        writeFileSync(manifest, JSON.stringify({ extensions: [entry(OFFICIAL_CONNECTORS.claude!)] }));
+        try {
+          for (const pkg of ["someone-elses-claude", OFFICIAL_CONNECTORS.claude!]) {
+            const dir = extensionPackageDir(pkg);
+            mkdirSync(dir, { recursive: true });
+            writeFileSync(join(dir, "package.json"), JSON.stringify({ name: pkg, version: "1.0.0", type: "module", main: "index.js" }));
+            writeFileSync(join(dir, "index.js"), "globalThis.registerFixture();\n");
+            await importInstalledExtension(entry(pkg), { kind: "connector", name: "claude" });
+            try {
+              const launched = await openRun(["--agent", "claude"]);
+              if (pkg === OFFICIAL_CONNECTORS.claude) check("without an installed command, a launch runs the Claude Code inside the Claude desktop app", launched.opts?.resolvedBinaries?.claude === program && launched.exited === undefined, launched);
+              else check("another package's connector of that name doesn't get the desktop app's copy", launched.opts === undefined && launched.exited === 2, launched);
+            } finally { registry.unregister("connector", "claude"); }
+          }
+        } finally { rmSync(manifest); }
+      }
     } finally {
       if (path === undefined) delete process.env.PATH; else process.env.PATH = path;
       if (pin === undefined) delete process.env.COTAL_OPENCODE_BIN; else process.env.COTAL_OPENCODE_BIN = pin;
@@ -378,6 +418,21 @@ try {
   check("a foreground subscription outside the persona policy refuses before launch and explains how to retry",
     outside.exited === 1 && outside.opts === undefined && outside.stderr.includes('subscribe "other" is not within allowSubscribe') &&
     outside.stderr.includes("omit the conflicting channel override"), outside.stderr);
+  {
+    const binary = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url));
+    const connector = new URL("../../../extensions/connector-opencode/dist/index.js", import.meta.url).href;
+    const file = join(root, "foreground-denial.md");
+    writeFileSync(file, "---\nname: foreground-denial\nagent: opencode\nlaunchOptions: {permissions: []}\n---\n");
+    const { code, err: stderr } = await foregroundCliProbe(binary, connector, caller, {
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_"))),
+      COTAL_HOME: home, COTAL_NO_PROMPT: "1", COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1",
+    }, ["spawn", "--foreground", "--file", file, "--server", server, "--space", "fgevents"]);
+    check("opencode-permissions foreground: bad-request not-executed; no process",
+      code === 1 && stderr.includes(`Persona file ${JSON.stringify(file)}: OpenCode does not support \`launchOptions.permissions\`.`)
+      && /Native code:\s+bad-request/.test(stderr) && /Native outcome:\s+not-executed/.test(stderr)
+      && !stderr.includes("spawning foreground-denial") && !existsSync(join(root, ".cotal", "opencode-boot"))
+      && !/^Usage\s*$/m.test(stderr), stderr);
+  }
   // CONTROL FIRST. Without it every assertion below could be passing because the launch never
   // reached the connector at all, which is exactly how the first draft of this suite fooled itself.
   {
@@ -399,6 +454,7 @@ try {
     mkdirSync(work);
     symlinkSync(work, link, "junction");
     const receipt = join(root, "child-cwd.txt");
+    let checked: LaunchOpts | undefined;
     const cwdProbe: Connector = {
       ...liveProbe,
       name: "fg-probe-cwd",
@@ -410,12 +466,43 @@ try {
           env: {},
         };
       },
+      preflightLaunch: async (o: LaunchOpts): Promise<void> => { checked = o; },
     };
     registry.register(cwdProbe);
     const r = await openRun(["--agent", "fg-probe-cwd", "--cwd", link]);
     const childCwd = existsSync(receipt) ? readFileSync(receipt, "utf8") : undefined;
     check("foreground --cwd runs the child in the canonical directory without a managed connector cwd",
       childCwd === realpathSync(work) && r.opts !== undefined && r.opts.cwd === undefined, { childCwd, ...r });
+    check("the check before the launch gets the name and ids the agent was built with",
+      checked?.id !== undefined && checked.name === r.opts?.name && checked.id === r.opts?.id && checked.lifecycleUid === r.opts?.lifecycleUid,
+      { checked: checked && [checked.name, checked.id, checked.lifecycleUid] });
+  }
+
+  {
+    const { holdAppStarts } = await import("@cotal-ai/workspace");
+    // The hold lies in the user's own Cotal folder, so these cells have one of their own.
+    const own = ["HOME", "USERPROFILE", "LOCALAPPDATA"] as const, before = own.map(key => process.env[key]);
+    for (const key of own) process.env[key] = home;
+    try {
+      const release = holdAppStarts("fg-probe-live");
+      const [held, beside] = [await openRun(["--agent", "fg-probe-live"]), await openRun(["--agent", "fg-probe-emitter"])];
+      release();
+      const after = await openRun(["--agent", "fg-probe-live"]);
+      check("a foreground start of an app that is being signed out is refused before anything is set up, one of another app and a later one are not",
+        held.opts === undefined && held.exited === 2 && beside.opts !== undefined && after.opts !== undefined,
+        { held: { reached: held.opts !== undefined, exited: held.exited, stderr: held.stderr.slice(0, 400) }, beside: beside.opts !== undefined, after: { reached: after.opts !== undefined, stderr: after.stderr.slice(0, 400) } });
+      if (process.platform !== "win32") {
+        // A refusal is written straight to the process's own stderr, which the runs above don't see. So the command itself is asked.
+        const entry = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url)), connector = new URL("../../../extensions/connector-codex/dist/index.js", import.meta.url).href;
+        const free = holdAppStarts("codex");
+        const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1" };
+        for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
+        Object.assign(env, { COTAL_HOME: home, COTAL_NO_PROMPT: "1", COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_CODEX_BIN: process.execPath, COTAL_TELEMETRY: "off" });
+        const told = await foregroundCliProbe(entry, connector, caller, env,
+          ["spawn", "--foreground", "--agent", "codex", "--file", persona, "--server", server, "--space", "fgevents"]).finally(free);
+        check("the person whose foreground start is held back reads why", told.code === 2 && told.err.replace(/\s+/g, " ").includes("codex is being signed out on this computer"), told);
+      }
+    } finally { own.forEach((key, at) => { if (before[at] === undefined) delete process.env[key]; else process.env[key] = before[at]; }); }
   }
 
   for (const field of ["role: two words", "launchOptions: null"]) {
@@ -502,9 +589,10 @@ try {
         exists: false,
         actor,
         owner: `u_${"a".repeat(26)}`,
-        lifecycleUid: "11111111-1111-4111-8111-111111111111",
+        lifecycleUid: "l".repeat(26),
         actorToken: "actor-token-material",
         sentinelCreds: "sentinel-creds-material",
+        ...(actor === "starter_remote" ? { subscribe: [], allowSubscribe: ["general"], allowPublish: ["general"] } : {}),
       };
     },
     async revokeAgent() { revokeCalls++; return true; },
@@ -539,6 +627,13 @@ try {
     // authority). This pins the SENTENCE to the BEHAVIOR rather than to a string.
     check("the remote arm revoked nothing on this machine (its cleanup is local-file shred only)", revokeCalls === 0, `revokeAgent called ${revokeCalls} times`);
   }
+  {
+    const marked = join(root, "starter-remote.md");
+    writeFileSync(marked, "---\nname: starter_remote\nsubscribe: []\nchannelAccess: starter\n---\n");
+    const r = await run(["spawn", "--foreground", "--file", marked, "--server", server, "--space", "fgremote", "--agent", "fg-probe-live"]);
+    check("a hosted foreground starter uses the host's channel lists", r.opts?.userAuth?.actor === "starter_remote"
+      && JSON.stringify([r.opts?.subscribe, r.opts?.allowSubscribe, r.opts?.allowPublish]) === '[[],["general"],["general"]]', r.stderr.slice(0, 400));
+  }
   registry.unregister("auth-provider", cotalAuthProvider.name);
   registry.register(cotalAuthProvider); // restore: later cells (if any) see the real provider
   {
@@ -563,7 +658,7 @@ try {
   rmSync(store, { recursive: true, force: true });
 }
 
-const EXPECTED = process.platform === "win32" ? 42 : 52;
+const EXPECTED = process.platform === "win32" ? 47 : process.platform === "linux" ? 60 : 58;
 check(`every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`SUITE COMPLETE: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

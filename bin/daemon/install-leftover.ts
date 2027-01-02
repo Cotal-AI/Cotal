@@ -117,8 +117,8 @@ async function endHostsAndRecords(paths: DaemonPaths, daemonHome: string | undef
 }
 
 /** Remove a service that no record describes, because the person asked for it. Like any uninstall, this does not ask about its agents.
- *  Undefined when there is none, or when a record says what to remove. */
-export async function uninstallLeftover(paths: DaemonPaths, daemonHome: string | undefined, dry: boolean) {
+ *  Undefined when there is none, or when a record says what to remove. `allowed` may still refuse once nothing else can change it. */
+export async function uninstallLeftover(paths: DaemonPaths, daemonHome: string | undefined, dry: boolean, allowed?: () => Promise<void>) {
   if (process.platform === "linux") return undefined;
   const service = nativeService()!;
   const find = () => {
@@ -135,6 +135,7 @@ export async function uninstallLeftover(paths: DaemonPaths, daemonHome: string |
     // Another command may have recorded or removed it while this one waited. The usual uninstall then says what is there.
     const plan = find();
     if (!plan) return undefined;
+    await allowed?.();
     await removeFound(paths, daemonHome, service, plan);
     return { mechanism, unit, unitPath, unrecorded: true as const, state: "removed" as const, removedServiceRecords: await endHostsAndRecords(paths, daemonHome) };
   } finally { lock.release(); }

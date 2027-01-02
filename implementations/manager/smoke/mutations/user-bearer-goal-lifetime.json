@@ -96,7 +96,7 @@
     {
       "name": "M10 process a read that completed after the wait ended",
       "file": "packages/core/src/endpoint-goal-follow.ts",
-      "find": "        if (completed || stopped || Date.now() >= deadline) return;",
+      "find": "        if (completed || stopped || over()) return;",
       "replace": "        // process a late read",
       "afterRestore": "pnpm --filter @cotal-ai/core build",
       "expectRed": "BOUNDED-REC: late canonical reply is not processed",

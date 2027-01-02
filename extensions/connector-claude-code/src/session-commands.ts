@@ -33,6 +33,7 @@ export function claudeSessionCommands(opts: {
   interrupting: () => (() => Promise<void>) | undefined;
   publishes: () => boolean;
   openTurn: () => ReturnType<ClaudeEventPlane["openTurn"]> | undefined;
+  settleSkills?: () => Promise<void> | undefined;
   /** Holds a turn's images for a session with no image folder. */
   imageStore?: TurnImageStore;
 }) {
@@ -46,6 +47,7 @@ export function claudeSessionCommands(opts: {
     ...(seatFile ? { saved: seatFile } : { noSaved: seatMcpAbsence(opts.env)! }) });
   return claudeCommands({
     feed: opts.feed,
+    settleSkills: opts.settleSkills,
     interrupting: opts.interrupting,
     warn: opts.warn,
     publishes: opts.publishes,

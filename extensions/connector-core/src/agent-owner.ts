@@ -10,6 +10,7 @@ import type { CotalEndpoint, CotalMessage, Delivery, MessageMeta, TransportState
 import type { DeliveryRef, Inbound, LogicPort, ReceiptKind, ReceiptResult } from "./agent-port.js";
 import { OwnerCalls } from "./agent-owner-calls.js";
 import { emitterSurface } from "./agent-owner-events.js";
+import { ASK_RIGHT_UNAVAILABLE, type LiveRightAskTransport, type LiveRightsResult } from "./live-rights-client.js";
 
 /** One copy as the owner tracks it: the broker's handle, the port generation it was issued on, and
  *  how long this reader can still vouch that it holds the copy (its ack wait as last restarted). */
@@ -31,6 +32,9 @@ export interface AgentOwnerOptions {
   bound?: () => boolean;
   /** The endpoint the port's members call, read at each call. Defaults to the one given. */
   endpoint?: () => CotalEndpoint;
+  ownLiveRights?: () => LiveRightsResult;
+  canAskLiveRight?: () => boolean;
+  liveRightAskTransport?: LiveRightAskTransport;
 }
 
 export class AgentOwner {
@@ -60,7 +64,7 @@ export class AgentOwner {
   private current?: number;
   private readonly log: (message: string) => void;
 
-  constructor(ep: CotalEndpoint, opts: AgentOwnerOptions = {}) {
+  constructor(ep: CotalEndpoint, private readonly opts: AgentOwnerOptions = {}) {
     this.log = opts.log ?? ((message) => process.stderr.write(`[cotal-connector] ${message}\n`));
     this.bound = opts.bound ?? (() => this.connected && this.transportConnected);
     this.endpoint = opts.endpoint ?? (() => ep);
@@ -315,20 +319,30 @@ export class AgentOwner {
         deliveryLeaseHolder: (shard) => ep().deliveryLeaseHolder(shard),
         chatFrontier: () => ep().chatFrontier(),
         channelRoutingMode: () => ep().channelRoutingMode(),
+        channelAccess: () => ep().channelAccess(),
+        mediatedChannels: () => ep().mediatedChannels,
         channelFrontier: (channel) => ep().channelFrontier(channel),
         recallChannel: (channel, sinceSeq) => ep().recallChannel(channel, sinceSeq),
+        channelPosts: (channel, options) => ep().channelPosts(channel, options),
         maxPayload: () => ep().maxPayload,
       },
       call: {
+        ownLiveRights: () => this.opts.ownLiveRights?.(),
+        askLiveRight: (right, reason, signal) => this.opts.canAskLiveRight?.() && this.opts.liveRightAskTransport
+          ? this.opts.liveRightAskTransport.ask(ep(), { rights: [right], reason }, signal) : Promise.reject(new Error(ASK_RIGHT_UNAVAILABLE)),
         readPluginMentionHistory: (pointer) => ep().readPluginMentionHistory(pointer),
         joinChannel: (channel) => ep().joinChannel(channel),
         leaveChannel: (channel, legacy) => ep().leaveChannel(channel, legacy),
         invokeService: (endpoint, command, args, opts) => ep().invokeService(endpoint, command, args, opts),
+        invokeLiveArtifact: async (command, args, opts) => ep().invokeLiveArtifact(command, args, opts),
+        displayLabels: (command, args) => ep().displayLabels(command, args),
         followServiceGoal: (endpoint, submit, deadlineMs, opts) => ep().followServiceGoal(endpoint, submit, deadlineMs, opts),
         serviceRailCaller: () => ep().serviceRailCaller(),
         tap: (handler, subject) => ep().tap(handler, { subject }),
         listEndpoints: (input) => ep().listEndpoints(input),
         describeService: (endpoint, opts) => ep().discoverService(endpoint, opts),
+        describeCheckedService: (endpoint, instanceId) => ep().checkedEndpoints().describe({ endpoint, instanceId }),
+        invokeCheckedService: (endpoint, instanceId, command, args, opts) => ep().checkedEndpoints().invoke({ endpoint, instanceId }, command, args, opts),
       },
     };
   }
@@ -345,7 +359,8 @@ const ASYNC_MEMBERS = new Set([
   "presence.setStatus", "presence.setActivity", "presence.setCondition", "presence.setCardModel", "presence.setCardCwd",
   "presence.setCardMeta", "presence.setAttention", "presence.setChannelModes", "presence.republish",
   "read.readRoster", "read.refreshChannels", "read.listChannels", "read.memberships", "read.deliveryLease",
-  "read.deliveryLeaseHolder", "read.chatFrontier", "read.channelFrontier", "read.recallChannel",
+  "read.deliveryLeaseHolder", "read.chatFrontier", "read.channelFrontier", "read.recallChannel", "read.channelPosts",
   "call.readPluginMentionHistory", "call.joinChannel", "call.leaveChannel", "call.invokeService", "call.followServiceGoal",
-  "call.listEndpoints", "call.describeService",
+  "call.listEndpoints", "call.describeService", "call.describeCheckedService", "call.invokeCheckedService", "call.displayLabels",
+  "call.askLiveRight", "call.invokeLiveArtifact",
 ]);

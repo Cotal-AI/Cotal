@@ -31,7 +31,7 @@ import {
   assertManagerName,
   processStopped,
   readManagerName,
-  readManagerSeatCap, DEFAULT_SEAT_CAP,
+  readManagerSeatCap, DEFAULT_SEAT_CAP, recordServeChoice,
   parseSeatCapFlag,
   seatCapText, managerMaxAgentsFlag,
   CommandFailure,
@@ -68,6 +68,7 @@ import {
   replaceDeadOrdinaryResumeListener,
   localProcessOwnerStatus,
   readMaintenanceJournal,
+  recordedLocalProcessPaths,
   parseResumeInventory,
   readMaintenanceResumeDocument,
   readStoreIdentity,
@@ -101,6 +102,8 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { liveManagerWouldApplyMaxSessions, managerHasDeliveryMarker, managerRecordState } from "../lib/manager-proc.js";
 import { loadManifest } from "../lib/manifest/index.js";
 import { checkNewUpSpace, preparedUpRoot, restoreUpCwd } from "./up-target.js";
+import { REST_RECORD } from "./update-rest.js";
+import { cliVersion } from "../lib/version.js";
 import { cleanedManifestStart, interruptedStartBroker } from "../lib/legacy-start.js";
 import { canonicalServer } from "../lib/broker-service.js";
 import {
@@ -132,6 +135,7 @@ import {
   preservedSourceState,
   resumeInterruptedRestore,
   completeRestoreLabelRecovery,
+  completeRestoreGates,
   LabelRecoveryRefusal,
   assertActiveRestoreLabels,
   deferRestoreLabelSeal,
@@ -203,6 +207,7 @@ import {
   claimSpace,
   attachHostFor,
   maxSessionsFor,
+  serveAtStart,
   serveFor,
   recordOurMesh,
   seedPersonaAfterUp,
@@ -312,7 +317,7 @@ export const upFlags: FlagSpec[] = [
   { name: "manager-name", type: "string", value: "<name>", description: "name this root's manager for who --all, the manager choice and --on; kept for later starts" },
   { name: "seat-cap", type: "string", value: "<n|unlimited>", description: "live seats this root's manager admits per owner (default unlimited); kept for later starts" }, managerMaxAgentsFlag,
   { name: "no-manager", type: "boolean", description: "broker-only boot: start the broker and, in auth mode, the delivery daemon, and no local manager (refuses on a mesh whose manager is live)" },
-  { name: "serve", type: "string", value: "<endpoints>", description: "auth mode: the delivery daemon also serves these endpoints (comma-separated, for example artifacts); each is registered and bound before up reports success, and kept for later starts" },
+  { name: "serve", type: "string", value: "<endpoints>", description: "auth mode: the delivery daemon also serves these endpoints (comma-separated, for example artifacts); each is registered and bound before up reports success, and kept for later starts. Default: artifacts. \"none\" serves none" },
   { name: "file", type: "string", short: "f", value: "<cotal.yaml>", description: "launch a whole mesh from a manifest" },
   { name: "dry-run", type: "boolean", description: "with -f: print the plan, mutate nothing" },
   { ...jsonFlag, description: "one structured receipt on stdout (controller-owned stack only, without --foreground)" },
@@ -395,6 +400,9 @@ export async function upCommand(args: ParsedArgs): Promise<void> {
   } catch (error) {
     throw seedMovedFailure(error);
   }
+  const root = args.values.root === undefined ? cotalRoot() : preparedUpRoot(String(args.values.root));
+  if (args.values.foreground !== true && recordedLocalProcessPaths(REST_RECORD, root).length > 0)
+    await (await import("./update-legacy-cutover-live.js")).wakeAfterUp(root, cliVersion(), (line) => console.error(line));
   const warning = upSystemdSupervisionWarning(args.values);
   if (warning) console.error(c.yellow(warning));
 }
@@ -1373,6 +1381,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         return;
       }
       await completeRestoreLabelRecovery(restoredAttempt, startupLock);
+      await completeRestoreGates(restoredAttempt.root, restoredAttempt.attemptId, startupLock!);
       if (restoredAttempt.reentry) replacePreparedDeadRestoreListener(restoredAttempt, startupLock);
       else rearmUnboundRestore(restoredAttempt, startupLock);
     }
@@ -1541,6 +1550,12 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running manager cannot change its session limit");
         }
       }
+      // A running delivery daemon keeps the endpoints it was launched with, so it can neither add nor drop one here.
+      const served = serveFor(held.space) ?? [];
+      if (serve && (serve.length !== served.length || serve.some((name) => !served.includes(name))) && deliveryUp(held.space)) {
+        console.error(c.red(`✗ mesh "${held.space}" is already running at ${server} - a running delivery daemon can't change --serve (it is fixed at start); \`cotal down\` it first, then \`cotal up --serve ${serve.join(",") || "none"}\``));
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running delivery daemon cannot change the endpoints it serves");
+      }
       // `--no-manager` on a refresh whose manager is LIVE is the same class of refusal: this branch
       // starts nothing, so the flag cannot apply, and silently keeping the manager would answer a
       // broker-only ask with a full stack while silently stopping it would kill agents this command
@@ -1706,6 +1721,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         attachHost: attachHostFor(held.space, values.host),
         maxSessions: maxSessionsFor(held.space, maxSessions),
         ...(serveFor(held.space, serve) ? { serve: serveFor(held.space, serve) } : {}),
+        brokerRan: true,
         managerName,
         managerSeatCap, managerMaxAgents,
         noManager,
@@ -1721,6 +1737,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       // `recordOurMesh` carries everything else (`tlsRequired`, the recorded host and session
       // ceiling, the store) from the record as it stands at write time, not from `held`.
       recordOurMesh({ space: held.space, server, root, mode: held.mode, ...(userAuth ? { userAuth } : {}), ...(values.host ? { attachHost: values.host } : {}), ...(maxSessions !== undefined ? { maxSessions } : {}), ...(serve ? { serve } : {}), ts: new Date().toISOString() }, "refresh");
+      if (serve) recordServeChoice({ root, space: held.space }, serve);
       if (noManager && held.mode !== "open") recordOperationWarning(await noManagerCredentialWarning(root, held.space));
       seedPersonaAfterUp(root);
       // The same Next a launch ends with: this mesh runs, so the steps are the ones that use and
@@ -1910,7 +1927,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   // Decided above the branch; the dial host is only settled here (a port collision may have moved
   // the server, and the hostname is what the certificate has to match).
   assertServesDialHost(transport, new URL(server).hostname);
-  const brokerSetup = useAuth ? await authSetup(storeDir, server, space, host, wantUser ? { idpUrl: values.idp } : undefined, transport, values["rotate-sys"], maxFileStore, false, { authTimeout, maxPayload, accountResolver, manager: values["no-manager"] !== true, logFile, logfileSizeLimit, logfileMaxNum, serve: serveFor(space, serve) }) : undefined;
+  const brokerSetup = useAuth ? await authSetup(storeDir, server, space, host, wantUser ? { idpUrl: values.idp } : undefined, transport, values["rotate-sys"], maxFileStore, false, { authTimeout, maxPayload, accountResolver, manager: values["no-manager"] !== true, logFile, logfileSizeLimit, logfileMaxNum, serve: serveAtStart(space, serve, resumeAttempt !== undefined) }) : undefined;
   const brokerMaxPayload = brokerSetup?.maxPayload ?? openMaxPayload;
   const port = Number(new URL(server).port) || 4222;
   // Both modes go through a RENDERER, never bare CLI flags. Open mode used to start from
@@ -1993,7 +2010,6 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       ...(values["recreate-membership-store"] ? { recreateMembershipStore: true } : {}),
       host: values.host,
       maxSessions,
-      ...(serve ? { serve } : {}),
       managerName,
       managerSeatCap, managerMaxAgents,
       maxFileStore,

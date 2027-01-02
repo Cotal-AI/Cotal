@@ -5,6 +5,7 @@ import { isAbsolute } from "node:path";
 import { AGENT_NATIVE_HISTORY_TEXT_MAX, type NativeActionName, type NativeKind, type NativeRow, type NativeRows } from "@cotal-ai/core";
 import { NativeRefused, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { piPackages } from "./pi-packages.js";
 
 const kinds: ReadonlySet<NativeKind> = new Set(["extensions", "sessions", "history", "checkpoints"]);
 const settingsKinds: ReadonlySet<NativeKind> = new Set([...kinds, "settings"]);
@@ -203,7 +204,7 @@ async function listConnectedSavedSessions(
   const sessionDir = typeof session.getSessionDir === "function" ? session.getSessionDir() : "";
   const records = new Map<string, SavedRecord>();
   if (!sessionDir || !isAbsolute(sessionDir) || !existsSync(sessionDir)) return { rows: [], records };
-  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const { SessionManager } = await piPackages().codingAgent();
   const listed = await SessionManager.list(active.cwd, sessionDir);
   const home = homedir();
   const rows: NativeRows["sessions"][] = [];
@@ -230,7 +231,7 @@ async function listConnectedSavedSessions(
 async function readSavedHistory(query: NativeReadQuery, record: SavedRecord, id: Id): Promise<NativeReadPage> {
   const journal = journalState(record.path, MAX_SAVED_BYTES);
   if (!journal.valid || journal.stamp !== record.stamp) throw new Error("the saved session changed since it was listed");
-  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const { SessionManager } = await piPackages().codingAgent();
   const opened = SessionManager.open(record.path, record.sessionDir, record.cwd);
   if (opened.getSessionId() !== record.nativeId || opened.getCwd() !== record.cwd)
     throw new Error("the saved session header does not match the listed session");

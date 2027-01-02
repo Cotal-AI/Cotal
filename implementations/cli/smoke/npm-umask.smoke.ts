@@ -73,17 +73,28 @@ try {
   process.env.XDG_CONFIG_HOME = xdg;
   releasePass = claimExtensionUpdatePass();
   const cli = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
-  const add = spawnSync(
+  const updateAdd = () => spawnSync(
     process.execPath,
     [...process.execArgv, cli, "ext", "__update-add", pkg, fixture],
     { env: { ...env, ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("COTAL_UPDATE_CLOSURE_"))), XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", [EXT_UPDATE_PARENT_ENV]: String(process.pid) }, encoding: "utf8", timeout: 30_000 },
   );
+  const add = updateAdd();
   assert.notEqual(add.status, 0, `the stub npm fails the add: ${add.stderr}`);
   const masks = recordedUmasks();
   assert.ok(masks.length >= 1, `the add reached npm: ${JSON.stringify({ status: add.status, signal: add.signal, error: add.error?.message, stdout: add.stdout, stderr: add.stderr })}`);
   assert.deepEqual(masks, masks.map(() => 0o022), "every npm child of ext add starts under 022");
   assert.equal(statSync(extensionsDir()).mode & 0o777, 0o755, "the extension prefix is created 0755 under a umask of 0002");
   assert.equal(statSync(join(extensionsDir(), "package.json")).mode & 0o777, 0o644, "the prefix package.json is created 0644 under a umask of 0002");
+  // A linked extensions folder is refused before that package.json is written through it.
+  const linked = join(root, "linked");
+  mkdirSync(linked);
+  rmSync(extensionsDir(), { recursive: true });
+  symlinkSync(linked, extensionsDir());
+  const refused = updateAdd();
+  assert.equal(refused.status, 2, `ext __update-add refuses a linked extensions folder: ${refused.stderr}`);
+  assert.match(refused.stderr, /is a symbolic link/, "and says why");
+  assert.deepEqual(recordedUmasks(), [], "before it starts npm");
+  assert.deepEqual(readdirSync(linked), [], "and writes nothing through the link");
 } finally {
   releasePass?.();
   process.umask(prior);

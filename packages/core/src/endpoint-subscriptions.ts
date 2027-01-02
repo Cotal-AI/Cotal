@@ -936,6 +936,15 @@ export class EndpointSubscriptions {
   }
 }
 
+/** Delete one membership-watch consumer, swallowing ONLY already-gone and a refused delete. */
+export async function deleteMembershipConsumer(jsm: JetStreamManager, stream: string, name: string): Promise<boolean> {
+  try { return await jsm.consumers.delete(stream, name); }
+  catch (err) {
+    if (membershipConsumerReleased(err)) return true;
+    throw err;
+  }
+}
+
 /** A membership-watch delete that leaves nothing to retry: the consumer or its stream is already
  *  gone, or the broker refused the delete because the reading profile holds no stream-wide
  *  CONSUMER.DELETE (#691) and reaps the consumer at its inactive threshold. */

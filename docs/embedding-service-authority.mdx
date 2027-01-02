@@ -178,6 +178,74 @@ host-backed enrollment and shutdown maintenance need their own host composition.
 
 See [the issuance design](design/user-auth-run-start.md#platform-supervisor-registration).
 
+## Ending a person's own Managers [#end-own-managers]
+
+When a person leaves a space, the host ends the Manager instances that this person runs there. Stop
+admitting the person to the space first. Then save the list of their instances, and call
+`endOwnManagers` from `@cotal-ai/auth` in the trusted authority process:
+
+```ts
+const mine = await ownManagerInstances({ space, server, dataAccount, log, owner });
+// Save `mine` with the person's end, before they may join again.
+const { openUntil } = await endOwnManagers({
+  space, server, dataAccount, log, owner, instances: mine,
+  revokeAtBroker: (keys) => revokeUserKeysAtBroker(target, keys.map((key) => ({ ...key, raise: true }))),
+});
+```
+
+The call asks the Managers nothing, so it works while they are offline. It retires their gates, has
+the broker refuse every key their credentials were signed for, and verifies through the delivery
+daemon that none of their connections is left. `revokeAtBroker` is the host's own broker step.
+`revokeUserKeysAtBroker` from `@cotal-ai/workspace` does it on a broker with the full account
+resolver. It must return only after the broker applied every key.
+
+With `instances`, the call looks at these instances and at no other. Without it, the call ends every
+instance the person has at that moment, also one they registered after they joined again.
+
+### Unfinished ends
+
+A call that can't finish throws with the names of what is left. Everything else is ended by then.
+Keep the person's end open and call again; every step can run twice. A damaged key record that names
+nobody holds every end open until it expires, after about 25 hours at most, or until you remove it.
+
+`openUntil` is a Unix second. Until then a Manager may still hold a credential from before the
+authority plane began to record its keys, so the call returns it also when it found no instance. Keep
+the end open and call again after it. Once the plane has recorded the keys for a day and a minute, the
+call never returns it.
+
+### A person who joins again
+
+Once the person is a member again, the next start of an ended Manager is refused with
+`instance-retired`. The computer then ends the agents that the ended Manager left running, replaces its
+Manager identity once, removes the old registration and registers as a new Manager. Agents of the ended
+Manager don't come back with it.
+
+The refusal names this reason only when the authority plane recorded who owns the instance. An instance
+that got no credential since the plane keeps this record has none. Its start is refused without the
+reason, and its computer doesn't register again by itself. The person can choose **Register again** on the
+space in the desktop app, or approve that step of `cotal daemon repair`. A new Manager then asks, and the
+computer keeps the old identity unless the space accepts the new one.
+
+### The record of an instance's owner
+
+The auth store keeps one record for each instance, `epkey.manager.<instanceId>.owner`. It names the
+person's derived owner key, and no name or address. The authority plane writes it with the first
+credential that it signs for the instance and never changes it. It gives no right. It is there only so
+that an ended instance is never used again and its owner is told so. It has no expiry: it lives as long
+as the space, and deleting the space removes it.
+
+### Restored stores
+
+If you put an older copy of a space's auth store back, call `forgetManagerKeysSince({ space, server,
+dataAccount, log })` before an authority plane opens on it. The copy doesn't know the keys that were
+signed after it was made. The next plane starts the record again, and `openUntil` says so. `cotal
+backup` leaves the auth store out and a restore creates it empty, so there the record starts again by
+itself.
+
+An owner record that came with the copy counts as none. The next start of an instance that ended
+before then is still refused, but without the reason, so its computer doesn't register again by itself.
+Ends that you made after the copy aren't in it. Run them again as soon as the plane is open.
+
 ## Hosted run revocation [#hosted-run-revocation]
 
 The authenticated manager-service authority door accepts `manager-run-revoke` with the registered

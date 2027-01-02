@@ -14,6 +14,8 @@ export interface CodexHandoffState {
     readonly boundaryGen: number;
     readonly errorRetryMs: number;
     readonly failedTurns: Array<[string, number]>;
+    /** Absent from a worker that did not keep it. */
+    readonly given?: string[];
   };
   readonly events: {
     readonly eventsThread: string | undefined;
@@ -60,7 +62,7 @@ export interface CodexSupervisorSurface {
 }
 
 /** Control callbacks delegated from the resident control server to the active worker. */
-export type CodexWorkerControlOps = Pick<ControlServerOpts, "onSession" | "onQuiesce" | "onUnquiesce" | "onForkSource">;
+export type CodexWorkerControlOps = Pick<ControlServerOpts, "onSession" | "sessionConfirmed" | "onSleepCheck" | "onQuiesce" | "onUnquiesce" | "onForkSource">;
 
 /** Active Codex host worker instance owned by the resident supervisor. */
 export interface CodexWorkerHandle {

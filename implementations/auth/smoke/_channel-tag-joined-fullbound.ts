@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
-import { decide, fixture, person, pin, reply, revision } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, oneEndRetainedBytes, person, pin, previousRevision, reply, revision } from "./_channel-tag-decision-fixture.js";
 import { eventHeader, retained } from "./_channel-tag-saved-request.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-
-const previousRevision = "9007199254740992";
 
 // A normal marker is spent and its acknowledgement is lost with every berth of the bound promised:
 // the bounded recovery marker, abort and cleanup must still fit and complete.
 async function spentMarkerAtBound(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const limit of [{ maxRetainedMessages: 9 }, { maxRetainedBytes: 66000 }]) {
+  for (const limit of [{ maxRetainedMessages: 10 }, { maxRetainedBytes: oneEndRetainedBytes(account.space, 66_000, 8192) }]) {
     const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
     try {
       const original = await f.register(person, previousRevision);

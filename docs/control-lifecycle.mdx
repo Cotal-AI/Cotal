@@ -101,6 +101,10 @@ If the file is missing, reaping uses that retained record and the existing kerne
 checks. An unknown reference without either record refuses cleanup. Reused process ids
 are never signalled on the strength of the old record.
 
+A signed-in Manager can take back a Linux custodied seat that keeps running after its Manager's
+process has ended, on the same boot. It verifies the recorded lifecycle, the live process and the current grant before it claims
+the seat. This keeps the same running process and does not start a new conversation.
+
 ```mermaid
 flowchart TB
   accTitle: Manager seat supervision and Linux PTY custody lifecycle
@@ -210,8 +214,11 @@ be removed.
 
 An unanswered `define-persona` or `remove-persona` command does not prove the write did not land.
 The caller must read the catalog again on the same manager before acting. The write may still land
-after the wait ends, so a missing readback alone does not make another write safe. A failed describe,
-broker no-responders answer or explicit pre-effect refusal remains a failure, not an unknown write.
+after the wait ends, so a missing readback alone does not make a different write safe. The identical
+`define-persona` may be sent again to that manager. If the first one lands late, the second writes
+the same file, or is refused `permission-denied` when the manager recorded no owner for the caller and
+the file is there. A failed describe, broker no-responders answer or explicit pre-effect refusal
+remains a failure, not an unknown write.
 
 ## Spawn is a goal [#spawn-is-a-goal]
 
@@ -259,11 +266,26 @@ name it has already issued in that manager process, even after the agent holding
 a collision takes the next number. Only numbering consults that history: a hard-pinned `--name`,
 or a persona whose own name is a numbered string, takes that name whenever it is free, and
 numbering does not skip a string such a spawn held before. The triple plus `goalId` let the
-caller follow progress (connector handoff, process launched, presence join) and reconcile
-later against the exact instance that accepted. Presence within the manager's default
+caller follow progress (connector handoff, lifecycle registered on a static mesh, process launched,
+presence join) and reconcile later against the exact instance that accepted. Presence within the manager's default
 30-second readiness window, or a connector's declared bounded window, settles the goal
 `succeeded`; an early process exit is `failed`; the window passing with neither is `uncertain`,
 a bounded, durable outcome that a later `ps` or status read settles against the live roster.
+
+A `failed` start also names its cause as one fixed word, so a caller can count failures without
+reading the sentence. The word is `cause` in an entry of the result's `details` whose kind is
+`ai.cotal.manager.start-failed`. It says what the manager saw, and is absent when none of these fits:
+
+| `cause` | What the manager saw |
+| --- | --- |
+| `launch-error` | An error ended the start, for example because the program isn't installed or a once task could not be set up |
+| `ended-in-start` | The program ended, or never ran, before the manager saw the agent join. A program that is stopped over a question at its start by then looks the same for now |
+| `startup-not-confirmed` | No confirmed startup by the time the manager stopped waiting, also when the program is stopped over a question after the agent joined |
+| `wake-not-proven` | Nothing proved that the agent is woken while it is idle |
+| `session-not-proven` | The agent's session, or the record a manager restart needs, could not be proved or written |
+
+A very long failure text goes out without its cause: the result may take 64 KiB with it.
+
 `uncertain` is a real terminal outcome, not an absence and not a silent hang. It carries the
 diagnosis of whoever owned the deadline: for a launch that
 names the agent and says to inspect it rather than re-issue, since re-issuing after a launch
@@ -281,7 +303,10 @@ parser still rejects failed replies that carry data or omit their error.
 The acceptance carries that exact `readinessDeadlineMs`. A synchronous follower treats its own
 request deadline as a floor and waits through the accepted readiness budget plus delivery margin,
 so a connector-specific slow boot cannot be reported as a caller timeout while the manager is
-still legitimately waiting for its terminal.
+still legitimately waiting for its terminal. A static mesh records the agent's identity and credentials
+before the launch, with dozens of requests to the broker, one after the other. Over a slow line that
+can take longer than the whole wait. The follower therefore starts its wait again once when the goal
+reports `registered` and once when it reports `launched`.
 
 The manager keeps a spawn or launch exception's error code and details when turning it
 into a refusal. Failed `ControlReply` values keep their code and details at the serving

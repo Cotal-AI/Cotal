@@ -68,7 +68,7 @@ try {
   };
 
   const connector = readManifest(join(connectorSource, "package.json"));
-  const [sdkFolder, sdkSpec] = Object.entries(connector.dependencies ?? {}).find(([, spec]) => spec.startsWith(`npm:${SDK}@`)) ?? [];
+  const [sdkFolder, sdkSpec] = Object.entries(connector.optionalDependencies ?? {}).find(([, spec]) => spec.startsWith(`npm:${SDK}@`)) ?? [];
   if (!sdkFolder || !sdkSpec) throw new Error(`${CONNECTOR} does not depend on ${SDK} under a name of its own`);
   const sdk = readManifest(join(connectorSource, "node_modules", sdkFolder, "package.json"));
   const programs = Object.keys(sdk.optionalDependencies ?? {});
@@ -84,7 +84,7 @@ try {
   if (!programs.includes(program)) throw new Error(`the SDK has no program for ${target}`);
   await publish({ name: SDK, version: sdk.version, optionalDependencies: { [program]: sdk.version } });
   await publish({ name: program, version: sdk.version, os: [process.platform], cpu: [process.arch] });
-  const connectorDir = source({ name: CONNECTOR, version: "1.0.0", dependencies: { [sdkFolder]: sdkSpec } });
+  const connectorDir = source({ name: CONNECTOR, version: "1.0.0", optionalDependencies: { [sdkFolder]: sdkSpec } });
   const otherDir = source({ name: "other-extension", version: "1.0.0", dependencies: { [SDK]: sdk.version } });
 
   let prefix = join(root, "extensions");

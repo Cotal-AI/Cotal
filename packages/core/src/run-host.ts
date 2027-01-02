@@ -73,9 +73,20 @@ export interface RunHostDriveRequest {
    *  every channel effect. A drive without one performs no channel effect: the host refuses at
    *  the boundary rather than running the effect under the mediator's own authority. */
   readonly admission: RunAdmissionView;
+  /** In-process lookup owned by the admitting Manager; never supplied by a workflow. */
+  readonly managedParticipant?: {
+    /** The issued caller was a managed seat at admission. */
+    readonly admitted: boolean;
+    resolve(): Promise<string>;
+    servingEpoch(): number | undefined;
+  };
   /** The host's observed local cancellation intent. Classification only: this does not signal
    *  the root or replace the current-holder check before calling the drive's cancel handle. */
   readonly cancellationObserved?: () => string | undefined;
+  /** Observes a broker-acknowledged journal activation, before restoration or a running status. */
+  readonly onJournalActivated?: () => void;
+  /** The Manager signals its forced close of a resume's broker connections. */
+  readonly restorationCloseSignal?: AbortSignal;
   /** Each `log(...)` line the program writes, as one line of text. The language does not journal a
    *  log line, so this is the only place it goes. A resumed run replays its program and writes its
    *  earlier lines again. */

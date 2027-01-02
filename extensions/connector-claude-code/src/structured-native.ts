@@ -97,13 +97,15 @@ const EFFECTIVE_BOOLS = [
   ["spinnerTipsEnabled", "spinner-tips", "Spinner tips"],
 ] as const;
 
-function settingsRows(reply: Record<string, unknown>, permissionMode: unknown, salt: Buffer): NativeRow[] {
+function settingsRows(reply: Record<string, unknown>, permissionMode: unknown, salt: Buffer, folderSettings?: false): NativeRow[] {
   const applied = record(reply.applied);
   if (!applied) throw new Error("Claude Code did not report its applied settings.");
   const items: NativeRow[] = [];
   const mode = readMode(permissionMode);
   if (mode) items.push({ id: rowId(salt, "settings", "permission-mode"), title: "Permission mode", scope: "session", actions: [],
     setting: "permission-mode", value: mode, editable: false });
+  if (folderSettings === false) items.push({ id: rowId(salt, "settings", "folder-settings"), title: "This folder's own settings", scope: "project", actions: [],
+    setting: "folder-settings", value: false, editable: false });
   const { effort } = applied;
   if (typeof effort === "string" && CLAUDE_EFFORT_LEVELS.includes(effort)) {
     items.push({ id: rowId(salt, "settings", "effort"), title: "Effort", scope: "session", actions: [], setting: "effort", value: effort, editable: false });
@@ -141,7 +143,7 @@ export function nativePage(query: NativeReadQuery, items: readonly NativeRow[]):
  *  rename the seat's own session. */
 export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
   extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>,
-  savedFile?: { path: string; report?: SeatMcpReport }): NativeDispatcher & {
+  savedFile?: { path: string; report?: SeatMcpReport }, folderSettings?: false): NativeDispatcher & {
   changed(): void; mcpRow(id: string): LiveServer | undefined; savedRow(id: string): SavedServer | undefined;
   mcpLive(): Promise<LiveServer[] | undefined>; mcpComplete(): boolean;
 } {
@@ -201,7 +203,7 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
         commit = () => { mcpIds = next; savedIds = nextSaved; };
         break;
       }
-      case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), await permissionMode(), salt); break;
+      case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), await permissionMode(), salt, folderSettings); break;
       case "rules": items = claudeRuleRows(await ask({ subtype: "list_permission_rules" }), (key) => rowId(salt, "rules", key)); break;
       case "hooks": items = claudeHookRows(await ask({ subtype: "get_hooks_listing" }), (key) => rowId(salt, "hooks", key)); break;
       case "extensions": {

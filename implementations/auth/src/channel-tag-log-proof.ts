@@ -19,9 +19,10 @@ export interface RequestLogWitness {
 }
 
 export type RequestLogCut = Readonly<{
-  kind: "genesis" | "registration" | "prepare" | "prepare-save" | "terminal" | "save" | "recovery" | "abort" | "cleanup" | "control" | "checkpoint";
+  kind: "genesis" | "registration" | "prepare" | "prepare-save" | "terminal" | "save" | "recovery" | "abort" | "cleanup" | "control" | "checkpoint" | "policy" | "end";
   epoch: number; at: number | null; floor: number; row?: Readonly<Registration>; checked?: Readonly<TagPrerequisiteGenerations>;
   audit?: RegistrationAudit;
+  personForbid?: "set" | "remove";
 }>;
 
 /** STAND-IN: hold the promised space, timing, standing, epoch, and a removal's archive prefix through native acceptance. */

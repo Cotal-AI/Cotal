@@ -6,8 +6,7 @@
  * launch custody open for the lifetime of the seat OS process, while dynamically importing the
  * versioned connector worker (`dist/host-worker.js`) from a verified private copy.
  */
-import { createWriteStream, existsSync, mkdirSync, rmSync, symlinkSync, type WriteStream } from "node:fs";
-import { homedir } from "node:os";
+import { createWriteStream, existsSync, mkdirSync, realpathSync, rmSync, type WriteStream } from "node:fs";
 import { delimiter, join, resolve, sep } from "node:path";
 import { hardenPrivate, loadAgentFile, openPrivateAppend } from "@cotal-ai/core";
 import {
@@ -20,7 +19,7 @@ import {
 import { AppServerDriver } from "./app-server.js";
 import { findRollout } from "./agui-rollout.js";
 import { forkApprovedCodexBundle, takeApprovedCodexFork } from "./approved-fork.js";
-import { ASKING_THREAD, configOverrides, mcpOverrides, reasoningTurn } from "./codex-config.js";
+import { ASKING_THREAD, mcpOverrides, reasoningTurn, seatOverrides } from "./codex-config.js";
 import { codexProgram } from "./codex-program.js";
 import { guardWidening, startRefusal } from "./fixed-options.js";
 import { startCodexControlServer } from "./host-control-server.js";
@@ -30,6 +29,8 @@ import { codexHostTui } from "./host-tui.js";
 import { MCP_SERVER_NAME, MCP_TOKEN_ENV, startDelegatedCotalMcp, type DelegatedCotalMcpEndpoint } from "./mcp.js";
 import { claimMcpCredentials, dropMcpCredentials, MCP_FILE_STORE_OVERRIDE } from "./mcp-credentials.js";
 import { codexSeatHome, codexSessionCheckpoint, codexSessionTarget, persistCodexSession } from "./session.js";
+import { watchCodexSkills } from "./seat-skills.js";
+import { linkSignIn, operatorCodexHome } from "./sign-in-link.js";
 import { deriveOwnAnchor, loadInitialWorker, type LoadedCodexWorker } from "./worker-loader.js";
 
 const RESTART_WINDOW_MS = 120_000;
@@ -79,17 +80,30 @@ function developerInstructions(config: ReturnType<typeof configFromEnv>, persona
   return persona ? `${persona}\n\n${mesh}` : mesh;
 }
 
+/** Whether `CODEX_HOME` leads to the agent's own folder, also over a link. What is in there is then nobody else's sign-in to replace. */
+function leadsToAgentHome(operatorHome: string, agentHome: string): boolean {
+  if (resolve(agentHome) === operatorHome) return true;
+  let found: string;
+  try {
+    found = realpathSync.native(operatorHome);
+  } catch (e) {
+    const { code } = e as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw new Error(`Cotal can't tell whether CODEX_HOME leads to this agent's own Codex folder: ${(e as Error).message}`, { cause: e });
+  }
+  return found === realpathSync.native(agentHome);
+}
+
 function prepareCodexHome(space: string, name: string): string {
   const dataRoot = process.env.COTAL_CODEX_HOME?.trim();
   if (!dataRoot) throw new Error("COTAL_CODEX_HOME is not set — the connector must pin the agent's data root");
   const agentHome = codexSeatHome(dataRoot, space, name);
   mkdirSync(agentHome, { recursive: true });
   hardenPrivate(agentHome, "dir");
-  const operatorHome = resolve(process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"));
-  const operatorAuth = join(operatorHome, "auth.json");
-  if (resolve(agentHome) !== operatorHome) {
+  const operatorHome = operatorCodexHome();
+  if (!leadsToAgentHome(operatorHome, agentHome)) {
     rmSync(join(agentHome, "auth.json"), { force: true });
-    if (existsSync(operatorAuth)) symlinkSync(operatorAuth, join(agentHome, "auth.json"));
+    linkSignIn(operatorHome, agentHome);
   }
   return agentHome;
 }
@@ -120,8 +134,10 @@ function createSupervisorDriver(o: {
   hold: (request: import("./app-server.js").ServerRequest) => boolean;
 }): AppServerDriver {
   const { config, persona, codexHome, codexBin, baseOverrides, mcp, log, hold } = o;
-  const driver = new AppServerDriver({
+  const skills = watchCodexSkills(codexHome, () => driver);
+  const driver: AppServerDriver = new AppServerDriver({
     hold,
+    skills,
     cwd: process.cwd(),
     codexHome,
     configOverrides: [...baseOverrides, ...mcpOverrides(mcp), MCP_FILE_STORE_OVERRIDE],
@@ -137,6 +153,7 @@ function createSupervisorDriver(o: {
   const policy = { fixed: config.fixedOptions, policed: config.modelPolicy };
   driver.startGuard = (settings) => startRefusal(policy, settings);
   guardWidening(driver, policy, log);
+  skills?.start();
   return driver;
 }
 
@@ -172,7 +189,7 @@ export async function runCodexHost(): Promise<void> {
   const forkBundle = takeApprovedCodexFork();
   if (forkBundle && exactTarget) throw new Error("codex connector: an approved fork starts a new session, not a continued one");
   const codexBin = codexProgram(process.env.COTAL_CODEX_BIN?.trim() || process.env.COTAL_CODEX_RESOLVED_BIN?.trim() || "codex", process.env);
-  const baseOverrides = configOverrides(config.model, config.variant, config.askPermissions === true, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined);
+  const baseOverrides = seatOverrides(config, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined, codexHome);
   const launchPrompt = process.env.COTAL_CODEX_PROMPT?.trim();
   const tuiEnabled = envFlag(process.env, "COTAL_CODEX_TUI") ?? process.stdout.isTTY === true;
   const control = controlFromEnv();

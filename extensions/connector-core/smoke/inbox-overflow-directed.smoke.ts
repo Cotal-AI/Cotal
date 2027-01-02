@@ -157,6 +157,44 @@ console.log("\n7. the in-flight ceiling refuses all-or-nothing, and a refused DM
   );
 }
 
+console.log("\n8. what a running turn holds does not use up the room of what arrives meanwhile");
+{
+  const h = harness();
+  const turn = Array.from({ length: MAX_INBOX }, (_, i) => `turn-${i}`);
+  for (const id of turn) h.push({ id, mentionsMe: true });
+  const agent = h.agent as unknown as { holdInFlight: (ids: readonly string[]) => boolean; omittedChannelPosts: number };
+  check("instrument: the turn holds a full inbox", agent.holdInFlight(turn) && h.ids().length === MAX_INBOX);
+  h.push({ id: "new-mention", mentionsMe: true });
+  h.push({ id: "new-dm", kind: "dm", channel: "", fromId: "peer" });
+  check("a new mention and a new DM stay in the inbox", h.ids().includes("new-mention") && h.ids().includes("new-dm"), h.ids().slice(-3));
+  check("nothing is dropped for them", h.acked.size === 0 && agent.omittedChannelPosts === 0, { acked: h.acked.size, omitted: agent.omittedChannelPosts });
+  for (let i = 0; i < 300; i++) h.push({ id: `late-${i}` });
+  check("held and waiting messages together stay within the in-flight ceiling", h.ids().length === MAX_INBOX * 2, h.ids().length);
+  check("and the turn's own messages are all still there", turn.every((id) => h.ids().includes(id)) && !turn.some((id) => h.acked.has(id)));
+}
+
+console.log("\n9. nor the room of a message that focus mode catches up on");
+{
+  // Recall reads a message back out of the channel's stream; one without an id goes back into the inbox.
+  const catchUp = async (hold: boolean) => {
+    const h = harness();
+    const turn = Array.from({ length: MAX_INBOX }, (_, i) => `turn-${i}`);
+    for (const id of turn) h.push({ id, mentionsMe: true });
+    if (hold) h.agent.holdInFlight(turn);
+    const missed = { id: "", ts: Date.now(), channel: "team", from: { id: "peer", name: "peer", role: "worker" }, parts: [{ kind: "text", text: "missed" }] };
+    (h.agent as unknown as { ep: unknown }).ep = {
+      card: { name: "victim" }, joinedChannels: () => ["team"], channelRoutingMode: () => "legacy",
+      recallChannel: async () => ({ messages: [missed], seqs: [7], dropped: false, unanswered: false }),
+    };
+    Object.assign((h.agent as unknown as { inboxState: object }).inboxState, { _attention: "focus", focusSince: 1 });
+    const { droppedChannels } = await h.agent.recallAmbient();
+    return { back: h.agent.inboxPreview().some((item) => item.text === "missed"), droppedChannels };
+  };
+  const held = await catchUp(true), waiting = await catchUp(false);
+  check("beside a turn that holds 200 messages it comes back, and the channel is not reported", held.back && held.droppedChannels.length === 0, held);
+  check("with 200 messages still waiting it stays in the stream, and the channel is reported", !waiting.back && waiting.droppedChannels.length === 1, waiting);
+}
+
 console.log(`\ninbox overflow directed: ${pass} cells OK, ${failures.length} failed`);
 if (failures.length) {
   assert.fail(`inbox overflow directed: ${failures.length} cell(s) failed\n  - ${failures.join("\n  - ")}`);

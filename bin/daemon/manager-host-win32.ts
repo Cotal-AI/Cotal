@@ -9,7 +9,7 @@ import { checkDir } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
 import { renderWindowsUpdateTask } from "./update-windows.js";
 import { WINDOWS_TASK_NO_LIMIT } from "./update-handoff-limit.js";
-import { managerTask, registerManagerTask, type ManagerTask } from "./manager-host-win32-task.js";
+import { deleteManagerTask, managerTask, registerManagerTask, type ManagerTask } from "./manager-host-win32-task.js";
 import { listenManagerPipe, openManagerPipe } from "./manager-host-win32-pipe.js";
 import type { ManagerHost, ManagerIdentity, ManagerLaunch, ManagerLocation, ManagerTicket } from "./manager-host.js";
 
@@ -131,8 +131,7 @@ export const windowsManagerHost: ManagerHost = {
     if (source && (!source.isFile() || source.size > 64 * 1024 || digest(readFileSync(sourcePath(where))) !== sha256))
       throw new Error("The Manager task source changed before cleanup");
     if (!source && await managerTask(task, "inspect")) throw new Error("The Manager task source is missing");
-    await managerTask(task, "delete");
-    if (await managerTask(task, "inspect")) throw new Error("Manager task removal was not confirmed");
+    await deleteManagerTask(task);
     rmSync(sourcePath(where), { force: true });
     rmSync(`${where.file}.failure`, { force: true });
     rmSync(`${where.file}.startup.log`, { force: true });
@@ -153,10 +152,14 @@ export const windowsManagerHost: ManagerHost = {
     } finally { pin.close(); }
   },
   async signal(where, _signal, id, _invocation, ticket) { await custodianRequest(where, id, ticket, "drain"); },
-  async stop(where, id, _invocation, ticket) {
+  async stop(where, id, invocation, ticket, beforeForce) {
     const deadline = Date.now() + 60_000;
     while (windowsManagerHost.alive(id) && Date.now() < deadline) await delay(250);
-    if (windowsManagerHost.alive(id)) await custodianRequest(where, id, ticket, "drain");
+    if (windowsManagerHost.alive(id)) {
+      if (beforeForce && await windowsManagerHost.verify(where, id, ticket) !== invocation) throw new Error("The hosted Manager invocation changed before stop");
+      beforeForce?.();
+      await custodianRequest(where, id, ticket, "drain");
+    }
     for (let attempt = 0; attempt < 20; attempt++) {
       if (await windowsManagerHost.inactive(where, ticket)) { await windowsManagerHost.reap(where, ticket); return; }
       await delay(250);

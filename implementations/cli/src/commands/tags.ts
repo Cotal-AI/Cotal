@@ -17,6 +17,7 @@ const subcommands = [
   { name: "add", summary: "add a display label", operands: "<channel> <tag>", example: "cotal tags add general triage" },
   { name: "remove", summary: "remove a display label", operands: "<channel> <tag>", example: "cotal tags remove general triage" },
   { name: "set", summary: "replace the values of one label category", operands: "<channel> <category:value>", example: "cotal tags set general status:ready" },
+  { name: "claim", summary: "add a label only while its category is free", operands: "<channel> <category:value>", example: "cotal tags claim general owner:ana" },
 ].map(({ name, summary, operands, example, reads }): Subcommand => ({
   name, summary, ...(reads ? { reads } : {}), flagNames: flags.map(flag => flag.name), outputs: ["plain", "json"],
   usage: `cotal tags ${name} ${operands} [--space <s>] [--server <url>] [--json|--plain]`, examples: [{ command: example, note: summary }],
@@ -26,12 +27,13 @@ function parse(args: ParsedArgs) {
   const [action, raw, tag, ...extra] = args.positionals;
   const usage = (message: string): never => { throw new CommandFailure("refused", "USAGE_INVALID", message, { remedy: "run `cotal help tags`" }); };
   if (!action || !Object.hasOwn(DISPLAY_LABEL_COMMANDS, action) || !raw || extra.length || (action === "list" ? tag !== undefined : tag === undefined))
-    return usage("Use `cotal tags list|add|remove|set <channel> [tag]`.");
+    return usage("Use `cotal tags list|add|remove|set|claim <channel> [tag]`.");
   const channel = raw.replace(/^#/, "");
   try { assertValidChannel(channel); } catch { return usage("Display labels require one concrete channel name."); }
   if (!isConcreteChannel(channel)) return usage("Display labels require one concrete channel name.");
-  if (tag !== undefined && (!validDisplayLabel(tag) || (action === "set" && !tag.includes(":"))))
-    return usage(action === "set" ? "Display labels set requires category:value." : "A display label must be name or name:value in lowercase ASCII.");
+  const valued = action === "set" || action === "claim";
+  if (tag !== undefined && (!validDisplayLabel(tag) || (valued && !tag.includes(":"))))
+    return usage(valued ? `Display labels ${action} requires category:value.` : "A display label must be name or name:value in lowercase ASCII.");
   return { action: action as Action, channel, ...(tag !== undefined ? { tag } : {}) };
 }
 
@@ -63,8 +65,7 @@ function failure(error: unknown, target: { space: string; channel: string }, act
   if (native?.code === "unavailable" && native.outcome === "not-executed")
     return new CommandFailure("failed", "OPERATION_FAILED", native.message, { target, native: detail });
   if (!invoked || native?.outcome === "not-executed") {
-    const code = native?.code === "resource-exhausted" ? "LIFECYCLE_BLOCKED"
-      : native?.code === "conflict" ? "CONFLICT" : nativeEndpointRefusal(native?.code);
+    const code = nativeEndpointRefusal(native?.code);
     if (code) return new CommandFailure("refused", code, native!.message, { target, native: detail,
       ...(code === "PERMISSION_DENIED" && !reply ? { remedy: DISPLAY_LABEL_UPGRADE } : {}) });
   }
@@ -108,6 +109,9 @@ async function run(args: ParsedArgs) {
     const data = response.reply.data;
     if (!data || data.channel !== target.channel || (action === "list" ? !("labels" in data) : !("status" in data)))
       throw new Error("display label reply shape mismatch");
+    if ("status" in data && data.status === "taken")
+      throw new CommandFailure("refused", "CONFLICT", `#${target.channel} already has ${data.held.join(", ")}. Nothing was changed.`,
+        { target, native: { outcome: "not-executed", detail: { held: data.held, labelVersion: data.labelVersion } } });
     writeResult(presentation, { command: "tags", target, result: { action, ...data }, noOp: "status" in data && data.status === "unchanged" }, view);
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
@@ -117,12 +121,13 @@ async function run(args: ParsedArgs) {
 
 export const tagsCommand: Command = {
   kind: "command", name: "tags", group: "Messaging", summary: "list and edit channel display labels as a signed-in person",
-  usage: "cotal tags list|add|remove|set <channel> [tag] [options]", positionals: "list|add|remove|set <channel> [tag]",
+  usage: "cotal tags list|add|remove|set|claim <channel> [tag] [options]", positionals: "list|add|remove|set|claim <channel> [tag]",
   flags, outputs: ["json", "plain"], subcommands, prepareMeshTarget: false,
   examples: [
     { command: "cotal tags list general", note: "list a channel's display labels" },
     { command: "cotal tags add general triage", note: "add a display label to a channel" },
     { command: "cotal tags set general status:ready", note: "replace the values of one label category" },
+    { command: "cotal tags claim general owner:ana", note: "take a channel's work while nobody has it" },
   ],
   validate: (args) => { parse(args); }, run,
   complete: (argv) => ({ directive: "nofiles", items: !completingFlagValue(argv, flags) && positionalsForCompletion(argv, flags).length <= 1

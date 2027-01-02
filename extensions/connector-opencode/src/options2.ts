@@ -28,7 +28,7 @@ export const PLAN_PROMPT =
   "You are in plan mode. Read, search and discuss, and write the plan for the change, but do not edit files or run shell commands. When the plan is agreed, the owner switches you back to default mode to carry it out.";
 
 /** The launch's config for the plan agent: the cotal agent with the plan instruction and with edit
- *  and bash denied. A deny on the agent wins over the launch's own permission (measured). A cotal
+ *  and bash denied. A deny on the agent wins over the rules in front of it (measured). A cotal
  *  agent whose launch options set `permission` to one action for every tool keeps that action for the
  *  rest. */
 export function planAgentConfig(cotalAgent: Record<string, unknown>): Record<string, unknown> {

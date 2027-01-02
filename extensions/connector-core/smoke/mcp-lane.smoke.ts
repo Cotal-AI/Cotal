@@ -6,12 +6,15 @@
  * Run: pnpm smoke:mcp-lane
  */
 import { inspect } from "node:util";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { mock } from "node:test";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { AGENT_CONTRACTS, AGENT_MCP_RECORDS_MAX, AGENT_MCP_STUCK_MS, type McpChangeInput, type McpConsent, type McpEvidence } from "@cotal-ai/core";
 import { Confidential } from "../src/confidential.js";
-import { protectedBroker, protectedConnection } from "@cotal-ai/core";
-import { MCP_CONSENT_ENV, launchConsent } from "../src/mcp-consent.js";
+import { keptSignInKey, protectedBroker, protectedConnection } from "@cotal-ai/core";
+import { MCP_CONSENT_ENV, launchConsent, mcpOffNow } from "../src/mcp-consent.js";
 import { launchEnv } from "../src/launch.js";
 import { McpLane, McpRefused, type McpApplyRequest, type McpDispatcher } from "../src/mcp-lane.js";
 import { mcpLaneFor } from "../src/agent-native.js";
@@ -116,14 +119,14 @@ function fake(): Fake {
   };
   return f;
 }
-function open(o: { consent?: McpConsent; sealed?: boolean; d?: Fake } = {}) {
+function open(o: { consent?: McpConsent; denied?: () => boolean; sealed?: boolean; d?: Fake; asleep?: () => boolean } = {}) {
   let consent: McpConsent = o.consent ?? "allowed";
   const rows = { mcpRow: (revision: string, id: string) => (revision !== "v".repeat(16) ? "stale" as const : id === ROW ? "ok" as const : "not-found" as const) };
   const d = o.d ?? fake();
-  const l = new McpLane(rows, { consent: () => consent, warn: (m) => logs.push(m) });
+  const l = new McpLane(rows, { consent: () => consent, denied: o.denied, warn: (m) => logs.push(m) });
   l.bindRuntime(RT);
   const sealed = o.sealed ?? true;
-  const detach = l.attach(d, () => sealed);
+  const detach = l.attach(d, () => sealed, () => o.asleep?.() === true);
   const tpl = () => { const a = l.templates({ runtimeId: RID }, caller()); if (!a.ok) throw new Error(a.reason); return a.data; };
   return { l, d, detach, tpl, setConsent: (a: McpConsent) => { consent = a; } };
 }
@@ -133,6 +136,30 @@ const change = (templates: string, k: number, op: "enable" | "disable" | "remove
   ({ runtimeId: RID, key: key(k), templates, op, persistence: "session", revision: "v".repeat(16), resourceId }) as McpChangeInput;
 const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { state: { status: string } } }) =>
   a.ok ? a.data!.state.status : `${a.code}/${a.reason}`;
+
+{
+  let asleep = true;
+  const { l, d, tpl } = open({ asleep: () => asleep });
+  const late = verdict(await l.change(create(tpl().revision, 900), budget(), caller()) as never);
+  check("a change after the agent agreed to sleep is unavailable, stopping, and reaches no harness", late === "unavailable/stopping" && d.calls.length === 0, late);
+  const both = verdict(await l.change(create(tpl().revision + 1, 901), budget(), caller()) as never);
+  check("the sleep comes before a stale page in the order of the refusals", both === "unavailable/stopping", both);
+  const during = tpl();
+  asleep = false;
+  const after = tpl();
+  const off = open({ asleep: () => true, consent: "off" }).tpl();
+  check("a cell that stays locked after the sleep keeps its own reason",
+    off.templates.every((c) => typeof c.availability === "object" && !c.availability.locked.includes("about to sleep")), off.templates);
+  check("the page shows every cell locked while the agent is about to sleep, under a revision of its own",
+    [...during.templates, ...during.changes].every((c) => typeof c.availability === "object")
+    && [...after.templates, ...after.changes].some((c) => c.availability === "enabled") && during.revision !== after.revision, { during, after });
+  const taken = verdict(await l.change(create(tpl().revision, 900), budget(), caller()) as never);
+  check("control: the same key is taken once the agent goes on", taken === "applied" && d.calls.length === 1 && !l.changing, taken);
+  d.next = async (r) => { asleep = true; r.fence(); return { durable: "not-applicable", live: "proved" }; };
+  const caught = await l.change(create(tpl().revision, 902, { definition: defn({ name: "late" }) }), budget(), caller());
+  check("a sleep agreed after admission is caught by the fence before the write: refused stopping, not executed",
+    JSON.stringify(caught).includes('"reason":"stopping","executed":false'), caught);
+}
 
 {
   // The agent endpoint asks the live connection on each request (Z2): an encrypted remote transport
@@ -233,10 +260,84 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   const unknown = verdict(await l.change(create(u.revision, 4), budget(), caller()) as never);
   const offDispatched = d.calls.length !== before;
   setConsent("allowed");
-  check("consent off (or no Manager) refuses a create before dispatch, naming `cotal host mcp allow`; consent on, the same create runs",
+  check("consent off (or no Manager) refuses a create before dispatch, naming `cotal host mcp`; consent on, the same create runs",
     unknown === "failed-precondition/consent" && !offDispatched
-    && u.templates.every((x) => typeof x.availability === "object" && /cotal host mcp allow/.test(x.availability.locked))
+    && u.templates.every((x) => typeof x.availability === "object" && /`cotal host mcp`/.test(x.availability.locked))
     && verdict(await l.change(create(tpl().revision, 5), budget(), caller()) as never) === "applied");
+}
+{
+  // The computer's user switches them off, or another account signs in, while the agent runs. The files
+  // are the ones a Manager names.
+  const dir = mkdtempSync(join(tmpdir(), "mcp-setting-")), files = [join(dir, "own.json"), join(dir, "user.json")];
+  const signIns = join(dir, "sign-ins.json"), ME = "https://identity.example.test/api/auth", OTHER = "https://other.example.test/api/auth";
+  const named = JSON.stringify({ settings: files, signIns: [signIns], known: [keptSignInKey(ME, "me"), keptSignInKey(ME, undefined)] });
+  const whole = (session: { sub?: string }) => ({ token: "t", expiresAt: 1, ...session });
+  const keep = (sessions: Record<string, { sub?: string }>) => writeFileSync(signIns, JSON.stringify({ ver: 1, sessions: Object.fromEntries(Object.entries(sessions).map(([idp, session]) => [idp, whole(session)])) }));
+  const { l, d, tpl } = open({ denied: () => mcpOffNow(named) });
+  check("no saved setting leaves a running agent as it was started", verdict(await l.change(create(tpl().revision, 1), budget(), caller()) as never) === "applied");
+  const old = tpl().revision;
+  writeFileSync(files[1]!, '{"v":1,"allow":false}');
+  const off = tpl(), sent = d.calls.length;
+  check("a deny locks create and enable at once, and disable and remove stay (control: they were open before)",
+    off.consent === "off" && off.templates.every((x) => typeof x.availability === "object") && off.changes.map((c) => `${c.op}:${typeof c.availability === "object" ? "locked" : "on"}`).join() === "enable:locked,disable:on,remove:on", off);
+  const refused = [await l.change(create(off.revision, 2), budget(), caller()), await l.change(change(off.revision, 3, "enable"), budget(), caller()), await l.change(create(old, 4), budget(), caller())].map((a) => verdict(a as never));
+  check("a create and an enable are refused and reach no harness, from a page read before the deny too",
+    refused.join() === "failed-precondition/consent,failed-precondition/consent,failed-precondition/stale" && d.calls.length === sent, refused);
+  d.next = async (r) => { r.fence({ runs: true }); return { durable: "not-applicable", live: "proved" }; };
+  check("a remove that restarts the servers beside it still runs", verdict(await l.change(change(off.revision, 5, "remove"), budget(), caller()) as never) === "applied");
+  rmSync(files[1]!);
+  d.next = async (r) => { writeFileSync(files[0]!, "{"); r.fence(); return { durable: "not-applicable", live: "proved" }; };
+  const late = await l.change(create(tpl().revision, 6), budget(), caller());
+  check("a setting that turns unreadable between the page and the write stops the write", JSON.stringify(late).includes('"reason":"consent","executed":false'), late);
+  writeFileSync(files[0]!, '{"v":1,"allow":true}'); d.next = undefined;
+  check("after allow the agent adds again (control for the two before)", verdict(await l.change(create(tpl().revision, 7), budget(), caller()) as never) === "applied");
+  const { l: never, tpl: shown } = open({ consent: "off", denied: () => mcpOffNow(named) });
+  check("but an agent started with it off stays off", verdict(await never.change(create(shown().revision, 8), budget(), caller()) as never) === "failed-precondition/consent");
+  keep({ [ME]: { sub: "me" } });
+  check("the sign-in of the launch changes nothing", verdict(await l.change(create(tpl().revision, 9), budget(), caller()) as never) === "applied");
+  keep({ [ME]: { sub: "me" }, [OTHER]: { sub: "you" } });
+  const second = tpl();
+  check("another account that signs in while the agent runs refuses a create and an enable (control: they ran)", second.consent === "off"
+    && verdict(await l.change(create(second.revision, 10), budget(), caller()) as never) === "failed-precondition/consent"
+    && verdict(await l.change(change(second.revision, 11, "enable"), budget(), caller()) as never) === "failed-precondition/consent");
+  check("and leaves a remove", verdict(await l.change(change(second.revision, 12, "remove"), budget(), caller()) as never) === "applied");
+  keep({ [ME]: { sub: "you" } });
+  check("so does one that replaced the sign-in at the same server", tpl().consent === "off");
+  keep({ [ME]: { sub: "me" } });
+  check("after that the agent adds again", verdict(await l.change(create(tpl().revision, 13), budget(), caller()) as never) === "applied");
+  d.next = async (r) => { keep({ [ME]: { sub: "me" }, [OTHER]: { sub: "you" } }); r.fence(); return { durable: "not-applicable", live: "proved" }; };
+  const between = await l.change(create(tpl().revision, 14), budget(), caller());
+  check("a sign-in between the page and the write stops the write", JSON.stringify(between).includes('"reason":"consent","executed":false'), between);
+  rmSync(signIns); d.next = undefined;
+  check("signed out altogether is nobody else", tpl().consent === "allowed");
+  const look = (sessions: unknown) => { writeFileSync(signIns, typeof sessions === "string" ? sessions : JSON.stringify(sessions)); return mcpOffNow(named); };
+  check("a sign-in without an account counts only when it was not there at the launch", !look({ ver: 1, sessions: { [ME]: whole({}) } }) && look({ ver: 1, sessions: { [OTHER]: whole({}) } }));
+  check("a sign-in file that cannot be read counts as another account", ["{", "null", "{}", { ver: 2, sessions: {} }, { ver: 1 }, { ver: 1, sessions: { [ME]: null } },
+    ...[5, true, "", [], { sub: "me" }, { ...whole({ sub: "me" }), token: "" }, { ...whole({ sub: "me" }), token: 5 }, { ...whole({ sub: "me" }), expiresAt: "soon" }].map((session) => ({ ver: 1, sessions: { [ME]: session } })),
+    { ver: 1, sessions: [] }, { ver: 1, sessions: 5 }, { ver: 1, sessions: true }, { ver: 1, sessions: "" }].every(look) && !look({ ver: 1, sessions: { [ME]: whole({ sub: "me" }) } }) && !look({ ver: 1, sessions: {} }));
+  check("so does a launch value whose list of known sign-ins is no list", [undefined, null, 1, "", keptSignInKey(ME, "me"), {}].every((known) => mcpOffNow(JSON.stringify({ settings: files, signIns: [signIns], known })))
+    && !mcpOffNow(JSON.stringify({ settings: files, signIns: [signIns], known: [] })));
+  {
+    // A sign-in file also holds session tokens. None may leave the look: not in a page, an answer, a
+    // record, what the harness gets or what the process prints, also when the file is damaged.
+    const TOKEN = "not-a-real-token-7f3a", seen: unknown[] = [], saved = JSON.stringify({ ver: 1, sessions: { [ME]: { ...whole({ sub: "me" }), token: TOKEN }, [OTHER]: { ...whole({ sub: "you" }), token: TOKEN } } });
+    const streams = [process.stdout, process.stderr] as const, writes = streams.map((stream) => stream.write);
+    streams.forEach((stream) => { stream.write = ((text: unknown) => { seen.push(String(text)); return true; }) as typeof stream.write; });
+    let refusals: string[];
+    try {
+      refusals = [];
+      for (const [i, text] of [saved, saved.slice(0, -4), `${TOKEN}`].entries()) {
+        writeFileSync(signIns, text);
+        const page = tpl(), answer = await l.change(create(page.revision, 20 + i), budget(), caller());
+        seen.push(page, answer, l.state({ runtimeId: RID, key: key(20 + i) }, caller())); refusals.push(verdict(answer as never));
+      }
+    } finally { streams.forEach((stream, i) => { stream.write = writes[i]!; }); }
+    check("no token of a sign-in file leaves the look, also from a damaged file (control: the file holds it)",
+      saved.includes(TOKEN) && refusals.every((v) => v === "failed-precondition/consent") && !JSON.stringify([seen, d.calls, named]).includes(TOKEN), refusals);
+  }
+  check("an agent whose Manager named nothing looks at nothing", !mcpOffNow(undefined) && !mcpOffNow('{"settings":[],"signIns":[],"known":[]}'));
+  check("what cannot be read counts as a deny and stops nothing", ["{", "{}", "[]", '{"settings":[1],"signIns":[],"known":[]}', '{"settings":[""],"signIns":[],"known":[]}', '{"settings":[],"signIns":[""],"known":[]}'].every(mcpOffNow));
+  rmSync(dir, { recursive: true });
 }
 {
   const { l, d, tpl } = open();
@@ -262,12 +363,14 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   mock.timers.tick(10_000); await flush();
   const a = await first;
   check("a call past the hand-over bound answers applying", JSON.stringify(a).includes('"applying"'));
+  const held = l.changing;
   check("while it is with the harness a second change is busy",
     verdict(await l.change(create(t.revision, 2, { definition: defn({ name: "two" }) }), budget(), caller()) as never) === "unavailable/busy");
   const before = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
   mock.timers.tick(AGENT_MCP_STUCK_MS); await flush();
   check("after 60 s every cell is locked with the restart reason", tpl().templates.every((x) => typeof x.availability === "object" && /restart/.test(x.availability.locked)));
   const after = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
+  check("only a restart helps then, so the change no longer keeps the agent from sleeping", held && !l.changing);
   check("the watchdog ends a hung change past its fence as a final unknown (control: it read applying before the watchdog)",
     before.includes('"applying"') && after.includes('"status":"unknown","final":true'), { before, after });
   mock.timers.reset();

@@ -11,7 +11,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,7 +36,9 @@ import {
   dmStream,
   endpointRegistrationBarrier,
   epAuthBucket,
+  instancePinnedInstrumentCapabilities,
   isReachable,
+  mintCreds,
   mintLifecycleUid,
   newIdentity,
   openRecordsBucket,
@@ -255,7 +257,7 @@ function makeBaseDeps(
     isSeedCurrent: () => true,
     checkSeatIdle: async () => true,
     preparePreservation: async () => ({ ok: true }),
-    abortPreservation: async () => {},
+    abortPreservation: async () => true,
     commitPreservation: async () => ({ ok: true }),
     fenceDelivery: async () => async () => {},
     stopSourceManager: async () => {},
@@ -275,6 +277,8 @@ interface StandinCallCounts {
   readonly resumes: number;
   readonly commits: number;
   readonly finalizes: number;
+  /** The sign-ins that sent the resume requests, and those that sent the closing ones. */
+  readonly signIns?: { readonly resume: readonly string[]; readonly closing: readonly string[] };
 }
 
 interface LiveLegacyStackFixture {
@@ -290,7 +294,7 @@ interface LiveLegacyStackFixture {
   readonly resumePreservedCalls: () => number;
   readonly spoofedCandidateCalls: () => StandinCallCounts;
   readonly foreignCalls: () => StandinCallCounts;
-  readonly replaceWithSpoofedCandidate: (spoofAttemptId: string) => Promise<void>;
+  readonly replaceWithSpoofedCandidate: (spoofAttemptId: string, resuming?: () => Promise<void>) => Promise<void>;
   readonly durablesPaused: (seat: LocalLegacyCutoverSeat) => Promise<{ dmPaused: boolean; dlvPaused: boolean }>;
   readonly close: () => Promise<void>;
 }
@@ -301,12 +305,14 @@ async function registerStandinManagerEndpoint(
   space: string,
   instanceId: string,
   servePrincipal: string,
-  seats: readonly (LocalLegacyCutoverSeat & { status: "idle" | "running" })[],
+  seats: readonly (LocalLegacyCutoverSeat & { status: "exited" | "running" })[],
   opts: {
     version?: string;
     omitVersion?: boolean;
     resumeRequired?: boolean;
     spoofAttemptId?: string;
+    /** What a request to bring the agents back waits for. */
+    resuming?: () => Promise<void>;
     skipGateProvision?: boolean;
   } = {},
 ): Promise<{
@@ -373,6 +379,7 @@ async function registerStandinManagerEndpoint(
   let prepares = 0;
   let commits = 0;
   let resumes = 0;
+  const resumedBy = new Set<string>(), closedBy = new Set<string>();
   let commitResumes = 0;
   let finalizeResumes = 0;
   const defs: EpCommandDef[] = [
@@ -430,8 +437,10 @@ async function registerStandinManagerEndpoint(
     {
       command: "resume-preserved",
       contract: { input: objContract, output: objContract },
-      handler: (ctx) => {
+      handler: async (ctx) => {
         resumes++;
+        resumedBy.add(ctx.subject.caller.uid);
+        await opts.resuming?.();
         const attemptId = opts.spoofAttemptId ?? String((ctx.request.args as { attemptId?: unknown } | null | undefined)?.attemptId ?? "");
         return { attemptId, state: "awaitingCommit", ok: true, agents: [] };
       },
@@ -441,6 +450,7 @@ async function registerStandinManagerEndpoint(
       contract: { input: objContract, output: objContract },
       handler: (ctx) => {
         commitResumes++;
+        closedBy.add(ctx.subject.caller.uid);
         const attemptId = opts.spoofAttemptId ?? String((ctx.request.args as { attemptId?: unknown } | null | undefined)?.attemptId ?? "");
         return { attemptId, state: "awaitingFinalize", durableCommitToken: "a".repeat(64) };
       },
@@ -450,6 +460,7 @@ async function registerStandinManagerEndpoint(
       contract: { input: objContract, output: objContract },
       handler: (ctx) => {
         finalizeResumes++;
+        closedBy.add(ctx.subject.caller.uid);
         const attemptId = opts.spoofAttemptId ?? String((ctx.request.args as { attemptId?: unknown } | null | undefined)?.attemptId ?? "");
         return { attemptId, state: "active" };
       },
@@ -463,7 +474,7 @@ async function registerStandinManagerEndpoint(
     prepareCalls: () => prepares,
     commitCalls: () => commits,
     resumePreservedCalls: () => resumes,
-    candidateCalls: () => ({ resumes, commits: commitResumes, finalizes: finalizeResumes }),
+    candidateCalls: () => ({ resumes, commits: commitResumes, finalizes: finalizeResumes, signIns: { resume: [...resumedBy], closing: [...closedBy] } }),
   };
 }
 
@@ -471,7 +482,7 @@ async function openLiveLegacyStack(
   root: string,
   label: string,
   space: string,
-  seats: readonly (LocalLegacyCutoverSeat & { status: "idle" | "running" })[],
+  seats: readonly (LocalLegacyCutoverSeat & { status: "exited" | "running" })[],
   installedEntry: string,
   opts: {
     omitVersion?: boolean;
@@ -601,7 +612,7 @@ async function openLiveLegacyStack(
       resumePreservedCalls: registered.resumePreservedCalls,
       spoofedCandidateCalls: () => getSpoofedCalls(),
       foreignCalls: () => getForeignCalls(),
-      replaceWithSpoofedCandidate: async (spoofAttemptId: string) => {
+      replaceWithSpoofedCandidate: async (spoofAttemptId, resuming) => {
         await serveHandle?.stop().catch(() => {});
         const spoofed = await registerStandinManagerEndpoint(
           activeNc,
@@ -610,7 +621,7 @@ async function openLiveLegacyStack(
           instanceId,
           servePrincipal,
           [],
-          { version: "0.206.0", resumeRequired: true, spoofAttemptId, skipGateProvision: true },
+          { version: "0.206.0", resumeRequired: true, spoofAttemptId, ...(resuming ? { resuming } : {}), skipGateProvision: true },
         );
         spoofedServeHandle = spoofed.serveHandle;
         getSpoofedCalls = spoofed.candidateCalls;
@@ -707,7 +718,7 @@ async function runCell1(root: string, sharedXdgHome: string): Promise<void> {
   const capOk = LEGACY_BOUNDARY_CUTOVER_CAP_MS === EXPECTED_CAP_MS && MAX_PAUSE_SLICE_MS === EXPECTED_SLICE_MS;
 
   const { seat: liveSeat } = makeWorkspace(root, "cell1-live-seat");
-  const live = await openLiveLegacyStack(root, "cell1-live", "cut_live", [{ ...liveSeat, status: "idle" }], distCli);
+  const live = await openLiveLegacyStack(root, "cell1-live", "cut_live", [{ ...liveSeat, status: "exited" }], distCli);
   let liveOk = false;
   let seedDidNotHold = false;
   let seedFailTail = "";
@@ -778,7 +789,7 @@ async function runCell2(root: string): Promise<void> {
     root,
     "cell2-live",
     "cut_cap",
-    [{ ...idleSeat, status: "idle" }, { ...busySeat, status: "running" }],
+    [{ ...idleSeat, status: "exited" }, { ...busySeat, status: "running" }],
     entryScript(),
   );
   try {
@@ -812,7 +823,7 @@ async function runCell2(root: string): Promise<void> {
           return false;
         },
         preparePreservation: async () => { throw new Error("preparePreservation must not run at cap"); },
-        abortPreservation: async () => {},
+        abortPreservation: async () => true,
         commitPreservation: async () => { throw new Error("commitPreservation must not run at cap"); },
         fenceDelivery: async () => async () => {},
         stopSourceManager: async () => { throw new Error("stopSourceManager must not run at cap"); },
@@ -851,7 +862,7 @@ async function runCell3(root: string): Promise<void> {
   const base = makeBaseDeps(tracker, [seat], {
     checkSeatIdle: async () => !prepared,
     preparePreservation: async () => { prepared = true; return { ok: true }; },
-    abortPreservation: async () => { aborted = true; },
+    abortPreservation: async () => { aborted = true; return true; },
     fenceDelivery: async () => async () => { deliveryRestarted = true; },
   });
   const out = await runLocalLegacyBoundaryCutover({
@@ -1147,6 +1158,36 @@ async function runCell5(root: string): Promise<void> {
     "caller-refuses-remote-authority-and-skips-custodied",
     remoteOk && custOk,
     `remote=${remoteOut.kind}:${remoteOut.reason ?? "none"} cust=${custOut.kind}:${custOut.reason ?? "none"}`,
+  );
+}
+
+/** An agent can start between the look at the Manager's agents and the preparation. The Manager's own
+ *  prepared list then names it, and nothing may be stopped. */
+async function runCellAgentStartedMeanwhile(root: string): Promise<void> {
+  const { ws, seat } = makeWorkspace(root, "cell-agent-started");
+  const auth = await createSpaceAuth("cut_started");
+  const attempt = async (agents: readonly string[]) => {
+    const tracker = makeHoldLoopTracker();
+    let commits = 0, aborts = 0;
+    const { deps } = makeBaseDeps(tracker, [seat], {
+      preparePreservation: async () => ({ ok: true, agents }),
+      abortPreservation: async () => { aborts++; return true; },
+      commitPreservation: async () => { commits++; return { ok: true }; },
+    });
+    const out = await runLocalLegacyBoundaryCutover({
+      space: "cut_started", root: ws, servers: "nats://127.0.0.1:4222", mode: "auth", auth,
+      oldVersion: "0.205.1", targetVersion: "0.206.0", capMs: 5_000, stackKind: "controller", seats: [seat], deps,
+    });
+    return { kind: out.kind, line: out.userLine, commits, aborts };
+  };
+  const late = await attempt([seat.name, "late"]);
+  const known = await attempt([seat.name]);
+  record(
+    "caller-stops-nothing-when-an-agent-started-after-the-look",
+    late.kind === "stayed" && late.commits === 0 && late.aborts === 1 &&
+      late.line === "The agent host for cut_started stays on 0.205.1. An agent started on it during the update. Run `cotal update` again." &&
+      known.kind === "moved" && known.commits === 1,
+    `late=${JSON.stringify(late)} known=${JSON.stringify(known)}`,
   );
 }
 
@@ -1546,7 +1587,7 @@ async function runCell14(root: string, sharedXdgHome: string): Promise<void> {
     root,
     "cell14-same-epoch",
     "cut_same_epoch",
-    [{ ...seat, status: "idle" }],
+    [{ ...seat, status: "exited" }],
     distCli,
     { omitVersion: true, keepServingOnStandinExit: true },
   );
@@ -1607,7 +1648,7 @@ async function runCell15(root: string, sharedXdgHome: string): Promise<void> {
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
   const distCli = join(repoRoot, "bin", "dist", "cotal.js");
   const { seat } = makeWorkspace(root, "cell15-seat");
-  const live = await openLiveLegacyStack(root, "cell15-wrong-attempt", "cut_wrong_attempt", [{ ...seat, status: "idle" }], distCli);
+  const live = await openLiveLegacyStack(root, "cell15-wrong-attempt", "cut_wrong_attempt", [{ ...seat, status: "exited" }], distCli);
   let wrongCandidate: ChildProcess | undefined;
   let lastPollErr = "";
   const prevHome = process.env.COTAL_HOME;
@@ -1639,7 +1680,7 @@ async function runCell15(root: string, sharedXdgHome: string): Promise<void> {
         isSeedCurrent: () => true,
         checkSeatIdle: async () => true,
         preparePreservation: async () => ({ ok: true }),
-        abortPreservation: async () => {},
+        abortPreservation: async () => true,
         commitPreservation: async () => ({ ok: true }),
         fenceDelivery: async () => async () => {},
         stopSourceManager: async () => {
@@ -1881,7 +1922,7 @@ async function runCell19(root: string, sharedXdgHome: string): Promise<void> {
     root,
     "cell19-bad-attempt-reply",
     "cut_bad_attempt",
-    [{ ...seat, status: "idle" }],
+    [{ ...seat, status: "exited" }],
     distCli,
   );
   const prevHome = process.env.COTAL_HOME;
@@ -1964,7 +2005,7 @@ async function runCell20(root: string, sharedXdgHome: string): Promise<void> {
     root,
     "cell20-pin-instance",
     "cut_pin_inst",
-    [{ ...seat, status: "idle" }],
+    [{ ...seat, status: "exited" }],
     distCli,
     { addForeignResponder: true },
   );
@@ -2007,6 +2048,135 @@ async function runCell20(root: string, sharedXdgHome: string): Promise<void> {
   record("caller-pins-candidate-instance-and-foreign-responder-receives-zero", ok, detail);
 }
 
+/** The wait for a busy agent can outlast the sign-in the cut began with. */
+async function runCell21(root: string, sharedXdgHome: string): Promise<void> {
+  const distCli = join(resolve(dirname(fileURLToPath(import.meta.url)), "../../.."), "bin", "dist", "cotal.js");
+  const { seat } = makeWorkspace(root, "cell21-seat");
+  const space = "cut_long_wait";
+  const live = await openLiveLegacyStack(root, "cell21-long-wait", space, [{ ...seat, status: "exited" }], distCli);
+  const prevHome = process.env.COTAL_HOME;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const realNow = Date.now;
+  process.env.COTAL_HOME = live.cotalHome;
+  process.env.XDG_CONFIG_HOME = sharedXdgHome;
+  try {
+    const pin = { instanceId: live.instanceId };
+    const identity = newIdentity();
+    const lifecycleUid = mintLifecycleUid();
+    const signIn = async (expiresInSeconds: number) => ({
+      space,
+      server: live.server,
+      auth: {
+        creds: await mintCreds(live.auth, identity, "control-caller-admin", {
+          lifecycleUid,
+          expiresInSeconds,
+          endpointCapabilities: instancePinnedInstrumentCapabilities("admin", live.instanceId),
+        }),
+        epCaller: { owner: DEV_OWNER, actor: identity.id, uid: lifecycleUid },
+      },
+    });
+    const short = await signIn(4);
+    const own = { pid: live.standinPid, root: live.ws, space, server: live.server, instanceId: live.instanceId };
+    const liveDeps = buildLiveCutoverDeps(own, short, "pidfile", live.auth, live.sourceEpoch);
+    const idleAtFirst = await liveDeps.checkSeatIdle(seat);
+    await new Promise((done) => setTimeout(done, 5_000));
+    const ended = await askManager(cliControl, space, live.server, "ps", undefined, short.auth, "owner", 3_000, pin).then((r) => !r.ok, () => true);
+    // The deps go by the age of their sign-in, so the clock of this process moves on by two minutes.
+    const lasting = buildLiveCutoverDeps(own, await signIn(60), "pidfile", live.auth, live.sourceEpoch);
+    Date.now = () => realNow() + 121_000;
+    // While this computer can't sign in to the space, every renewal fails.
+    const keys = join(live.ws, ".cotal", "auth");
+    renameSync(keys, `${keys}-away`);
+    const stillIdle = await lasting.checkSeatIdle(seat).catch(() => false);
+    const noAnswer = await liveDeps.checkSeatIdle(seat).then(() => false, () => true);
+    const notPrepared = await liveDeps.preparePreservation(randomUUID()).then((r) => !r.ok, () => true);
+    renameSync(`${keys}-away`, keys);
+    record(
+      "caller-goes-on-with-its-sign-in-when-a-renewal-fails-and-prepares-nothing-once-that-has-ended",
+      stillIdle && noAnswer && notPrepared && live.prepareCalls() === 0,
+      `idle=${stillIdle} noAnswer=${noAnswer} notPrepared=${notPrepared}:${live.prepareCalls()}`,
+    );
+    const idleAfter = await liveDeps.checkSeatIdle(seat).catch(() => false);
+    const attemptId = randomUUID();
+    const prepared = await liveDeps.preparePreservation(attemptId).then((r) => r.ok, () => false);
+    const takenBack = await liveDeps.abortPreservation(attemptId);
+    record(
+      "caller-renews-its-sign-in-while-it-waits-for-a-busy-agent",
+      idleAtFirst && ended && idleAfter && prepared && live.prepareCalls() === 1 && takenBack,
+      `first=${idleAtFirst} ended=${ended} after=${idleAfter} prepared=${prepared}:${live.prepareCalls()} takenBack=${takenBack}`,
+    );
+  } finally {
+    Date.now = realNow;
+    if (prevHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = prevHome;
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    await live.close();
+  }
+}
+
+/** Bringing many agents back can outlast the sign-in to the new Manager, and so can the wait before the closing requests. */
+async function runCell22(root: string, sharedXdgHome: string): Promise<void> {
+  const distCli = join(resolve(dirname(fileURLToPath(import.meta.url)), "../../.."), "bin", "dist", "cotal.js");
+  const { seat } = makeWorkspace(root, "cell22-seat");
+  const space = "cut_long_resume";
+  const live = await openLiveLegacyStack(root, "cell22-long-resume", space, [{ ...seat, status: "exited" }], distCli);
+  const prevHome = process.env.COTAL_HOME;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const realNow = Date.now;
+  process.env.COTAL_HOME = live.cotalHome;
+  process.env.XDG_CONFIG_HOME = sharedXdgHome;
+  try {
+    const attemptId = randomUUID();
+    // A sign-in made while the clock is 295 s back ends five seconds later. The clock is right again with the first request for the resume.
+    const late = () => realNow() - 295_000;
+    let resume: Promise<void> | undefined;
+    await live.replaceWithSpoofedCandidate(attemptId, () => {
+      Date.now = realNow;
+      return resume ??= new Promise((done) => setTimeout(done, 8_000));
+    });
+    const own = { pid: live.standinPid, root: live.ws, space, server: live.server, instanceId: live.instanceId };
+    const newDeps = async () => {
+      const target = await resolveControlTarget({ space, server: live.server }, "control-caller-admin", live.instanceId, { onRefusal: "throw", readOnly: true });
+      Date.now = late;
+      return buildLiveCutoverDeps(own, target, "pidfile", live.auth, live.sourceEpoch, 2_000);
+    };
+    const close = async (deps: Awaited<ReturnType<typeof newDeps>>) => {
+      await deps.commitResume(attemptId);
+      await deps.finalizeResume(attemptId);
+      return "closed";
+    };
+    const long = await newDeps();
+    const resumed = await long.resumeCandidate(attemptId).then(() => "resumed", (e: unknown) => String(e));
+    const closed = await close(long).catch((e: unknown) => String(e));
+    const calls = live.spoofedCandidateCalls();
+    record(
+      "caller-waits-for-a-resume-that-outlasts-its-sign-in",
+      resumed === "resumed" && closed === "closed" && calls.resumes > 1 && calls.commits === 1 && calls.finalizes === 1,
+      `resume=${resumed} close=${closed} calls=${JSON.stringify(calls)}`,
+    );
+    const short = await newDeps();
+    const first = await short.resumeCandidate(attemptId).then(() => "resumed", (e: unknown) => String(e));
+    await new Promise((done) => setTimeout(done, 7_000));
+    const later = await close(short).catch((e: unknown) => String(e));
+    // Every sign-in has a uid of its own. The resume used one and both closing requests another.
+    const used = live.spoofedCandidateCalls().signIns!;
+    const resumedAs = used.resume.slice(calls.signIns!.resume.length), closedAs = used.closing.slice(calls.signIns!.closing.length);
+    record(
+      "caller-signs-in-again-for-the-closing-requests",
+      first === "resumed" && later === "closed" && resumedAs.length === 1 && closedAs.length === 1 && closedAs[0] !== resumedAs[0],
+      `resume=${first} close=${later} signIns=${resumedAs.length}:${closedAs.length} another=${closedAs[0] !== resumedAs[0]}`,
+    );
+  } finally {
+    Date.now = realNow;
+    if (prevHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = prevHome;
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    await live.close();
+  }
+}
+
 async function runCell(name: string, fn: () => Promise<void>): Promise<void> {
   const before = passed + failed;
   try {
@@ -2030,6 +2200,7 @@ try {
   await runCell("caller-releases-once-when-the-stop-and-the-release-both-reject", () => runCellStopAndReleaseReject(scratchRoot));
   await runCell("caller-reports-non-missing-resume-failure", () => runCell4(scratchRoot));
   await runCell("caller-refuses-remote-authority-and-skips-custodied", () => runCell5(scratchRoot));
+  await runCell("caller-stops-nothing-when-an-agent-started-after-the-look", () => runCellAgentStartedMeanwhile(scratchRoot));
   await runCell("mover-outside-custody-leaves-legacy-manager-zero-mints-zero-holds", () => runCell6(scratchRoot));
   await runCell("open-mode-broker-mismatch-and-unprovable-host-refuses-zero-holds", () => runCell7(scratchRoot));
   await runCell("caller-refuses-unverified-entry-or-unfinished-seed-or-stuck-journal", () => runCell8(scratchRoot));
@@ -2045,6 +2216,8 @@ try {
   await runCell("caller-maintenance-lock-blocks-concurrent-acquire-during-cut-and-frees-after", () => runCell18(scratchRoot));
   await runCell("caller-refuses-mismatched-attempt-reply-and-sends-no-commit", () => runCell19(scratchRoot, sharedXdgHome));
   await runCell("caller-pins-candidate-instance-and-foreign-responder-receives-zero", () => runCell20(scratchRoot, sharedXdgHome));
+  await runCell("caller-renews-its-sign-in-while-it-waits-for-a-busy-agent", () => runCell21(scratchRoot, sharedXdgHome));
+  await runCell("caller-waits-for-a-resume-that-outlasts-its-sign-in", () => runCell22(scratchRoot, sharedXdgHome));
 } finally {
   rmSync(scratchRoot, { recursive: true, force: true, maxRetries: 3 });
 }

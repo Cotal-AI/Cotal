@@ -2,9 +2,12 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, executionIdentity, extensionProvides, hasCurrentConnectorSelection, installationWriter, installedExtensionVersion, isReleaseExtension, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, recordUpdateActivation, updateActivationBlocked } from "@cotal-ai/workspace";
+import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, executionIdentity, extensionProvides, hasCurrentConnectorSelection, installationWriter, installedExtensionVersion, isReleaseExtension, isWorkflowUpdateWait, linuxUpdateActivationFenced, loadExtensionsManifest, logicalExecutionEntry, readUpdateRecovery, recordUpdateActivation, recoveryDisposition, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
+import { appNode } from "./app-node.js";
+import { accountApplicationPath } from "./desktop-path.js";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { ManagerStartupError } from "./manager-start-failure.js";
 import { windowsActivationDeferral, windowsActivationDeferred } from "./update-windows-result.js";
 import { daemonCommandCopy } from "./guidance.js";
@@ -40,21 +43,48 @@ export function deferredWindowsManagerStart(installed: string, home?: string): {
   };
 }
 
+/** Refuse connector work while an update is unfinished. A running update ends by itself. One that stopped
+ *  stays until the command that finishes it runs. */
+function assertUpdateFinished(): void {
+  if (!updateActivationBlocked()) return;
+  const record = readUpdateRecovery();
+  const decision = record && !linuxUpdateActivationFenced(record) ? recoveryDisposition(record) : undefined;
+  if (!decision || decision.action === "active")
+    throw new ManagerStartupError("update-pending", "an update is in progress, retry in a minute", "The background service tries again by itself when the update ends.");
+  throw new ManagerStartupError("update-pending", `the last Cotal update stopped before it finished. ${decision.instruction}`, decision.instruction);
+}
+
 export async function reconcileHostedConnectors(version: string): Promise<void> {
-  if (updateActivationBlocked()) throw new ManagerStartupError("update-pending", "an update is in progress, retry in a minute");
+  assertUpdateFinished();
   const installed = installedGenerationVersion();
   if (installed !== version) throw new ReplacedDaemonGeneration(version, installed);
+  if (!connectorSetCurrent(version)) await reconcileInstalledGeneration();
+}
+
+/** Whether the connectors on this computer are set up for this version, with no setup of them left unfinished. */
+function connectorSetCurrent(version: string): boolean {
   try {
     const seed = join(connectorConfigDir(), "seed");
     const stamp = JSON.parse(readFileSync(join(seed, "stamp.json"), "utf8"));
     const skewed = loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && entry.version !== version);
     // The app checks and repairs its selection separately before the Manager launches.
-    if (stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json")) &&
-        (process.platform === "win32" || hostedDesktopRuntime() || hasCurrentConnectorSelection({ allowUnretained: true }))) return;
+    return stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json")) &&
+      (process.platform === "win32" || hostedDesktopRuntime() || hasCurrentConnectorSelection({ allowUnretained: true }));
   } catch (error) {
     if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
   }
-  await reconcileInstalledGeneration();
+}
+
+/** Bring the copies of Cotal inside the agent apps to this version where their own check says that they are behind. Undefined while an update is
+ *  unfinished or this version's connectors are not set up: nothing was asked then. Otherwise one line for each app that was refreshed or left. */
+export async function refreshOwedConnectors(version: string, signal: AbortSignal): Promise<string[] | undefined> {
+  try { if (updateActivationBlocked() || installedGenerationVersion() !== version || !connectorSetCurrent(version)) return undefined; }
+  catch { return undefined; }
+  // The service's own PATH can lack the folder of an agent app. Its Managers find the app through the account's shell, and so does this.
+  const first = await accountApplicationPath(), read = "rest" in first && first.rest ? await first.rest : first;
+  const said = await runInstalledCli(["ext", "__refresh-owed"], "an agent app's copy of Cotal could not be brought to this version", { signal, ...("path" in read ? { path: read.path } : {}) });
+  return said.split(/\r?\n/).map(line => stripVTControlCharacters(line).trim()).filter(Boolean);
 }
 
 function hostedDesktopRuntime(): boolean {
@@ -94,21 +124,40 @@ async function reconcileInstalledGeneration(): Promise<void> {
 }
 
 /** Repair this home's connector setup with the daemon's own installed CLI: the same repair
- *  `cotal ext seed --repair` runs, with no terminal. Any failure names the CLI's own last line. */
+ *  `cotal ext seed --repair` runs, with no terminal. Any failure names the CLI's own refusal and its next step. */
 export async function repairInstalledConnectors(version: string): Promise<void> {
-  if (updateActivationBlocked()) throw new Error("an update is in progress, retry in a minute");
+  assertUpdateFinished();
   const installed = installedGenerationVersion();
   if (installed !== version) throw new ReplacedDaemonGeneration(version, installed);
   await runInstalledSeed(["--repair"], "connector repair failed");
 }
 
+/** The CLI's refusal as one line: its last message and, when it printed one, the next step below it. A
+ *  service without a UTF-8 locale gets the step's arrow in ASCII, and one with FORCE_COLOR gets colors. */
+export function refusalLine(stderr: string): string | undefined {
+  const lines = stripVTControlCharacters(stderr).trim().split(/\r?\n/).map((line) => line.trim());
+  const step = /^(?:↳|->) (.*)$/.exec(lines.at(-1) ?? "")?.[1];
+  if (step !== undefined) lines.pop();
+  return [lines.at(-1), step && `Next: ${step}`].filter(Boolean).join(". ") || undefined;
+}
+
+/** The end of the CLI's output to keep: room for a refusal and a next step that both name a long path. */
+const MAX_SEED_OUTPUT = 16_384;
+
 async function runInstalledSeed(flags: readonly string[], failure: string): Promise<void> {
+  await runInstalledCli(["ext", "seed", ...flags], failure);
+}
+
+/** Run the service's own installed CLI without a terminal, and return what it printed. */
+async function runInstalledCli(args: readonly string[], failure: string, more: { readonly path?: string; readonly signal?: AbortSignal } = {}): Promise<string> {
   const file = packageFile();
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(dirname(file), "dist", "cotal.js"), "ext", "seed", ...flags], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "ignore", "pipe", "ipc"], windowsHide: true });
-    let error = "";
+  return await new Promise<string>((resolve, reject) => {
+    const child = spawn(process.execPath, [join(dirname(file), "dist", "cotal.js"), ...args], { env: { ...process.env, ...(more.path ? { PATH: more.path } : {}), COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"], windowsHide: true, ...(more.signal ? { signal: more.signal } : {}) });
+    let error = "", output = "";
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => { output = (output + chunk).slice(-MAX_SEED_OUTPUT); });
     child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => { error = (error + chunk).slice(-1500); });
+    child.stderr?.on("data", (chunk: string) => { error = (error + chunk).slice(-MAX_SEED_OUTPUT); });
     // A cold home reconciles every built-in before Manager readiness is bounded.
     const timeoutMs = 10 * 60_000;
     let timedOut = false;
@@ -116,10 +165,10 @@ async function runInstalledSeed(flags: readonly string[], failure: string): Prom
     child.once("error", (cause) => { clearTimeout(timer); reject(cause); });
     child.once("close", (code, signal) => {
       clearTimeout(timer);
-      if (code === 0) resolve();
+      if (code === 0) resolve(output);
       else {
         const cause = timedOut ? `timed out after ${timeoutMs}ms, signal ${signal ?? "unknown"}` : signal ? `signal ${signal}` : `exit ${code}`;
-        const detail = error.trim().split(/\r?\n/).at(-1)?.replace(/\s+/g, " ").trim();
+        const detail = refusalLine(error);
         reject(new Error(`${failure} (${cause})${detail ? `: ${detail}` : ""}`));
       }
     });
@@ -198,7 +247,8 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     }
     if (!activates || Date.now() < retryAt) return;
     busy = true;
-    const child = spawn(process.execPath, [entry, "--version"], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    // With the Node that its worker will run on.
+    const child = spawn(appNode(dirname(file), next)?.path ?? process.execPath, [entry, "--version"], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let output = "", settled = false, timedOut = false;
     child.stdout.on("data", (chunk) => { if (output.length < 1024) output += String(chunk); });
     child.stderr.resume();

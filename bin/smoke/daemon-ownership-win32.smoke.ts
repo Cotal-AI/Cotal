@@ -22,16 +22,17 @@ const receipt = { v: 1, mechanism: "scheduled-task", unit: scheduledTaskName(und
 const validTask = { present: true, state: "Running", actions: 1, execute: rendered.command, arguments: rendered.arguments, workingDirectory: "C:\\Users\\test", userId: sid, logonType: 3, runLevel: 0 };
 let task: Record<string, unknown> = { ...validTask };
 let nativeCalls = 0;
-let whoamiSid = sid;
+let accountSid = sid;
 let nativeFailure = false;
 const record = (value: unknown = receipt) => writeFileSync(receiptPath, JSON.stringify(value), { mode: 0o600 });
 const source = (bytes: Buffer = rendered.bytes) => writeFileSync(unitPath, bytes, { mode: 0o600 });
 let cells = 0;
 const same = (reason: string, state: string) => { assert.deepEqual(observeWindowsOwnedService({ state: root }, expected), { state, reason }); cells++; };
 try {
-  childProcess.spawnSync = ((file: string) => {
+  childProcess.spawnSync = ((file: string, args: readonly string[]) => {
     nativeCalls++;
-    const stdout = file.endsWith("whoami.exe") ? `"host\\user","${whoamiSid}"\r\n` : JSON.stringify(task);
+    assert.equal(file, process.execPath);
+    const stdout = JSON.stringify(JSON.parse(args.at(-1)!) === null ? { sid: accountSid } : task);
     return { status: nativeFailure ? 1 : 0, stdout, stderr: "", signal: null, pid: 1, output: [] };
   }) as unknown as typeof childProcess.spawnSync;
   syncBuiltinESMExports();
@@ -46,8 +47,8 @@ try {
     same("observation-failed", "unknown");
   }
   task = { ...validTask };
-  whoamiSid = "S-1-5-21-9-9-9-1002";
-  same("observation-failed", "unknown"); whoamiSid = sid;
+  accountSid = "S-1-5-21-9-9-9-1002";
+  same("observation-failed", "unknown"); accountSid = sid;
   record({ ...receipt, unitSha256: "0".repeat(64) }); same("observation-failed", "unknown"); record();
   record({ ...receipt, unitPath: join(root, "foreign.xml") }); same("observation-failed", "unknown"); record();
   nativeFailure = true; same("observation-failed", "unknown"); nativeFailure = false;

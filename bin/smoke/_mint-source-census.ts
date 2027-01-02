@@ -17,6 +17,8 @@ export interface Site {
   /** Every literal of an argument that is a literal or a conditional of literals, else undefined. */
   branches: string[] | undefined;
   keys: string[];
+  /** Each `restore` or `backup` key of the options with the operation it names, or `<opaque>` where that is not a string literal. */
+  scopes: string[];
 }
 
 export interface Use { file: string; name: string; kind: "import" | "export" | "declaration" | "call" | "type" | "other"; inside: string }
@@ -148,6 +150,28 @@ export function keysOf(p: Parsed, arg: ts.Expression | undefined): string[] {
   return e.properties.map((prop) => ts.isSpreadAssignment(prop) ? `...${squash(prop.expression, p.sf)}` : prop.name ? propName(prop.name, p.sf) : squash(prop, p.sf));
 }
 
+/** The options object of a call: an object literal, or the `const` of the same file that a name stands for. */
+function optionsObject(p: Parsed, arg: ts.Expression | undefined): ts.ObjectLiteralExpression | undefined {
+  const e = arg && bare(arg);
+  const value = e && ts.isIdentifier(e) ? constInitializer(p, e.text) : e;
+  return value && ts.isObjectLiteralExpression(value) ? value : undefined;
+}
+
+/** The scopes an options object asks for, as `restore/<operation>` or `backup/<operation>`. */
+function scopesOf(p: Parsed, arg: ts.Expression | undefined): string[] {
+  const scopes: string[] = [];
+  for (const prop of optionsObject(p, arg)?.properties ?? []) {
+    const key = prop.name ? propName(prop.name, p.sf) : "";
+    if (!SCOPED_PROFILES.includes(key)) continue;
+    const scope = ts.isPropertyAssignment(prop) ? bare(prop.initializer) : undefined;
+    const operation = scope && ts.isObjectLiteralExpression(scope)
+      ? scope.properties.find((o): o is ts.PropertyAssignment => ts.isPropertyAssignment(o) && propName(o.name, p.sf) === "operation") : undefined;
+    const value = operation && bare(operation.initializer);
+    scopes.push(`${key}/${value && ts.isStringLiteralLike(value) ? value.text : "<opaque>"}`);
+  }
+  return scopes;
+}
+
 function calleeName(fn: ts.Expression): string | undefined {
   return ts.isIdentifier(fn) ? fn.text : ts.isPropertyAccessExpression(fn) ? fn.name.text : undefined;
 }
@@ -165,6 +189,7 @@ export function collectCalls(sources: readonly Parsed[], callee: string, argInde
         literal: value && ts.isStringLiteralLike(value) ? value.text : undefined,
         branches: literalBranches(arg),
         keys: keysOf(p, n.arguments[optsIndex]),
+        scopes: scopesOf(p, n.arguments[optsIndex]),
       });
     });
   return sites;
@@ -177,6 +202,8 @@ export function scopedSites(sites: readonly Site[]): Site[] {
 
 export const nonLiteralSites = (sites: readonly Site[]): Site[] => sites.filter((s) => s.literal === undefined);
 export const siteLabel = (s: Site): string => `${s.callee} @ ${s.file} :: ${s.arg}`;
+/** A scoped call by its file, the profile it names and the scope it asks for. */
+export const scopedLabel = (s: Site): string => `${siteLabel(s)} ${s.scopes.join("+") || "<no scope>"}`;
 
 /** The difference of two lists as multisets: what was found and not pinned, and what was pinned and not found. */
 export function listDiff(found: readonly string[], pinned: readonly string[]): { added: string[]; removed: string[] } {

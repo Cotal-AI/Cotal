@@ -183,7 +183,9 @@ waiting for the broker to close its socket.
 With a valid `--json` or `-j`, an extra `--json=false` is refused in the same stream format,
 regardless of the order of the two flags.
 Activity, events and messages filters use the shared classifier. Metadata snapshots identify
-scope, reported roster state, native channel counts and membership-read failures. Feed rows keep
+scope, reported roster state, native channel counts and membership-read failures. Each participant
+carries `reportedStatus`, `condition` and `activity`. `condition` says why an agent is blocked, such as
+`{"code": "billing", …}`, and is null when nothing holds it up. A new snapshot follows each change. Feed rows keep
 native message IDs and timestamps; coalesced updates are identified as observed rows, not new
 message publications or proof of task completion. No global sequence is invented.
 

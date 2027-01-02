@@ -69,9 +69,9 @@ jobs:
           $versionPr = ('${{ github.event_name }}' -eq 'pull_request') -and ('${{ github.head_ref }}' -eq 'changeset-release/main')
           $repeats = ('${{ github.event_name }}' -eq 'workflow_dispatch') -and ('${{ inputs.repeats }}' -eq 'true')
           $cells = if ($versionPr) {
-            @('running','app-installed-0.164.9','app-installed-latest','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated','installed-candidate-to-next')
+            @('running','app-installed-0.164.9','app-installed-latest','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated','installed-candidate-to-next','agent-private-node')
           } else {
-            @('running','occupied','stopped','absent','locker','locker-filtered','locker-short','early','interactive','occupied-ui','interrupted','app-open','app-tray','foreign','fresh','cannot-start','installed-candidate-to-next','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated','app-installed-0.164.9','app-installed-latest','path-probe','external-node-exiting','external-node-exiting-filtered','external-node-elevated','external-node-elevated-filtered','external-node-system','external-node-system-filtered')
+            @('running','occupied','stopped','absent','locker','locker-filtered','locker-short','early','interactive','occupied-ui','interrupted','app-open','app-tray','foreign','fresh','cannot-start','installed-candidate-to-next','agent-private-node','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated','app-installed-0.164.9','app-installed-latest','path-probe','external-node-exiting','external-node-exiting-filtered','external-node-elevated','external-node-elevated-filtered','external-node-system','external-node-system-filtered')
           }
           $include = @($cells | ForEach-Object { @{ repeat = 0; cell = $_ } })
           if ($repeats) {
@@ -190,7 +190,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Build stock bindings for fixture process
-        if: matrix.cell == 'occupied' || matrix.cell == 'occupied-ui' || matrix.cell == 'absent'
+        if: matrix.cell == 'occupied' || matrix.cell == 'occupied-ui' || matrix.cell == 'absent' || matrix.cell == 'agent-private-node'
         shell: cmd
         run: |
           set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -202,14 +202,14 @@ jobs:
           node packages/seat/scripts/build-native.mjs --host
           if errorlevel 1 exit /b 1
       - name: Build workspace packages for fixture suites
-        if: matrix.cell == 'occupied' || matrix.cell == 'occupied-ui' || matrix.cell == 'absent'
+        if: matrix.cell == 'occupied' || matrix.cell == 'occupied-ui' || matrix.cell == 'absent' || matrix.cell == 'agent-private-node'
         run: pnpm --workspace-concurrency=3 --filter cotal-ai... build
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: setup-candidate
           path: candidate
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: matrix.cell == 'installed-candidate-to-next' || matrix.cell == 'app-installed' || matrix.cell == 'app-update-mode' || matrix.cell == 'app-update-bridge' || matrix.cell == 'drain-unrelated' || matrix.cell == 'drain-reopen' || matrix.cell == 'copy-exe-held' || matrix.cell == 'copy-held' || matrix.cell == 'copy-reopen' || matrix.cell == 'recover-drain-unrelated'
+        if: matrix.cell == 'installed-candidate-to-next' || matrix.cell == 'agent-private-node' || matrix.cell == 'app-installed' || matrix.cell == 'app-update-mode' || matrix.cell == 'app-update-bridge' || matrix.cell == 'drain-unrelated' || matrix.cell == 'drain-reopen' || matrix.cell == 'copy-exe-held' || matrix.cell == 'copy-held' || matrix.cell == 'copy-reopen' || matrix.cell == 'recover-drain-unrelated'
         with:
           name: setup-synthetic-next
           path: next-candidate
@@ -250,7 +250,7 @@ jobs:
             $versions+=,'0.164.9'
           } elseif($cell -eq 'early') {
             $versions+=,'0.157.0'
-          } elseif($cell -notin @('installed-candidate-to-next','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated','fresh','path-probe')) {
+          } elseif($cell -notin @('installed-candidate-to-next','agent-private-node','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated','fresh','path-probe')) {
             $versions+=,'0.164.7'
           }
           foreach($version in $versions) {
@@ -267,7 +267,7 @@ jobs:
             Invoke-WebRequest $asset[0].browser_download_url -OutFile $path
             if((Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected){throw "Published installer digest mismatch for $version"}
           }
-          if($cell -in @('occupied','occupied-ui','absent')) {
+          if($cell -in @('occupied','occupied-ui','absent','agent-private-node')) {
             $version='2.12.2'
             $zip=Join-Path $env:RUNNER_TEMP 'nats.zip'
             Invoke-WebRequest "https://github.com/nats-io/nats-server/releases/download/v$version/nats-server-v$version-windows-amd64.zip" -OutFile $zip
@@ -278,16 +278,36 @@ jobs:
           $candidate=@(Get-ChildItem "$folder/*-setup.exe")
           if($candidate.Count -ne 1){throw 'Candidate not singular'}
           "COTAL_SETUP_CANDIDATE=$($candidate[0].FullName)" >> $env:GITHUB_ENV
-          if($cell -in @('installed-candidate-to-next','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated')) {
+          if($cell -in @('installed-candidate-to-next','agent-private-node','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated')) {
             $next=@(Get-ChildItem 'next-candidate/*-setup.exe')
             if($next.Count -ne 1){throw 'Synthetic next candidate not singular'}
             "COTAL_SETUP_NEXT=$($next[0].FullName)" >> $env:GITHUB_ENV
           }
       - name: Exercise actual installed setup
+        if: matrix.cell != 'agent-private-node'
         env:
           COTAL_SETUP_REPEAT: ${{ matrix.repeat }}
           COTAL_SETUP_CANDIDATE_KIND: ${{ matrix.cell == 'cannot-start' && 'invalid-helper-control' || 'product' }}
         run: pnpm exec tsx desktop/test/setup-proof.mjs ${{ matrix.cell }}
+      - name: Exercise installed setup with only bundled Node
+        if: matrix.cell == 'agent-private-node'
+        env:
+          COTAL_SETUP_REPEAT: ${{ matrix.repeat }}
+          COTAL_SETUP_CANDIDATE_KIND: product
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $driverNode = (Get-Command node.exe).Source
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Use a disposable hosted runner.' }
+          foreach ($scope in 'Machine', 'User', 'Process') {
+            $entries = [Environment]::GetEnvironmentVariable('Path', $scope) -split ';' | Where-Object {
+              $_ -and !(Test-Path -LiteralPath (Join-Path ([Environment]::ExpandEnvironmentVariables($_.Trim('"'))) 'node.exe'))
+            }
+            [Environment]::SetEnvironmentVariable('Path', ($entries -join ';'), $scope)
+          }
+          if (Get-Command node.exe -ErrorAction SilentlyContinue) { throw 'Another Node remains on the fixture PATH.' }
+          & $driverNode --import tsx desktop/test/setup-proof.mjs agent-private-node
+          exit $LASTEXITCODE
       - name: Existing Windows service lifecycle suites
         if: always() && matrix.cell == 'absent'
         shell: pwsh

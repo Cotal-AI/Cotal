@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discardSeatArtifacts } from "./artifacts.js";
-import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, type SeatRecord, readRecord } from "./record.js";
+import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, statRuns, writePrivate, type SeatRecord, readRecord } from "./record.js";
 import { unattendedMs, assertSocketPathFits, unsupportedTransport } from "./protocol.js";
 import { assignmentOf } from "./controller-fence.js";
 import { holdLifecycleOf } from "./hold.js";
@@ -45,6 +45,8 @@ export interface LaunchSeatOpts {
    *  wrapper that execs the custodian hands it the same environment. Omitted, the custodian is
    *  spawned directly, as before. */
   wrapper?: { program: string; args: readonly string[]; env?: Readonly<Record<string, string>> };
+  workScope?: import("./work-scope.js").WorkScopeRunner;
+  ending?: import("./ending-file.js").RunEndingTarget;
 }
 
 /** The wrapper as given, or a refusal naming what is wrong with it. Nothing is resolved or rewritten. */
@@ -148,8 +150,8 @@ export function runMarkerOf(pid: number): string | undefined {
 
 function pidLive(pid: number | undefined): boolean {
   if (typeof pid !== "number" || pid <= 0) return false;
-  const state = processStatFields(pid)?.[0];
-  return state !== undefined && state !== "Z";
+  const fields = processStatFields(pid);
+  return fields !== undefined && statRuns(fields);
 }
 
 export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
@@ -230,6 +232,8 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
     confirmBefore: opts.spec.confirmBefore,
     confirmReady: opts.spec.confirmReady,
     confirmBlockers: opts.spec.confirmBlockers,
+    workScope: opts.workScope && { runner: opts.workScope, root: opts.root },
+    ...(opts.ending ? { ending: opts.ending } : {}),
     ...(opts.spec.artifacts?.length ? { artifacts: opts.spec.artifacts, artifactRoot } : {}),
     run,
     ...assignment,
@@ -269,7 +273,7 @@ export function loadSeat(root: string, id: string): SeatRecord {
   const record = readRecord(path);
   if (existsSync(exitPath(path))) throw new Error(`seat ${id} has exited (its custodian recorded the exit); reap it instead of adopting it`);
   if (record.custodianStart !== undefined && processStartToken(record.custodianPid) !== record.custodianStart)
-    throw new Error(`seat ${id} cannot be adopted: its custodian (pid ${record.custodianPid}) is gone; reap it instead`);
+    throw new Error(`seat ${id} cannot be adopted: no process here is its custodian (pid ${record.custodianPid})`);
   return record;
 }
 

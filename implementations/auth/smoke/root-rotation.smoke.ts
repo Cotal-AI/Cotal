@@ -1018,9 +1018,10 @@ try {
     const custody = { incarnation: mintLifecycleUid(), custodianId: "fixture-custodian", managerInstance: "smoke", originalDelegation: { kind: "independent" as const } };
     await linkAuthority.reserveAgentLinkJournal(reg, { ...link, authorization, custody, expectedIdentityRevision: 0, linkSeq: 1 });
     await linkAuthority.bindAgentLinkIncarnation(reg, link, authorization.proofDigest, custody);
-    const held = await outcome(() => rotate(reg, { ...bound.run, from: bound.credentialId, widening: true }));
-    check("T9.1 a bound lifecycle whose linking is held refuses the rotation", held === "failed-precondition", held);
-    check("T9.2 the held rotation moved no head", (await readLifecycleHeadForOperation(reg, owner, "rotbound"))?.mapping.currentCredentialId === bound.credentialId);
+    const rotated = await rotate(reg, { ...bound.run, from: bound.credentialId, widening: true });
+    check("T9.1 a bound lifecycle rotates and its link is committed", (await linkAuthority.committedLinkOf(reg, bound.run))?.agentUid === link.agentUid);
+    check("T9.2 the head names the new root", rotated !== bound.credentialId &&
+      (await readLifecycleHeadForOperation(reg, owner, "rotbound"))?.mapping.currentCredentialId === rotated);
     const marked = await target("rotmarked");
     await authKv.delete(`agentlinkbinding.${marked.run.lifecycleUid}`);
     const deleted = await outcome(() => rotate(reg, { ...marked.run, from: marked.credentialId, widening: true }));

@@ -45,6 +45,9 @@ cotal ps [--json|--plain] [--wide | --slots] [--on <instance>]
 - `--wide` includes lifecycle UIDs and full instance identifiers.
 - `--slots` lists durable static slot rows. It requires a static-auth space and cannot be combined with `--wide`.
 
+The process column of an agent kept after an unexpected exit or `cotal sleep --now` says when and why
+it stopped. `cotal status <agent>` says the same. Start the agent again with `cotal wake <name>`.
+
 ### Live agent sessions
 
 ```bash
@@ -59,6 +62,97 @@ cotal stop --self [--force] [--json|--plain]
 | `attach` | `a` | Attach your terminal to a running agent seat. Detach with `Ctrl-]` (or your configured `detach-key`) without stopping the agent. |
 | `input` | none | Write raw terminal input to a managed agent without attaching. Pass `--no-enter` to omit the trailing newline. |
 | `stop` | none | Stop one managed agent by name, or stop the current seat with `--self`. Pass `--force` to force termination. |
+
+### Put an agent to sleep [#sleep-and-wake]
+
+```bash
+cotal sleep <name> [--now] [--on <instance>] [--json|--plain]
+cotal wake <name> [--on <instance>] [--json|--plain]
+```
+
+Sleep stops an agent and keeps its name and lifecycle so its owner can start it again with `wake`.
+Waiting messages stay within their retention and the agent's current rights. A sleeping agent
+uses no live slot. `cotal stop` ends its lifecycle for good.
+Both commands accept `--name <name>`, `--space` and `--server` like `stop`.
+
+Sleep normally requires an idle agent and a runtime that can continue its conversation. With
+`--now`, sleep can end an active turn. That turn fails and is never run again. Failing it does not
+undo what it already did. A Manager that cannot end the turn this way refuses before it changes the agent.
+
+Work can also go on outside a turn: a command that the agent left running in the background, or a
+wake-up that it scheduled. Both end with the process. Sleep without `--now` refuses while the agent's
+connector reports such work, and says so. With `--now` the agent sleeps and that work is lost.
+
+A wake-up that repeats comes back with the conversation on Claude Code 2.1.330 or later, and does not
+hold sleep there. It does when Cotal cannot read the version.
+
+| Connector | What it reports |
+| --- | --- |
+| Claude Code | Background commands and wake-ups, at the end of each turn. Not known after a turn that ended in an error, or after Cotal's connector restarted, until the next turn ends. |
+| Claude Code without a terminal | Background commands and tasks. Not known once the agent has asked for a wake-up. |
+| Codex | Background commands and subagents. Not known while a thread that is no subagent of the agent is loaded. |
+| OpenCode 2 | Background commands and subagents. Not known on a version whose server does not list them. |
+| OpenCode 1 | Subagents that work in the background. |
+| Pi | Pi's own tools leave nothing running. Not known when another extension adds a tool or a command. |
+| Hermes | Background commands, delegated work and scheduled jobs. |
+| Jcode | Background commands. Not known for schedules and swarms. |
+
+Where a connector cannot tell, sleep goes ahead and such work ends without a warning.
+
+After you install a new version, a manager from before it can still put an agent to sleep and can't wake
+it. `cotal wake` then names both versions. Run `cotal update` to move the manager, then wake the agent.
+
+`cotal invoke manager sleep --name <name> --admin --args '{"check":true}'` asks whether an agent could
+sleep now. It gives the same refusal, except for running agents that this one started: it lists those
+you may put to sleep. It leaves the agent as it is.
+
+Managed Hermes agents on Linux and macOS can sleep with their conversation profiles. A Hermes wake
+refuses if it cannot reopen the recorded profile.
+
+Claude Code agents can sleep on Linux and macOS. On Windows, `cotal sleep` refuses and the agent keeps
+running. On macOS, an agent neither sleeps nor wakes while its Claude project folder or its conversation
+file has an access list, because such a list can let another account write there. The refusal names
+which of the two has one. `ls -led` shows the list and `chmod -N` removes it.
+
+An agent also keeps running when Cotal couldn't find its conversation again: the path of its folder has more
+than 200 characters, or `CLAUDE_CODE_PROJECT_DIR_NAME` or `CLAUDE_ENV_FILE` is set for it. `--now` still ends it.
+
+Claude Code saves nothing of a conversation before its first turn. An agent that has had no turn can
+sleep too, and `cotal wake` then starts it in a new conversation. It refuses sleep while its `--prompt`
+has not begun, or when it was forked from another conversation and has had no turn since.
+
+An agent started with `--opt` comes back with the same options. The Manager keeps their values in the
+secret store of its computer until the agent is removed, and checks them again at each wake. If a value
+is missing there or was changed, the wake is refused and the agent stays asleep. An agent whose values
+weren't kept, such as one that an earlier version of Cotal started, can't sleep. Each refusal names the
+options and no value.
+
+After ordinary sleep, Pi can reopen a saved conversation in a custom session folder even if the
+Manager restarted. If the recorded file is missing, Pi starts a new conversation and gets a notice.
+If the Manager cannot verify the recorded file, the agent stays asleep. Pi seats put to sleep by an
+older Manager ask Pi to reopen the conversation by ID; if it cannot, the seat stays asleep.
+
+On a user-auth mesh, `cotal sleep` records the lifecycle's current grant when it stops the agent.
+`cotal wake` starts it with the capabilities and channel permissions it holds then. It joins only
+channels it may still read. A removed role stays removed. A new or different role needs a new seat.
+Sleep reports a deadline that wake must meet. Wake can also
+refuse if there is no room to start another agent. After ordinary sleep the receipt says whether
+the conversation is the same or fresh. After a forced sleep or an unexpected exit that the Manager
+keeps, wake must reopen the same conversation. For each run, the Manager checks that what it
+started has ended. Linux, macOS and Windows can verify a run they recorded at launch. A verified
+later boot of the same computer also counts. The warning before `cotal wake` explains what can
+still be running if the earlier run handed work off.
+
+When the Manager keeps an interrupted agent asleep after a verified host restart, its boot log
+names the agent and tells its owner to use `cotal wake`.
+
+A server that was restored from a backup does not know the agents that are younger than the backup.
+Such an agent stays asleep with its record and sign-in files. `cotal wake` says that the space does not
+know it, and can be tried again later.
+
+If the Manager dropped an agent's seat record after a host restart, `cotal wake` can report why to
+a caller whose current authorization the Manager can verify. The refusal does not open a new
+conversation. When a new agent takes the same name on that Manager, it clears the old reason.
 
 ## Personas
 
@@ -96,7 +190,7 @@ Validate, boot, deploy, inspect, and retire teams defined in `cotal.yaml`.
 cotal team [list] [--space <s>] [--json|--plain]
 cotal team show <deployment-id> [--space <s>] [--json|--plain]
 cotal team check <file> [--graph] [--space <s>] [--json|--plain]
-cotal team boot <file> [--dry-run] [--space <s>] [--json|--plain]
+cotal team boot <file> [--dry-run|--yes] [--space <s>] [--json|--plain]
 cotal team deploy <file> [--dry-run] [--space <s>] [--json|--plain]
 cotal team remove <deployment-id> [--dry-run] [--space <s>] [--json|--plain]
 ```
@@ -108,7 +202,7 @@ Aliases: `t`.
 | `list` (default) | List local fresh and additive team deployment records. |
 | `show <id>` | Show one recorded boot summary or additive deployment ledger. |
 | `check <file>` | Validate a `cotal.yaml` manifest and all referenced persona files offline. Pass `--graph` to inspect channel access relationships. |
-| `boot <file>` | Boot a fresh controller-owned stack from a manifest. |
+| `boot <file>` | Boot a controller-owned stack from a manifest, or start its team again after `cotal down`. |
 | `deploy <file>` | Add new channels and agents to a running space through a Manager. |
 | `remove <id>` | Retire a recorded static agent-only deployment. Pass `--dry-run` to preview impact. |
 

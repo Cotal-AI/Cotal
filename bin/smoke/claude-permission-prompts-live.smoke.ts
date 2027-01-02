@@ -32,9 +32,9 @@
  * event, every prompt state with its card, screens) goes to CLAUDE_PROMPTS_LOG_DIR when set. Kills only
  * what it starts.
  *
- * No `PostToolBatch` settles a prompt: a batch's `tool_use_id` cannot be matched to a
- * `PermissionRequest`, which carries none. Each identity case below holds a batch back and checks that
- * releasing it moves no prompt. The plan cases need Claude Code 2.1.330 or later with Cotal's command
+ * A `PostToolBatch` closes a prompt nobody answered here once every call it can belong to is over: the
+ * unfinished calls of its scope that `PreToolUse` announced with its name and input. Each identity case
+ * below holds an earlier batch back and checks that releasing it moves no later prompt. The plan cases need Claude Code 2.1.330 or later with Cotal's command
  * mod connected, since the seat offers a plan card only once the mod's hello reports an exact release.
  *
  * Run: pnpm smoke:claude-permission-prompts:live   (needs claude and nats-server on PATH; `pnpm build` first)
@@ -767,7 +767,7 @@ const cases: Case[] = [
       check(`${name}: terminal Yes is pressed`, terminalYes(s), s.screen());
       check(`${name}: the command runs`, (await until(() => existsSync(f), 30_000)) === true);
       const st = await waitState(s, p.id, (x) => x.kind === "closed", 30_000);
-      check(`${name}: the open prompt closes withdrawn with nothing seen, by its hook's end or the turn end, never by the batch`, closedAs(st, "withdrawn", "none"), show(st));
+      check(`${name}: the open prompt closes withdrawn with nothing seen, by its call's end, its hook's end or the turn end`, closedAs(st, "withdrawn", "none"), show(st));
       await until(() => hook?.ended, 10_000);
       check(`${name}: its hook exits with no decision from Cotal`, hook?.ended !== undefined && decisionOf(hook) === undefined, hook?.ended);
       await idle(s);

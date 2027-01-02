@@ -1,5 +1,151 @@
 # @cotal-ai/cmux
 
+## 0.255.1
+
+No changes in this release.
+
+## 0.255.0
+
+No changes in this release.
+
+## 0.254.0
+
+### Patch Changes
+
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+
+## 0.253.0
+
+No changes in this release.
+
+## 0.252.0
+
+No changes in this release.
+
+## 0.251.0
+
+### Patch Changes
+
+- ef47e3b: A Manager that ends while it stops an agent no longer leaves that agent's name taken for good. The next Manager sees whether the agent's program ended, and frees the name. In tmux, Herdr, Orca and cmux it also ends a program that still runs, if the agent was stopped on purpose. Before, such a program could go on in its terminal, and the name was free only after somebody deleted the agent's files by hand. A pane that you opened in the agent's tmux window stays open. An agent that an earlier version stopped still needs the manual steps, and so does every agent on Windows.
+
+## 0.250.2
+
+No changes in this release.
+
+## 0.250.1
+
+### Patch Changes
+
+- b2acbbb: Agents in Herdr, Orca and cmux tabs survive a restart of the stack. After `cotal down` and `cotal up` the Manager lists them again, and `cotal down --with-agents` ends them. Before, the restarted Manager took away their access and left the program running in its tab. The Manager now records the agent's own process, so this also works when the tab program was closed or started again. A stop also ends what that process started in its tab, such as OpenCode's server. The agents of a Herdr session end with it when you stop that session yourself. A stack started without `--runtime` takes back agents of every runtime, tmux included. On an open space no agent is taken back, as before. `cotal team boot` there names the agents that can still run in their tabs, tmux included, and asks before it starts the team again. On other spaces it now asks only about agents that an earlier version started in these tabs, and about agents in a runtime that keeps no record of their process. Agents that an earlier version started in these tabs are not taken back, and Windows records no process, so there the tabs stay as before.
+
+## 0.250.0
+
+No changes in this release.
+
+## 0.249.2
+
+No changes in this release.
+
+## 0.249.1
+
+No changes in this release.
+
+## 0.249.0
+
+No changes in this release.
+
+## 0.248.0
+
+No changes in this release.
+
+## 0.247.0
+
+No changes in this release.
+
+## 0.246.0
+
+No changes in this release.
+
+## 0.245.0
+
+No changes in this release.
+
+## 0.244.0
+
+No changes in this release.
+
+## 0.243.1
+
+No changes in this release.
+
+## 0.243.0
+
+No changes in this release.
+
+## 0.242.0
+
+No changes in this release.
+
+## 0.241.0
+
+No changes in this release.
+
+## 0.240.0
+
+No changes in this release.
+
+## 0.239.1
+
+No changes in this release.
+
+## 0.239.0
+
+No changes in this release.
+
+## 0.238.0
+
+No changes in this release.
+
+## 0.237.0
+
+No changes in this release.
+
+## 0.236.1
+
+No changes in this release.
+
+## 0.236.0
+
+No changes in this release.
+
+## 0.235.0
+
+No changes in this release.
+
+## 0.234.0
+
+No changes in this release.
+
+## 0.233.0
+
+No changes in this release.
+
+## 0.232.1
+
+No changes in this release.
+
+## 0.232.0
+
+No changes in this release.
+
+## 0.231.0
+
+No changes in this release.
+
+## 0.230.0
+
+No changes in this release.
+
 ## 0.229.1
 
 No changes in this release.

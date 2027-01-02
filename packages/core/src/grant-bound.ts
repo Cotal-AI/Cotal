@@ -43,16 +43,23 @@ export interface GrantOverreach {
 
 /** The capability tokens a spawner may hand on, besides `role:<r>`. `artifacts` (A1, draft) is held
  *  and handed on like the others: a spawner passes it to a child only when it holds it itself. */
-export const DELEGABLE_CAPABILITIES = Object.freeze(["spawn", "run", "admin", "artifacts", "tags"] as const);
+export const DELEGABLE_CAPABILITIES = Object.freeze(["spawn", "run", "admin", "artifacts", "artifacts-read", "tags"] as const);
 
 export function isDelegableCapability(token: string): boolean {
   return (DELEGABLE_CAPABILITIES as readonly string[]).includes(token) || capabilityRole(token) !== undefined;
 }
 
 /** The ledger's token rule: a child token is within the parent's scope when the parent holds it, or
- *  when it is `spawn` and the parent holds `run`, which carries the whole spawn set. */
+ *  when the parent holds the token that carries the whole of it: `run` for `spawn`, `artifacts` for `artifacts-read`. */
 export function capabilityWithin(parentScope: readonly string[], token: string): boolean {
-  return parentScope.includes(token) || (token === "spawn" && parentScope.includes("run"));
+  return parentScope.includes(token) || (token === "spawn" && parentScope.includes("run")) ||
+    (token === "artifacts-read" && parentScope.includes("artifacts"));
+}
+
+/** Whether a refused delegation names the file permission as the one capability that is too much. The ledger writes
+ *  this text, and it is all that reaches the spawner: a host in between passes the text on and no detail. */
+export function refusesFilePermission(refusal: string | undefined): boolean {
+  return /\bscope \[artifacts(-read)?\] beyond \[/.test(refusal ?? "");
 }
 
 type MintExtra = Parameters<typeof permissionsFor>[3];
@@ -142,16 +149,21 @@ export function channelCeiling(space: string, caller: EpCaller, read: readonly s
 /** How a static spawner stands toward the bound. */
 export type IssuedSpawnerStanding = "instrument" | "admin" | "bounded";
 
+/** Whether issued rows are an operator instrument's: they lack the holder's own presence key, which every agent
+ *  mint carries. The issuer writes the rows at mint, so a holder cannot claim this. */
+export function holdsNoPresenceKey(space: string, holder: { owner: string; actor: string }, permissions: IssuedSubjectPermissions): boolean {
+  return !issuedPermitsPattern(permissions.publish, presenceKeySubject(space, holder.owner, holder.actor));
+}
+
 /**
  * Classify a static spawner from its resolved evidence. An operator instrument is issued with no
- * source and holds no presence key of its own, which every agent mint carries; the issuer writes
- * both facts at mint, so neither can be claimed. An instrument and a spawner holding the admin set
- * are exempt, as an admin spawner is on the ledger. Every other spawner is bounded by its evidence.
+ * source and holds no presence key of its own; the issuer writes both facts at mint, so neither can
+ * be claimed. An instrument and a spawner holding the admin set are exempt, as an admin spawner is
+ * on the ledger. Every other spawner is bounded by its evidence.
  */
 export function issuedSpawnerStanding(evidence: IssuedEvidence): IssuedSpawnerStanding {
   const { space, owner, actor, uid, generation } = evidence.ref;
-  if (evidence.sources.length === 0 && !issuedPermitsPattern(evidence.permissions.publish, presenceKeySubject(space, owner, actor)))
-    return "instrument";
+  if (evidence.sources.length === 0 && holdsNoPresenceKey(space, { owner, actor }, evidence.permissions)) return "instrument";
   const caller = { owner, actor, uid, generation } as IssuedCaller;
   return grantOverreach(space, caller, evidence.permissions, { capabilities: ["admin"] }).length === 0 ? "admin" : "bounded";
 }

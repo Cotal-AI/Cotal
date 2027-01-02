@@ -22,10 +22,14 @@ function spawnBrokerDidNotAnswer(error: unknown): boolean {
   return code !== undefined && SPAWN_BROKER_UNAVAILABLE_CODES.has(code);
 }
 
+export function spawnRoutingObservationGrants(space: string, connId: string) {
+  return { publish: [`$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`], subscribe: [`_INBOX_${connId}.>`] };
+}
+
 export async function readLocalSpawnRouting({ space, ...authority }: RoutingObservation): Promise<boolean> {
   const client = await openAuthorityClient({
     ...authority, space, label: "cotal:spawn-routing", noReconnect: true, log: () => {},
-    grants: connId => ({ publish: [`$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`], subscribe: [`_INBOX_${connId}.>`] }),
+    grants: connId => spawnRoutingObservationGrants(space, connId),
   });
   try {
     const read = pluginChannelStateResolver(await jetstreamManager(client.nc, { checkAPI: false }), space);

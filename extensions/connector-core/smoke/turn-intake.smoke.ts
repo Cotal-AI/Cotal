@@ -11,7 +11,8 @@
  *      directed-strength in `pendingWake` — and the surface is TWO-PHASE: `peekPendingTurns` is
  *      pure (a lost frame costs nothing) and only `commitSurfacedTurns` arms anything.
  *   2. The pull is the reconciler: a turn gone from `turn-pending` was settled elsewhere
- *      (deadline, another yield path) and is dropped, never yielded into.
+ *      (deadline, another yield path) and is dropped. A yield for it records nothing: it asks the
+ *      manager once how the turn ended, and is refused with that.
  *   3. The working→idle boundary yields `done` for every SURFACED turn — ending the host turn IS
  *      the done signal — and sends no pull of its own: the manager's notice brings the next turn.
  *   4. An UNSURFACED turn never auto-yields: a payload the model never saw is not "done".
@@ -34,6 +35,7 @@ import {
   newIdentity,
   isReachable,
   mintLifecycleUid,
+  parseAgentFileSource,
   provisionAgentDurables,
   serverConfig,
   setupSpaceStreams,
@@ -43,7 +45,7 @@ import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 import { assertEphemeralBroker, scrubAmbientBrokerEnv } from "../../../packages/core/smoke/_ephemeral-only.js";
 import * as connectorCoreRoot from "../src/index.js";
-import { MeshAgent } from "../src/agent.js";
+import { CONNECT_GRACE_MS, MeshAgent } from "../src/agent.js";
 import { TURN_PULL_RETRY_MS } from "../src/turn-poll.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 import { configFromEnv, type AgentConfig } from "../src/config.js";
@@ -65,7 +67,7 @@ const cfg: AgentConfig = {
 };
 
 interface Invoke { command: string; args: unknown; opts: unknown }
-type PendingTurnRow = { goalId: string; payload: string; acceptedAt: number; deadlineAt: number };
+type PendingTurnRow = { goalId: string; payload: string; acceptedAt: number; deadlineAt: number; once?: true };
 
 /** One agent over a scripted endpoint: `pending` is what the next `turn-pending` serves, `yields`
  *  records every `turn-yield`, and `yieldReply` scripts its verdict. */
@@ -76,6 +78,10 @@ const rig = () => {
     pending: [] as PendingTurnRow[],
     yieldReply: { ok: true as boolean, error: undefined as string | undefined },
     yields: [] as Record<string, unknown>[],
+    /** Holds the answers to yields until it resolves. */
+    yieldHeld: undefined as Promise<void> | undefined,
+    /** Endings the manager names for turns that are over. A turn in neither list is `not-found`. */
+    ended: new Map<string, string>(),
     /** Every adapter swallows a presence-write failure, so the suite has to be able to cause one. */
     failStatusWrite: false,
     /** What the endpoint refuses the next pull with (undefined = it serves). */
@@ -99,11 +105,16 @@ const rig = () => {
       }
       if (command === "turn-yield") {
         state.yields.push(args as Record<string, unknown>);
+        await state.yieldHeld;
         if (!state.yieldReply.ok) return { reply: { ok: false, error: { message: state.yieldReply.error ?? "refused" } } };
+        const named = String((args as { goalId?: unknown }).goalId);
+        if (state.ended.has(named)) return { reply: { ok: true, data: { goalId: named, state: state.ended.get(named) } } };
+        if (!state.pending.some((t) => t.goalId === named)) return { reply: { ok: false, error: { code: "not-found", message: `no pending turn "${named}" on this manager` } } };
         // The manager settles it: it stops being pending from the plane's point of view.
         state.pending = state.pending.filter((t) => t.goalId !== (args as { goalId?: unknown }).goalId);
         return { reply: { ok: true, data: { goalId: (args as { goalId?: unknown }).goalId, state: "succeeded" } } };
       }
+      if (command === "turn-unconfirmed") return { reply: { ok: true, data: {} } };
       return { reply: { ok: false, error: { message: `unscripted command ${command}` } } };
     },
   };
@@ -140,7 +151,7 @@ const row = (goalId: string, context: string, acceptedAt = Date.now()): PendingT
 
 // ── 2) the poll is the reconciler ─────────────────────────────────────────────────────────────
 {
-  console.log("2 — a turn settled elsewhere vanishes from the pull and is dropped, never yielded into");
+  console.log("2 — a turn settled elsewhere vanishes from the pull and is dropped, and a yield for it records nothing");
   const { a, state, poll } = rig();
   state.pending = [row("g2", "work")];
   await poll();
@@ -148,7 +159,89 @@ const row = (goalId: string, context: string, acceptedAt = Date.now()): PendingT
   state.pending = []; // the deadline (or another yield path) settled it on the plane
   await poll();
   const r = await a.yieldTurn("done");
-  check("the dropped turn is not yieldable: the refusal names its settlement", r.ok === false && String(r.error).includes('turn "g2" was already settled by the run'), r.error);
+  check("the dropped turn is not yieldable: the refusal names its settlement", r.ok === false && String(r.error).includes('turn "g2" was already settled by the run (deadline '), r.error);
+
+  // A pull says that a turn is over and not how. The manager says it to the yield.
+  const over = async (id: string, state2: string | undefined, shown = true, late: { status: "done" | "handoff"; to?: string } = { status: "done" }) => {
+    state.pending = [row(id, "work")];
+    await poll();
+    if (shown) a.commitSurfacedTurns([id]);
+    state.pending = [];
+    if (state2 !== undefined) state.ended.set(id, state2);
+    await poll();
+    return a.yieldTurn(late.status, { turn: id, to: late.to });
+  };
+  const sent = (id: string) => state.yields.filter((y) => y.goalId === id).length;
+  const withdrawn = await over("g2b", "cancelled");
+  check("a turn the run withdrew before its deadline is refused with that reason",
+    withdrawn.ok === false && /^turn "g2b" was withdrawn by the run \(deadline [^)]+\): the run was cancelled or stopped waiting for it, so this yield was not recorded$/.test(String(withdrawn.error)), withdrawn);
+  const again = await a.yieldTurn("done", { turn: "g2b" });
+  const bare = await a.yieldTurn("done");
+  check("the manager is asked once, and a later yield hears the same reason", again.error === withdrawn.error && bare.error === withdrawn.error && sent("g2b") === 1, { again, bare, sent: sent("g2b") });
+  const failed = await over("g2c", "failed");
+  check("another ending is named by its state", failed.ok === false && String(failed.error).includes('turn "g2c" was already settled by the run as failed (deadline '), failed);
+  // `succeeded` names no result: it may be another yield's, or a question's answer.
+  const recorded = await over("g2d", "succeeded", true, { status: "handoff", to: "bob" });
+  const recordedAgain = await a.yieldTurn("done", { turn: "g2d" });
+  check("a turn that has a result refuses another one", recorded.ok === false && sent("g2d") === 1 && recordedAgain.error === recorded.error
+    && /^turn "g2d" already has a result on record \(deadline [^)]+\), so this yield was not recorded$/.test(String(recorded.error)), { recorded, recordedAgain });
+  const unseen = await over("g2e", "cancelled", false);
+  check("a turn the session was never shown is not yielded to the manager", unseen.ok === false && sent("g2e") === 0 && String(unseen.error).includes('turn "g2e" was already settled by the run (deadline '), unseen);
+
+  // Asked at most once, whatever came back: no answer, or one that is still under way.
+  const forgotten = await over("g2g", undefined);
+  await a.yieldTurn("done", { turn: "g2g" });
+  check("a manager that forgot the turn is not asked again", forgotten.ok === false && sent("g2g") === 1, { forgotten, sent: sent("g2g") });
+  let answer = () => {};
+  state.yieldHeld = new Promise((resolve) => { answer = resolve; });
+  const one = over("g2h", "succeeded");
+  while (sent("g2h") === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  const two = a.yieldTurn("blocked", { turn: "g2h", note: "no" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  answer();
+  state.yieldHeld = undefined;
+  const both = await Promise.all([one, two]);
+  check("of two yields at once neither is recorded, and the manager is asked once", both.every((x) => x.ok === false) && sent("g2h") === 1, { both, sent: sent("g2h") });
+
+  // A yield under way when a pull drops the turn: its answer is the seat's own result, and a later one leaves it.
+  state.pending = [row("g2i", "work")];
+  await poll();
+  a.commitSurfacedTurns(["g2i"]);
+  state.yieldHeld = new Promise((resolve) => { answer = resolve; });
+  const own = a.yieldTurn("done", { turn: "g2i" });
+  while (sent("g2i") === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  const kept = state.pending;
+  state.pending = [];
+  await poll();
+  state.pending = kept;
+  const other = a.yieldTurn("handoff", { turn: "g2i", to: "bob" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  state.ended.set("g2i", "succeeded");
+  answer();
+  state.yieldHeld = undefined;
+  const [ownReply, otherReply] = await Promise.all([own, other]);
+  check("a yield whose turn a pull dropped meanwhile is the recorded one, and the one after it is told so", ownReply.ok === true
+    && sent("g2i") === 2 && otherReply.ok === false && String(otherReply.error).includes('turn "g2i" was already yielded done by this seat'), { ownReply, otherReply });
+
+  state.pending = [row("g2j", "work")];
+  await poll();
+  a.commitSurfacedTurns(["g2j"]);
+  state.pending = [];
+  state.ended.set("g2j", "cancelled");
+  await poll();
+  await over("g2k", "failed");
+  const older = await a.yieldTurn("done", { turn: "g2j" });
+  const newest = await a.yieldTurn("done");
+  check("asking about an older turn leaves the newest one the newest", String(older.error).startsWith('turn "g2j" was withdrawn') && sent("g2j") === 1
+    && String(newest.error).startsWith('turn "g2k" '), { older, newest });
+
+  // The same reason reaches a yield that finds the ending before a pull does.
+  state.pending = [row("g2f", "work")];
+  await poll();
+  a.commitSurfacedTurns(["g2f"]);
+  state.ended.set("g2f", "cancelled");
+  const first = await a.yieldTurn("done");
+  check("a yield that arrives before the pull names the same reason", first.ok === false && String(first.error).startsWith('turn "g2f" was withdrawn by the run (deadline '), first);
 }
 
 // ── 3) the working→idle boundary IS the done signal ───────────────────────────────────────────
@@ -186,6 +279,18 @@ const row = (goalId: string, context: string, acceptedAt = Date.now()): PendingT
     await tick();
     return !state.yields.some((y) => y.goalId === "g3b");
   })(), JSON.stringify(state.yields));
+
+  // A failed turn is an ending, also for a seat that then waits to try its messages again.
+  for (const [goalId, status] of [["g3f", "idle"], ["g3w", "waiting"]] as const) {
+    state.pending = [row(goalId, "refused by the provider")];
+    await poll();
+    a.commitSurfacedTurns([goalId]);
+    await a.setStatus("working");
+    await a.setStatus(status, undefined, "The model provider refused the sign-in (401).");
+    await tick();
+    check(`a failed turn that ends ${status} yields blocked with the reason`,
+      state.yields.some((y) => y.goalId === goalId && y.status === "blocked" && y.note === "The model provider refused the sign-in (401)."), JSON.stringify(state.yields));
+  }
 
   // A SESSION RESTART IS NOT AN ENDING. Claude Code fires `SessionStart` on compact, clear and
   // resume, and an auto-compaction lands in the middle of a long turn: routed through `setStatus`
@@ -272,6 +377,259 @@ for (const status of ["blocked", "handoff"] as const) {
     state.yields.length === 1 && state.yields[0]?.status === status, state.yields);
 }
 
+// ── 3b) a turn shown to one conversation of several ends with that conversation's turn ────────
+{
+  console.log("3b — a turn shown to one of a seat's conversations ends with that conversation's turn alone");
+  const { a, state, poll } = rig();
+  const apart = async (goalId: string, more: Record<string, unknown> = {}): Promise<void> => {
+    const turn = row(goalId, "work");
+    state.pending = [{ ...turn, payload: JSON.stringify({ ...JSON.parse(turn.payload) as object, ...more }) }];
+    await poll();
+    a.commitSurfacedTurns([goalId], { endsApart: true });
+  };
+  const yielded = (goalId: string) => state.yields.filter((y) => y.goalId === goalId).map((y) => `${String(y.status)}:${String(y.note ?? "")}`).join();
+  await apart("apart-1");
+  await a.setStatus("working");
+  await a.setStatus("idle");
+  await tick();
+  check("the seat going idle leaves it running", yielded("apart-1") === "", state.yields);
+  a.endRunTurns(["apart-1"]);
+  await tick();
+  check("the end of its own turn yields done", yielded("apart-1") === "done:", state.yields);
+  await apart("apart-2");
+  a.endRunTurns(["another"]);
+  await tick();
+  check("the end of another turn does not end it", yielded("apart-2") === "", state.yields);
+  a.endRunTurns(["apart-2"], "The model provider refused the sign-in (401).");
+  await tick();
+  check("an end that failed yields blocked with the reason", yielded("apart-2") === "blocked:The model provider refused the sign-in (401).", state.yields);
+  await apart("apart-3", { ask: { token: "t", schema: {}, attempt: 1, attempts: 2 } });
+  a.endRunTurns(["apart-3"]);
+  await tick();
+  check("an open ask is not ended as done", yielded("apart-3") === "", state.yields);
+  state.pending = [row("apart-4", "work")];
+  await poll();
+  a.endRunTurns(["apart-4"]);
+  await tick();
+  check("a turn that was never shown is not ended", yielded("apart-4") === "" && a.peekPendingTurns()?.goalIds.join() === "apart-4", state.yields);
+}
+
+// ── 3c) a status written late ends the turns it names ─────────────────────────────────────────
+{
+  console.log("3c — a status written late ends the turns that were shown when it was reached");
+  const { a, state, poll } = rig();
+  await a.setStatus("working");
+  const before = a.shownTurns();
+  state.pending = [row("since", "work")];
+  await poll();
+  a.commitSurfacedTurns(["since"]);
+  await a.setStatus("idle", undefined, "The turn failed.", before);
+  await tick();
+  check("a turn shown since then goes on", state.yields.length === 0 && a.shownTurns().join() === "since", state.yields);
+}
+
+// ── 3d) a host turn that ends while the mesh connection is away ───────────────────────────────
+{
+  console.log("3d — a host turn that ends while the connection is away ends its run turn once it is back");
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /** A seat that works on the run turn it was shown. Its endpoint is the real one: `link` lets it report its connection. */
+  const seat = async (goalId: string, begun = true) => {
+    const a = new MeshAgent(cfg);
+    const state = { pending: [row(goalId, "work")], yields: [] as string[], shows: "", lose: 0, faults: 0, limitedUntil: 0, pulls: 0 };
+    const { ep, turns } = a as unknown as { ep: { emit(event: string, data: unknown): void }; turns: { turnNoticeArmed: boolean } };
+    Object.assign(ep, {
+      setStatus: async (status: string) => { state.shows = status; },
+      setCondition: async () => {},
+      invokeService: async (_ep: string, command: string, args: { goalId?: string; status?: string; to?: string; note?: string }) => {
+        if (command === "turn-pending") state.pulls += 1;
+        const refuse = (code: string) => ({ reply: { ok: false, error: { code, message: "not now" } } });
+        if (Date.now() < state.limitedUntil) return refuse("resource-exhausted");
+        if (command === "turn-yield" && state.faults > 0) { state.faults -= 1; return refuse("internal"); }
+        // The manager's input schema takes no empty `to`.
+        if (args?.to === "") return { reply: { ok: false, error: { code: "bad-request", message: "args.to is too short" } } };
+        // The manager lists no turn past its deadline.
+        if (command === "turn-pending") return { reply: { ok: true, data: { turns: state.pending.filter((t) => (t.deadlineAt ?? Infinity) > Date.now()), notices: true } } };
+        if (state.lose-- > 0) throw new Error("the connection closed");
+        if (!state.pending.some((t) => t.goalId === args.goalId)) return { reply: { ok: true, data: { goalId: args.goalId, state: "cancelled" } } };
+        state.yields.push([args.goalId, args.status, args.note].filter(Boolean).join(" "));
+        state.pending = state.pending.filter((t) => t.goalId !== args.goalId);
+        return { reply: { ok: true, data: { goalId: args.goalId, state: "succeeded" } } };
+      },
+    });
+    turns.turnNoticeArmed = true;
+    const link = async (connected: boolean): Promise<void> => { ep.emit("connection", { connected }); await sleep(100); };
+    const poll = () => (a as unknown as { pollTurns(): Promise<void> }).pollTurns();
+    await link(true);
+    await poll();
+    a.commitSurfacedTurns([goalId]);
+    if (begun) await a.setStatus("working");
+    return { a, state, link, poll };
+  };
+  const refused = (write: Promise<void>): Promise<string> => write.then(() => "written", (e: Error) => e.message);
+  const OUTAGE_MS = CONNECT_GRACE_MS + 1_000;
+  await Promise.all([
+    (async () => {
+      const { a, state, link } = await seat("away-1");
+      await link(false);
+      const told = refused(a.setStatus("idle"));
+      await sleep(OUTAGE_MS);
+      const during = state.yields.length;
+      await link(true);
+      check("a finished turn yields done, and the seat reads idle", during === 0 && state.yields.join() === "away-1 done" && state.shows === "idle" && a.status === "idle", { during, state });
+      check("the status write itself still says that there was no connection", (await told).startsWith("not connected to the mesh"), await told);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-2");
+      await link(false);
+      void refused(a.setStatus("waiting", undefined, "The model provider refused the sign-in (401)."));
+      await sleep(OUTAGE_MS);
+      await link(true);
+      check("a failed turn yields blocked with its reason", state.yields.join() === "away-2 blocked The model provider refused the sign-in (401).", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-3");
+      await link(false);
+      void refused(a.setStatus("idle"));
+      await sleep(OUTAGE_MS);
+      const next = [refused(a.setStatus("working")), refused(a.setStatus("idle", undefined, "The next turn failed."))];
+      await link(true);
+      await Promise.all(next);
+      await tick();
+      check("the end of the next turn does not replace that result", state.yields.join() === "away-3 done", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-4");
+      await link(false);
+      const said = await cotalToolSpecs(cfg, "smoke").find((t) => t.name === "cotal_yield")!.run(a, cfg, { status: "blocked", note: "no key" });
+      void refused(a.setStatus("idle"));
+      await sleep(OUTAGE_MS);
+      await link(true);
+      check("a yield of the agent's own goes out then, and the end of its turn does not turn it into done",
+        said.isError === true && JSON.stringify(said).includes("The yield was not sent yet, and goes out when the connection is back.") && state.yields.join() === "away-4 blocked no key", { said, yields: state.yields });
+    })(),
+    (async () => {
+      const { a, state } = await seat("away-5");
+      state.lose = 1;
+      await a.setStatus("idle");
+      await sleep(TURN_PULL_RETRY_MS + 1_000);
+      check("a yield that got lost on the way is sent again", state.yields.join() === "away-5 done", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-6", false);
+      await link(false);
+      void refused(a.setStatus("working"));
+      void refused(a.setStatus("idle"));
+      await sleep(2 * OUTAGE_MS);
+      await link(true);
+      check("a turn that also started while the connection was away yields done", state.yields.join() === "away-6 done", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-7");
+      await link(false);
+      void refused(a.setStatus("idle"));
+      state.pending = [];
+      await sleep(OUTAGE_MS);
+      await link(true);
+      check("a turn that the run settled meanwhile gets no result and is let go", state.yields.length === 0 && a.activeTurnCount() === 0, state.yields);
+    })(),
+    (async () => {
+      const { a, state, link, poll } = await seat("away-8");
+      state.pending.push(row("since", "work"));
+      await poll();
+      await link(false);
+      const idle = refused(a.setStatus("idle"));
+      a.commitSurfacedTurns(["since"]);
+      await idle;
+      await link(true);
+      check("a turn shown since then goes on", state.yields.join() === "away-8 done" && a.shownTurns().join() === "since", { yields: state.yields, shown: a.shownTurns() });
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-9");
+      await link(false);
+      void refused(a.setStatus("idle"));
+      await sleep(OUTAGE_MS);
+      a.unsurfaceTurns(["away-9"]);
+      await link(true);
+      check("a turn whose dispatch the harness took back yields nothing and is offered again", state.yields.length === 0 && a.peekPendingTurns()?.goalIds.join() === "away-9", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link, poll } = await seat("away-10");
+      state.pending.push(row("newer", "work"));
+      await poll();
+      await link(false);
+      await refused(a.setStatus("idle"));
+      a.commitSurfacedTurns(["newer"]);
+      await a.yieldTurn("blocked", { note: "no key" }).catch(() => {});
+      await link(true);
+      check("a yield that names no turn is for the one still worked on, not for one that has its result",
+        [...state.yields].sort().join() === "away-10 done,newer blocked no key", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link, poll } = await seat("away-11");
+      state.pending.push(row("after", "work"));
+      await poll();
+      await link(false);
+      await a.yieldTurn("blocked", { note: "no key" }).catch(() => {});
+      await refused(a.setStatus("idle"));
+      a.commitSurfacedTurns(["after"]);
+      await a.yieldTurn("blocked", { note: "no disk" }).catch(() => {});
+      await link(true);
+      check("a turn keeps the result its agent gave when a later turn's agent gives one too",
+        [...state.yields].sort().join() === "after blocked no disk,away-11 blocked no key", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-12");
+      await link(false);
+      await a.yieldTurn("blocked", { to: "", note: "no key" }).catch(() => {});
+      await refused(a.setStatus("idle"));
+      await link(true);
+      check("a yield with an empty `to` that names nobody goes out too", state.yields.join() === "away-12 blocked no key", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-13");
+      await link(false);
+      void refused(a.setStatus("idle"));
+      await sleep(OUTAGE_MS);
+      state.limitedUntil = Date.now() + 2_000;
+      await link(true);
+      await sleep(TURN_PULL_RETRY_MS + 1_000);
+      check("a sign-in that has to wait for its turn after the outage delays the result and does not lose it", state.yields.join() === "away-13 done", state);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-14");
+      const yieldNow = () => cotalToolSpecs(cfg, "smoke").find((t) => t.name === "cotal_yield")!.run(a, cfg, { status: "blocked", note: "too late" });
+      await link(false);
+      await refused(a.setStatus("idle"));
+      await yieldNow();
+      state.faults = 1;
+      await link(true);
+      const said = await yieldNow();
+      check("a yield that names no turn is refused when only a turn is left whose session turn is over",
+        said.isError === true && JSON.stringify(said).includes("ended with your session turn") && state.yields.length === 0, { said, yields: state.yields });
+      await sleep(TURN_PULL_RETRY_MS + 1_000);
+      check("a result that the manager could not record is sent again, unchanged", state.yields.join() === "away-14 done", state.yields);
+    })(),
+    (async () => {
+      const { a, state } = await seat("away-15");
+      state.pending = state.pending.map((t) => ({ ...t, deadlineAt: Date.now() + 10_000 }));
+      state.faults = 5;
+      const before = state.pulls;
+      await a.setStatus("idle");
+      await sleep(2 * TURN_PULL_RETRY_MS + 1_000);
+      check("a result that the manager never records is let go with the turn's deadline, and nothing asks on",
+        state.faults === 4 && state.pulls === before + 1 && a.activeTurnCount() === 0, { left: state.faults, pulls: state.pulls - before, held: a.activeTurnCount() });
+    })(),
+    (async () => {
+      const { a, state } = await seat("away-16");
+      state.faults = 1;
+      const said = await cotalToolSpecs(cfg, "smoke").find((t) => t.name === "cotal_yield")!.run(a, cfg, { status: "blocked", note: "no key" });
+      await sleep(TURN_PULL_RETRY_MS + 1_000);
+      check("a yield the manager did not confirm says that its result is kept and sent again, and it is",
+        said.isError === true && said.text === "Couldn't yield: not now. The result is kept, and this session sends it again by itself while the turn is open." && state.yields.join() === "away-16 blocked no key", { said, yields: state.yields });
+    })(),
+  ]);
+}
+
 // ── 4) an unseen payload is never "done" ──────────────────────────────────────────────────────
 {
   console.log("4 — an UNSURFACED turn never auto-yields");
@@ -283,6 +641,45 @@ for (const status of ["blocked", "handoff"] as const) {
   await tick();
   check("no yield went out for the unsurfaced turn", state.yields.length === 0, JSON.stringify(state.yields));
   check("the turn re-surfaces on the next frame instead", a.peekPendingTurns()?.goalIds[0] === "g4");
+
+  // An agent busy with something else is told that its run turn waits, or it goes on asking in the
+  // very turn that keeps the run's one from being shown.
+  const yieldTool = cotalToolSpecs(cfg, "smoke").find((s) => s.name === "cotal_yield")!;
+  await a.setStatus("working");
+  const waiting = 'turn "g4" is waiting for this session, which has not been shown it yet, so it cannot be yielded. It is shown once your current turn ends, if not before. Report its result then';
+  const bare = await yieldTool.run(a, cfg, { status: "done" });
+  const byId = await yieldTool.run(a, cfg, { status: "done", turn: "g4" });
+  check("a yield while the turn waits to be shown names it and says when it is shown, by id and without one",
+    bare.isError === true && bare.text === `Couldn't yield: ${waiting}` && byId.text === bare.text && state.yields.length === 0, { bare: bare.text, byId: byId.text });
+  a.commitSurfacedTurns(["g4"]);
+  check("once it is shown, the same yield is taken", (await yieldTool.run(a, cfg, { status: "done" })).isError !== true && state.yields.length === 1, state.yields);
+  state.pending = [row("g4x", "next work")];
+  await poll();
+  const both = await yieldTool.run(a, cfg, { status: "done" });
+  check("with an earlier turn settled and the next one waiting, the refusal names both",
+    both.text.includes('turn "g4" was already yielded done by this seat') && both.text.includes('turn "g4x" is waiting for this session'), both.text);
+}
+{
+  const { a, state, poll } = rig();
+  state.pending = [{ ...row("g4late", "work"), deadlineAt: Date.now() - 1 }];
+  await poll();
+  const late = await a.yieldTurn("done");
+  check("a turn past its deadline is not promised: nothing is active", late.error === "no turn is active — nothing to yield", late.error);
+  const lateById = await a.yieldTurn("done", { turn: "g4late" });
+  check("nor is it when the yield names it", lateById.ok === false && String(lateById.error).startsWith('turn "g4late" has not been surfaced') && state.yields.length === 0, lateById.error);
+}
+{
+  const { a, state, poll } = rig();
+  state.pending = [{ ...row("g4once", "work"), once: true }];
+  await poll();
+  const offered = await a.yieldTurn("done", { turn: "g4once" });
+  a.claimTurns(["g4once"]);
+  const claimed = await a.yieldTurn("done", { turn: "g4once" });
+  a.releaseTurns(["g4once"]);
+  const sealed = await a.yieldTurn("done", { turn: "g4once" });
+  check("a once task is promised only until its handoff begins, for it is never offered again",
+    String(offered.error).includes("is waiting for this session") && [claimed, sealed].every((r) => r.ok === false && String(r.error).startsWith('turn "g4once" has not been surfaced')) && state.yields.length === 0,
+    { offered: offered.error, claimed: claimed.error, sealed: sealed.error });
 }
 
 // ── 4b) a refused dispatch hands its turns back ────────────────────────────────────────────────
@@ -319,7 +716,7 @@ for (const status of ["blocked", "handoff"] as const) {
   const peek = a.peekPendingTurns()!;
   check("the surface orders oldest first", peek.goalIds[0] === "g5" && peek.goalIds[1] === "g6", peek.goalIds);
   const early = await a.yieldTurn("done", { turn: "g6" });
-  check("an explicit id yields nothing the session has not been shown yet", early.ok === false && String(early.error).includes("surfaced"), early.error);
+  check("an explicit id yields nothing the session has not been shown yet", early.ok === false && String(early.error).includes("has not been shown"), early.error);
   a.commitSurfacedTurns(peek.goalIds);
   const handoffNoTo = await a.yieldTurn("handoff");
   check("a handoff without an addressee refuses locally", handoffNoTo.ok === false && String(handoffNoTo.error).includes("addressee"), handoffNoTo.error);
@@ -387,8 +784,8 @@ for (const status of ["blocked", "handoff"] as const) {
     text.includes("the run context") && text.includes("Ship it?") && text.includes("/checkpoint:approve#0") && text.includes("escalated to you"),
     text.slice(0, 400));
   check("the schema, when the checkpoint carries one, is shown as the record wanted", text.includes("approved: boolean"), text.slice(0, 400));
-  check("the escalation answer command is the hosted form too, with no caller-chosen `--by`",
-    text.includes("cotal run answer r1 /checkpoint:approve#0 --value") && !text.includes("--by"), text.slice(0, 400));
+  check("the escalation is answered through the seat's own tools, not the command line",
+    !text.includes("cotal run answer") && text.includes('command="run-answer", self=true') && text.includes('{"runId":"r1","stepKey":"/checkpoint:approve#0","value":<json record>}'), text);
 }
 
 // ── 6c) a plain turn is never told to answer an ask ─────────────────────────────────────────
@@ -934,7 +1331,7 @@ const fakeSession = {
   })),
 };
 
-const res = await mgr.startAgent({ name: delegatedActor, agent: "smoke-delegated", events: false });
+const res = await mgr.startAgent({ name: delegatedActor, agent: "smoke-delegated", events: false, callerCapabilities: ["artifacts"] });
 
 // Part B: local Manager launch paths (startAgent local spawn at manager.ts:6305, recoverManagedSession at manager.ts:5077, resumePreservedAgent at manager.ts:6974)
 const localSpace = space + "-local";
@@ -1153,6 +1550,8 @@ process.exit(0);
         mgrDelegated.launch?.managerInstanceId === delegatedInstanceId,
       mgrDelegated ?? { status: mgrRes.status, stderr: mgrRes.stderr },
     );
+    check("N1c: the persona text of a delegated seat names the file permission the seat was granted by default",
+      JSON.stringify(parseAgentFileSource(mgrDelegated?.launch?.persona ?? "---\nname: missing\n---\n", "delegated.md").capabilities) === '["artifacts"]', mgrDelegated?.launch?.persona);
     check(
       "R3a: Manager.startAgent local spawn sets COTAL_MANAGER_INSTANCE on spec.env when the connector buildLaunch does not",
       mgrRes.status === 0 &&
@@ -1591,7 +1990,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 66;
+const EXPECTED_CELLS = 110;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

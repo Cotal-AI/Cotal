@@ -3,6 +3,8 @@ import { CONTRACT_ARTIFACT_MAX_BYTES } from "./endpoint-contract-store.js";
 export const SERVICE_ACCESS_TTL_SECONDS = 60;
 export const SERVICE_RENEWAL_TTL_SECONDS = 24 * 60 * 60;
 export const SERVICE_AUTHORITY_MAX_BYTES = 2 * 1024 * 1024;
+/** Maximum command declarations in one service endpoint proposal. */
+export const SERVICE_PROPOSAL_MAX_COMMANDS = 128;
 /** A bound on the header block of one caller-policy create or CAS, which a broker's `max_payload`
  *  counts with the body. The subject and publish line count against `max_control_line`, which is
  *  asserted separately, so this bound is conservative. */

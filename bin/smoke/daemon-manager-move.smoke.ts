@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { awaitMove, createIdleMover, singleFlight, hostsNothing, movePreflight, moveIdleManager, moveNote, MOVE_NEXT, MOVE_QUIET_MS, MOVE_REASON, MOVE_WAIT_MS, quietPeriod, readSleepers, type MoverDeps, type MoveSteps, type Occupancy } from "../daemon/manager-move.js";
+import { awaitMove, createIdleMover, singleFlight, hostsNothing, movePreflight, moveIdleManager, MOVE_NEXT, MOVE_QUIET_MS, MOVE_REASON, MOVE_WAIT_MS, quietPeriod, readSleepers, type MoverDeps, type MoveSteps, type Occupancy } from "../daemon/manager-move.js";
+import { moveNote } from "../daemon/manager-move-note.js";
 import { ManagerUnit } from "../daemon/manager-unit.js";
 import { refusedBeforeSend } from "./fixtures/move-refusals.js";
 import type { Live } from "../daemon/manager.js";
@@ -175,7 +176,7 @@ function steps(over: Partial<MoveSteps> = {}) {
 }
 
 /** The mover on a stepped clock, over a unit that answers whatever the cell says and records every call. */
-async function fixtureMover(opts: { diskFull?: boolean; launchFails?: boolean; seatsAfterPrepare?: number; refusePrepare?: boolean; mismatch?: string; exitDuring?: "preflight" | "prepare"; relaunchRunning?: boolean; relaunchTimer?: boolean; stopThrows?: boolean; heldDuringChecks?: boolean; closedDuringChecks?: boolean; holderStopping?: boolean } = {}) {
+async function fixtureMover(opts: { diskFull?: boolean; launchFails?: boolean; seatsAfterPrepare?: number; refusePrepare?: boolean; mismatch?: string; exitDuring?: "preflight" | "prepare"; turnedOffDuring?: "prepare" | "recheck"; relaunchRunning?: boolean; relaunchTimer?: boolean; stopThrows?: boolean; heldDuringChecks?: boolean; closedDuringChecks?: boolean; holderStopping?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "manager-mover-"));
   mkdirSync(join(root, ".cotal"), { recursive: true });
   const intent = join(root, "manager-host.json");
@@ -202,6 +203,15 @@ async function fixtureMover(opts: { diskFull?: boolean; launchFails?: boolean; s
       calls.push(op);
       if (live.stopping && live.starting) seenFence.whileStarting = true;
       movingAt[op] = live.moving !== undefined;
+      const step = op === "prepare" ? "prepare" : op === "inspect" && prepared ? "recheck" : undefined;
+      if (step !== undefined && step === opts.turnedOffDuring && live.child) {
+        // The removal of a space: its hosting file goes first, then the Manager is marked as stopping and stopped.
+        rmSync(intent);
+        live.stopping = true;
+        child.release();
+        live.child = undefined;
+        return undefined;
+      }
       if (op === "prepare" && opts.exitDuring === "prepare") { child.release(); live.child = undefined; return undefined; }
       if (op === "prepare") { prepared = true; return opts.refusePrepare ? { seats: 0, workflowsActive: true } : undefined; }
       if (op === "inspect") return { seats: prepared ? opts.seatsAfterPrepare ?? 0 : 0, workflowsActive: false };
@@ -280,19 +290,19 @@ async function fixtureMover(opts: { diskFull?: boolean; launchFails?: boolean; s
   try {
     await f.tick(0);
     await f.ticks(60);
-    assert.match(String(moveNote(f.live).next), /does not match this Cotal app's version/, "a blocked move says why while the Manager answers");
-    assert.doesNotMatch(String(moveNote(f.live).next), /Repair/, "a Manager that answers has nothing for Repair to act on, so the note names no action");
-    assert.match(String(moveNote(f.live).next), /checks again in 5 minutes/, "the note says it is checked again by itself");
+    assert.match(String(moveNote(f.live, f.now()).next), /does not match this Cotal app's version/, "a blocked move says why while the Manager answers");
+    assert.doesNotMatch(String(moveNote(f.live, f.now()).next), /Repair/, "a Manager that answers has nothing for Repair to act on, so the note names no action");
+    assert.match(String(moveNote(f.live, f.now()).next), /checks again in 5 minutes/, "the note says it is checked again by itself");
     f.state.occupied = true;
     await f.tick();
-    assert.equal(moveNote(f.live).next, undefined, "a Manager that took on an agent no longer says it is being checked");
+    assert.equal(moveNote(f.live, f.now()).next, undefined, "a Manager that took on an agent no longer says it is being checked");
     f.state.occupied = false;
     await f.ticks(300);
     assert.equal(f.count("prepare"), 0, "a connector mismatch never reaches the fence");
-    assert.notEqual(moveNote(f.live).next, undefined, "the next blocked attempt says why again");
+    assert.notEqual(moveNote(f.live, f.now()).next, undefined, "the next blocked attempt says why again");
     f.live.agents = { space: "demo", observedAt: "now", state: "read", agents: [{ name: "a" }] } as never;
     await f.tick();
-    assert.equal(moveNote(f.live).next, undefined, "a Manager that is no longer a candidate says nothing");
+    assert.equal(moveNote(f.live, f.now()).next, undefined, "a Manager that is no longer a candidate says nothing");
     assert.equal(f.count("stop"), 0);
     console.log("PASS the not-moved note is shown only while the Manager is a candidate that was blocked");
   } finally { f.done(); }
@@ -371,6 +381,19 @@ async function fixtureMover(opts: { diskFull?: boolean; launchFails?: boolean; s
     assert.equal(f.live.stopping, false);
     assert.equal(f.scheduled(), 1, "a Manager that exited while the fence was held is relaunched by the daemon's own schedule, once");
     console.log("PASS a Manager that exits inside the fence window is relaunched");
+  } finally { f.done(); }
+}
+for (const turnedOffDuring of ["prepare", "recheck"] as const) {
+  const f = await fixtureMover({ turnedOffDuring });
+  try {
+    await f.tick(0);
+    await f.ticks(60);
+    assert.equal(f.count("prepare"), 1);
+    assert.equal(f.live.child, undefined);
+    assert.equal(f.scheduled(), 0, `no start is scheduled for a space that was turned off during the move's ${turnedOffDuring}`);
+    assert.equal(f.live.stopping, true, "the mark of the removal stays");
+    assert.equal(f.count("launch"), 0);
+    console.log(`PASS a space that is turned off during the move's ${turnedOffDuring} stays off`);
   } finally { f.done(); }
 }
 

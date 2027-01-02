@@ -9,10 +9,11 @@ import { chmodSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeF
 import { join } from "node:path";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { ensureTransferStore, fetchTransfer, listTransfers, objectStoreStream, rejectionText, removeTransfer, transferBucket } from "@cotal-ai/core";
+import { ensureTransferStore, EpEnvelopeError, fetchTransfer, listTransfers, objectStoreStream, rejectionText, removeTransfer, transferBucket } from "@cotal-ai/core";
 
 /** A transfer whose last write is older than this is abandoned, and so is a claim. */
 const TRANSFER_IDLE_MS = 10 * 60_000;
+const READER_RETRY_MS = 30_000;
 const HEX64 = /^[0-9a-f]{64}$/;
 
 export interface TranscriptReceiveInput {
@@ -24,6 +25,7 @@ export interface TranscriptReceiveInput {
 }
 
 type TranscriptReceiveAnswer = { state: "upload" } | { state: "staged"; claim: string; fetched: boolean };
+type PendingReceive = { input: TranscriptReceiveInput; resolve: (answer: TranscriptReceiveAnswer) => void; reject: (error: unknown) => void };
 
 /** What a claim binds: the carried bytes, where they came from, and when they were staged. */
 export interface TranscriptClaim {
@@ -42,6 +44,9 @@ export class TranscriptReceiver {
    *  together: the second takes the staged hit. */
   private queue: Promise<unknown> = Promise.resolve();
   private deadline?: { at: number; timer: NodeJS.Timeout };
+  private stopped = false;
+  private readerRefusal?: { message: string; retryAt: number };
+  private recovery?: PendingReceive[];
   private readonly bucket: string;
   private readonly dir: string;
 
@@ -51,6 +56,8 @@ export class TranscriptReceiver {
     workspaceRoot: string;
     /** A connection holding this instance's transfer reader grants (design section 6). */
     withReader: <T>(fn: (nc: NatsConnection) => Promise<T>) => Promise<T>;
+    /** A remote reader can be refused while the Manager's other duties are available. */
+    remoteReader?: boolean;
     log: (line: string) => void;
   }) {
     this.bucket = transferBucket(o.space, o.instanceId);
@@ -60,6 +67,7 @@ export class TranscriptReceiver {
   /** At start: remove this instance's own leftover temporary files (managers of two spaces can share a
    *  root, and another instance's fetch may be in flight), then sweep a bucket that already exists. */
   async start(): Promise<void> {
+    this.stopped = false;
     const mine = `.${this.o.instanceId}.`;
     let names: string[] = [];
     try {
@@ -68,44 +76,110 @@ export class TranscriptReceiver {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     }
     for (const name of names) if (name.includes(mine) && name.endsWith(".part")) rmSync(join(this.dir, name), { force: true });
-    await this.serial(() => this.o.withReader(async (nc) => {
-      const jsm = await jetstreamManager(nc);
-      try {
-        await jsm.streams.info(objectStoreStream(this.bucket));
-      } catch (e) {
-        if ((e as { code?: unknown }).code === 10059) return; // stream not found: nothing was ever carried here
-        throw e;
-      }
-      await this.sweep(nc);
-    }));
+    let connected = false;
+    try {
+      await this.serial(() => this.o.withReader(async (nc) => {
+        connected = true;
+        const jsm = await jetstreamManager(nc);
+        try {
+          await jsm.streams.info(objectStoreStream(this.bucket));
+        } catch (e) {
+          if ((e as { code?: unknown }).code === 10059) return; // stream not found: nothing was ever carried here
+          throw e;
+        }
+        await this.sweep(nc);
+      }));
+    } catch (error) {
+      if (!this.o.remoteReader || connected) throw error;
+      this.readerRefusal = this.readerUnavailable(error);
+      this.o.log(this.readerRefusal.message);
+    }
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.deadline) clearTimeout(this.deadline.timer);
     this.deadline = undefined;
   }
 
   receive(input: TranscriptReceiveInput): Promise<TranscriptReceiveAnswer> {
     if (!HEX64.test(input.sha256)) throw new Error("sha256: expected 64 lowercase hex characters");
-    return this.serial(() => this.o.withReader(async (nc) => {
-      await ensureTransferStore(nc, this.o.space, this.o.instanceId);
-      await this.sweep(nc);
-      const staged = this.stagedSize(input.sha256);
-      if (staged !== undefined && staged.size === input.size)
-        return { state: "staged", claim: this.issue(input, staged.mtime), fetched: false };
-      const got = await fetchTransfer(nc, this.bucket, input.sha256);
-      if (got.state === "fetched") {
-        this.stage(input.sha256, got.bytes);
-        await removeTransfer(nc, this.bucket, input.sha256);
-        return { state: "staged", claim: this.issue(input, new Date()), fetched: true };
+    if (this.recovery || this.readerRefusal) return this.retryReader(input);
+    return this.serial(async () => this.readerRefusal === undefined
+      ? this.openReader(nc => this.receiveOn(nc, input))
+      : undefined).then(answer => answer ?? this.retryReader(input));
+  }
+
+  private readerUnavailable(error: unknown) {
+    const reason = rejectionText(error).replace(/\s+/g, " ").trim();
+    return { message: `Moving sessions between computers is unavailable: ${reason}`, retryAt: performance.now() + READER_RETRY_MS };
+  }
+
+  private async openReader<T>(run: (nc: NatsConnection) => Promise<T>): Promise<T> {
+    let connected = false;
+    try {
+      return await this.o.withReader(nc => {
+        connected = true;
+        this.readerRefusal = undefined;
+        return run(nc);
+      });
+    } catch (error) {
+      if (!this.o.remoteReader || connected) throw error;
+      this.readerRefusal = this.readerUnavailable(error);
+      throw new EpEnvelopeError("unavailable", this.readerRefusal.message, undefined, "not-executed");
+    }
+  }
+
+  private retryReader(input: TranscriptReceiveInput): Promise<TranscriptReceiveAnswer> {
+    const active = this.recovery;
+    if (active) return new Promise((resolve, reject) => active.push({ input, resolve, reject }));
+    const refusal = this.readerRefusal;
+    if (refusal === undefined) return this.receive(input);
+    if (performance.now() < refusal.retryAt)
+      throw new EpEnvelopeError("unavailable", refusal.message, undefined, "not-executed");
+    const pending: PendingReceive[] = [];
+    this.recovery = pending;
+    // Share the recovering connection, but keep each receive in order and return its own result.
+    void this.serial(() => this.openReader(async nc => {
+      await this.prepareReceive(nc);
+      this.recovery = undefined;
+      for (const receive of pending) {
+        try { receive.resolve(await this.receiveTransfer(nc, receive.input)); }
+        catch (error) { receive.reject(error); }
       }
-      if (got.state === "invalid") {
-        this.o.log(`transcript-receive: removed sha256:${input.sha256} from ${this.bucket}: ${got.reason}`);
-        await removeTransfer(nc, this.bucket, input.sha256);
-      }
-      this.arm(Date.now() + TRANSFER_IDLE_MS);
-      return { state: "upload" };
-    }));
+    })).catch(error => {
+      if (this.recovery === pending) this.recovery = undefined;
+      for (const receive of pending) receive.reject(error);
+    });
+    return new Promise((resolve, reject) => pending.push({ input, resolve, reject }));
+  }
+
+  private async prepareReceive(nc: NatsConnection): Promise<void> {
+    await ensureTransferStore(nc, this.o.space, this.o.instanceId);
+    await this.sweep(nc);
+  }
+
+  private async receiveOn(nc: NatsConnection, input: TranscriptReceiveInput): Promise<TranscriptReceiveAnswer> {
+    await this.prepareReceive(nc);
+    return this.receiveTransfer(nc, input);
+  }
+
+  private async receiveTransfer(nc: NatsConnection, input: TranscriptReceiveInput): Promise<TranscriptReceiveAnswer> {
+    const staged = this.stagedSize(input.sha256);
+    if (staged !== undefined && staged.size === input.size)
+      return { state: "staged", claim: this.issue(input, staged.mtime), fetched: false };
+    const got = await fetchTransfer(nc, this.bucket, input.sha256);
+    if (got.state === "fetched") {
+      this.stage(input.sha256, got.bytes);
+      await removeTransfer(nc, this.bucket, input.sha256);
+      return { state: "staged", claim: this.issue(input, new Date()), fetched: true };
+    }
+    if (got.state === "invalid") {
+      this.o.log(`transcript-receive: removed sha256:${input.sha256} from ${this.bucket}: ${got.reason}`);
+      await removeTransfer(nc, this.bucket, input.sha256);
+    }
+    this.arm(Date.now() + TRANSFER_IDLE_MS);
+    return { state: "upload" };
   }
 
   /** Look a claim up without spending it, so a launch can be refused before the claim is consumed.
@@ -179,15 +253,27 @@ export class TranscriptReceiver {
   }
 
   private arm(at: number): void {
+    if (this.stopped) return;
     if (this.deadline && this.deadline.at <= at) return;
     if (this.deadline) clearTimeout(this.deadline.timer);
     const timer = setTimeout(() => {
       this.deadline = undefined;
-      this.serial(() => this.o.withReader((nc) => this.sweep(nc)))
-        .catch((e) => this.o.log(`transcript-receive: sweep of ${this.bucket} failed: ${rejectionText(e)}`));
+      void this.serial(() => this.sweepWhenAvailable());
     }, Math.max(0, at - Date.now()));
     timer.unref();
     this.deadline = { at, timer };
+  }
+
+  private async sweepWhenAvailable(): Promise<void> {
+    if (this.stopped) return;
+    const remaining = (this.readerRefusal?.retryAt ?? 0) - performance.now();
+    if (remaining > 0) { this.arm(Date.now() + Math.ceil(remaining)); return; }
+    try { await this.openReader(nc => this.sweep(nc)); }
+    catch (error) {
+      if (this.stopped) return;
+      if (this.readerRefusal) this.arm(Date.now() + READER_RETRY_MS);
+      this.o.log(`transcript-receive: sweep of ${this.bucket} failed: ${rejectionText(error)}`);
+    }
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {

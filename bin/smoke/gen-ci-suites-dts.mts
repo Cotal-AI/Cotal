@@ -9,10 +9,6 @@ export const DECLARATIONS = [
     declaration: fileURLToPath(new URL("./ci-suites.d.mts", import.meta.url)),
   },
   {
-    module: fileURLToPath(new URL("./shard-stability.mjs", import.meta.url)),
-    declaration: fileURLToPath(new URL("./shard-stability.d.mts", import.meta.url)),
-  },
-  {
     module: fileURLToPath(new URL("../../scripts/live-job-conclusion.mjs", import.meta.url)),
     declaration: fileURLToPath(new URL("../../scripts/live-job-conclusion.d.mts", import.meta.url)),
   },

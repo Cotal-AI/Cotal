@@ -74,11 +74,21 @@ export class StreamedParts {
     return events;
   }
 
+  /** END for every part still open, without changing state before the terminal is committed. */
+  pendingEnds(timestamp: number): AguiEvent[] {
+    return [...this.open].map(([key, s]) => end(s.kind, key, timestamp));
+  }
+
   /** END for every part still open, as a saved message whose record names none of them leaves. */
   endAll(timestamp: number): AguiEvent[] {
-    const events = [...this.open].map(([key, s]) => end(s.kind, key, timestamp));
+    const events = this.pendingEnds(timestamp);
+    this.rememberClosed();
+    return events;
+  }
+
+  /** Remember every part as closed after its terminal was committed elsewhere. */
+  rememberClosed(): void {
     for (const key of this.open.keys()) this.closed.add(key);
     this.open.clear();
-    return events;
   }
 }

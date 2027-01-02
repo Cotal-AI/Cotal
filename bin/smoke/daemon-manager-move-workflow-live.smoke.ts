@@ -180,7 +180,7 @@ try {
       release: (reason: string) => { pause.pause(reason); effectHost.gateEffects(false); },
       releaseForHandover: (reason: string, attemptId: string) => {
         if (!effectHost.releaseForHandover(reason, attemptId)) return false;
-        pause.pause(reason);
+        pause.handOver(reason);
         return true;
       },
       handoverArmedAttempt: () => effectHost.handoverArmedAttempt(),

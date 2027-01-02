@@ -151,7 +151,9 @@ async function controllerAdmission(broker: HostedAuthFixture, account: HostedAut
 }
 
 // Auth sources that reach the private tag files and do not carry their prefix. They are private too: only a private source may import one.
-const privateNames = ["cut-fence-reads"];
+const privateNames = ["access-rule-policy", "cut-agent-authority", "cut-fence-reads", "cut-standing", "local-policy-command", "local-policy-service", "local-policy-socket",
+  "local-policy-witness", "policy-change-document", "policy-document-bounds", "policy-document-lines", "policy-document-pieces", "policy-enforcement-io", "policy-head-room", "policy-head-write",
+  "policy-input-document", "policy-lifecycle-run", "policy-read-steps", "policy-reads", "policy-records", "policy-root-reading", "policy-store-broker"];
 const privatePath = new RegExp(`(?:^|/)(?:_?channel-tag-[^/]+|(?:${privateNames.join("|")})(?:\\.[^/]+)?)$`);
 
 type Loads = { literals: string[]; computed: string[] };
@@ -213,20 +215,47 @@ export function privateReaches(files: readonly string[], read: (file: string) =>
   return { scanned, reaches };
 }
 
+// The one service that may load a private file. It does so only when its host was given a local policy, which no shipped code does.
+const switchedLoad = { file: "implementations/auth/src/service-host.ts", target: "./local-policy-service.js" };
+
+function assertSwitchedLoad(text: string) {
+  const { file, target } = switchedLoad, source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  assert.deepEqual(loads(text).literals.filter(name => name === target), [target], "the host loads the private service in one place, at run time");
+  assert.match(text, /\n  if \(o\.localPolicy !== undefined\) \{(?:(?!\n  \})[\s\S])*? = await import\("\.\/local-policy-service\.js"\);/, "the load is behind the host's local policy option");
+  const named = source.statements.filter(node => (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier?.getText(source) === `"${target}"`);
+  assert.deepEqual(named.map(node => node.getText(source)), [`import type { startLocalPolicyService } from "${target}";`], "the host's only static line for that file is a type import");
+}
+
+const typeLine = 'import type { startLocalPolicyService } from "./local-policy-service.js";\n';
+const loadLine = 'const { startLocalPolicyService } = await import("./local-policy-service.js");\n';
+const optionBlock = `async function open(o) {\n  if (o.localPolicy !== undefined) {\n    ${loadLine}  }\n}\n`;
+const refusedHosts = [
+  ["the host's only static line for that file is a type import", 'import { startLocalPolicyService } from "./local-policy-service.js";\n' + optionBlock],
+  ["the load is behind the host's local policy option", `${typeLine}async function open(o) {\n  ${loadLine}}\n`],
+  ["the host loads the private service in one place, at run time", `${typeLine}${optionBlock}async function again() {\n  ${loadLine}}\n`],
+] as const;
+
+function assertSwitchedLoadSamples() {
+  assertSwitchedLoad(typeLine + optionBlock);
+  for (const [message, text] of refusedHosts) assert.throws(() => assertSwitchedLoad(text), (error: Error) => error.message.startsWith(message));
+}
+
 function composition() {
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   const tracked = (...patterns: string[]) => execFileSync("git", ["--no-pager", "ls-files", "-co", "--exclude-standard", "-z", "--", ...patterns],
     { cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
   const manifests = Object.fromEntries(tracked("package.json", "**/package.json").map(file => [file, JSON.parse(readFileSync(join(root, file), "utf8")) as unknown]));
   const auth = manifests["implementations/auth/package.json"] as { exports: Record<string, unknown> };
-  assert.deepEqual(Object.keys(auth.exports).sort(), [".", "./agent-bearer", "./provider"]);
+  assert.deepEqual(Object.keys(auth.exports).sort(), [".", "./agent-bearer", "./provider", "./service-adapter"]);
   const files = tracked("*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs");
   assert(files.length > 1000, "the scan sees the repository");
   assert.deepEqual(privateNames.filter(name => !files.includes(`implementations/auth/src/${name}.ts`)), [], "every private name is a source of the auth package");
   const found = privateReaches(files, file => readFileSync(join(root, file), "utf8"), manifests);
   assert(found.scanned > 1000, "the scan reads the repository sources");
   assert(Object.keys(manifests).length > 30, "the scan reads every package manifest");
-  assert.deepEqual(found.reaches, [], "no service or package manifest reaches the private tag composition");
+  assert.deepEqual(found.reaches, [`${switchedLoad.file} -> ${switchedLoad.target}`], "no other service and no package manifest reaches the private tag composition");
+  assertSwitchedLoad(readFileSync(join(root, switchedLoad.file), "utf8"));
+  assertSwitchedLoadSamples();
   assertSamples();
 }
 
@@ -247,6 +276,9 @@ const refused: Record<string, string> = {
   "implementations/manager/src/created.ts": 'import { createRequire } from "node:module"; export const x = createRequire(import.meta.url)("../../auth/src/channel-tag-policy.js");',
   "implementations/auth/src/channel-tag-loads.ts": "export const load = (name: string) => import(name);",
   "implementations/auth/src/provider.ts": 'export * from "./cut-fence-reads.js";',
+  "implementations/auth/src/agent-bearer.ts": 'export { policyLifecycle } from "./policy-lifecycle-run.js";',
+  "implementations/auth/src/service.ts": 'import { widestPolicyHead } from "./policy-head-room.js"; export const size = widestPolicyHead;',
+  "implementations/auth/src/commands.ts": 'import { localReadRuleCommand } from "./local-policy-command.js"; export const commands = [localReadRuleCommand];',
 };
 const passing: Record<string, string> = {
   "implementations/auth/src/clean.ts": 'import { x } from "./store.js"; export const y = x; export const z = import("./store.js");',
@@ -256,6 +288,8 @@ const passing: Record<string, string> = {
   "implementations/auth/src/channel-tag-own.ts": 'export * from "./channel-tag-policy.js";',
   "implementations/auth/src/channel-tag-own-load.ts": 'export const load = () => import("./channel-tag-policy.js");',
   "implementations/auth/src/cut-fence-reads.ts": 'import { x } from "./channel-tag-policy.js"; export const y = x;',
+  "implementations/auth/src/policy-lifecycle-run.ts": 'import type { X } from "./policy-change-document.js"; export type Y = X;',
+  "implementations/auth/src/policy-head-room.ts": 'import { policyOf } from "./channel-tag-policy-head.js"; import type { RegistrationHead } from "./channel-tag-store.js";',
   "implementations/auth/smoke/own.smoke.ts": 'import "../src/channel-tag-policy.js"; import "./_channel-tag-join.js";',
 };
 
@@ -264,7 +298,7 @@ function assertSamples() {
     "./provider": { types: "./dist/provider.d.ts", import: "./dist/channel-tag-policy.js" } } },
   "implementations/manager/package.json": { bin: { x: "../auth/dist/channel-tag-entry.js" } },
   "implementations/web/package.json": { main: "./dist/index.js", scripts: { smoke: "tsx smoke/_channel-tag-join.ts" } } };
-  assert.deepEqual(privateReaches(Object.keys(refused), file => refused[file]!, manifests), { scanned: 15, reaches: [
+  assert.deepEqual(privateReaches(Object.keys(refused), file => refused[file]!, manifests), { scanned: 18, reaches: [
     "implementations/auth/src/dynamic.ts -> ./x/channel-tag-policy.js",
     "implementations/auth/src/index.ts -> ./channel-tag-save-records.js",
     "implementations/manager/src/legacy.cjs -> ./channel-tag-entry",
@@ -281,6 +315,9 @@ function assertSamples() {
     "implementations/manager/src/created.ts -> ../../auth/src/channel-tag-policy.js",
     "implementations/auth/src/channel-tag-loads.ts -> non-literal load",
     "implementations/auth/src/provider.ts -> ./cut-fence-reads.js",
+    "implementations/auth/src/agent-bearer.ts -> ./policy-lifecycle-run.js",
+    "implementations/auth/src/service.ts -> ./policy-head-room.js",
+    "implementations/auth/src/commands.ts -> ./local-policy-command.js",
     "implementations/auth/package.json -> ./dist/channel-tag-policy.js",
     "implementations/manager/package.json -> ../auth/dist/channel-tag-entry.js",
   ] });
@@ -311,6 +348,6 @@ export const savedEffectCells = [
   ["Saved held-only coverage retains the exact accepted block and zero charge", heldOnly],
   ["Saved cross-owner support records independently trusted and eligible writers (OWNER CHOICE 4)", crossOwner],
   ["Saved controller admission preserves inherited forbids (OWNER CHOICE 6)", controllerAdmission],
-  ["J17 a text scan of the tracked sources and manifests finds no static import, re-export, named load or manifest target reaching the private tag files; loads assembled at run time outside the auth package are not seen", async () => composition()],
+  ["J17 a text scan of the tracked sources and manifests finds no static import, re-export, named load or manifest target reaching the private tag files, except the auth host's switched-off load of the local policy service; loads assembled at run time outside the auth package are not seen", async () => composition()],
   ...notFlaggedCells,
 ] as const;

@@ -15,8 +15,8 @@ import type { MsgHdrs } from "@nats-io/transport-node";
 import { encodeAccount, encodeActivation, encodeUser, fmtCreds, type Account, type Activation, type Import } from "@nats-io/jwt";
 import { createAccount, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { epServeSubscribeRows } from "./endpoint-grants.js";
-import { EP_RAIL_V1, endpointToken } from "./endpoint-subjects.js";
-import { isAccountNkey, type Identity } from "./identity.js";
+import { assertCommandToken, epClassQueueGroup, EP_RAIL_V1, endpointToken } from "./endpoint-subjects.js";
+import { isAccountNkey, isUserNkey, type Identity } from "./identity.js";
 import { decodeNatsJwt, nativeNkeySigner } from "./nkey-signer.js";
 import { STANDING_RENEWABLE_TTL_SEC, type BrokerAuth, type SpaceAccountAuth } from "./provision-jwt.js";
 import { PRINCIPAL_TAG_PREFIX, principalFromName, principalFromTags, spacePrefix, token } from "./subjects.js";
@@ -28,7 +28,11 @@ export const REQUEST_INFO_HEADER = "Nats-Request-Info";
  *  user, the serving process's request reader. */
 export interface RequestAccountAuth extends SpaceAccountAuth {
   endpoints: string[];
+  /** Class-only imports alongside the ordinary endpoint imports. */
+  classCommands?: RequestClassCommand[];
 }
+
+export type RequestClassCommand = { endpoint: string; command: string };
 
 interface AccountClaims { sub?: string; iss?: string; iat?: number; name?: string; nats?: Partial<Account> }
 
@@ -36,6 +40,12 @@ interface AccountClaims { sub?: string; iss?: string; iat?: number; name?: strin
  *  subject matches, because `reply` stands where the mode does. */
 export function requestAccountSubjects(space: string, endpoint: string): string[] {
   return ["ep", `ep.${EP_RAIL_V1}`].flatMap((rail) => ["one", "all", "inst"].map((mode) => `${spacePrefix(space)}.${rail}.${mode}.${endpointToken(endpoint)}.>`));
+}
+
+/** A dedicated class ingress has fixed arity and does not import any native endpoint route. */
+export function requestClassCommandSubjects(space: string, { endpoint, command }: RequestClassCommand): string[] {
+  const head = `one.${endpointToken(endpoint)}.${assertCommandToken(command)}`;
+  return [`${spacePrefix(space)}.ep.${head}.*.*.*.*`, `${spacePrefix(space)}.ep.${EP_RAIL_V1}.${head}.*.*.*.*.*`];
 }
 
 const operatorSigner = (broker: Pick<BrokerAuth, "operator">, who: string) => {
@@ -53,11 +63,18 @@ const REQUEST_ACCOUNT_LIMITS = {
 const RESPONSE_THRESHOLD_NS = 1_000_000_000;
 
 /** The account's claim: private service exports of the request subjects, and no JetStream, leaf node or import. */
-const requestAccountClaim = (space: string, endpoints: readonly string[], signingPub: string): Partial<Account> => ({
+const requestAccountClaim = (space: string, endpoints: readonly string[], signingPub: string, classCommands: readonly RequestClassCommand[] = []): Partial<Account> => ({
   signing_keys: [signingPub],
   limits: { ...REQUEST_ACCOUNT_LIMITS } as Account["limits"],
-  exports: endpoints.flatMap((endpoint) => requestAccountSubjects(space, endpoint)).map((subject) => ({ name: subject, subject, type: "service" as const, token_req: true, response_threshold: RESPONSE_THRESHOLD_NS })),
+  exports: requestSubjects(space, endpoints, classCommands).map((subject) => ({ name: subject, subject, type: "service" as const, token_req: true, response_threshold: RESPONSE_THRESHOLD_NS })),
 });
+
+function requestSubjects(space: string, endpoints: readonly string[], classCommands: readonly RequestClassCommand[]): string[] {
+  if (classCommands.some(entry => endpoints.some(endpoint => endpointToken(endpoint) === endpointToken(entry.endpoint))))
+    throw new Error("a dedicated class command cannot share a broad request import for its endpoint");
+  return [...new Set([...endpoints.flatMap(endpoint => requestAccountSubjects(space, endpoint)),
+    ...classCommands.flatMap(command => requestClassCommandSubjects(space, command))])];
+}
 
 /** Make the request account of `space` for `endpoints`, signed by the broker's operator. */
 export async function createRequestAccount(broker: Pick<BrokerAuth, "operator">, space: string, endpoints: readonly string[]): Promise<RequestAccountAuth> {
@@ -72,6 +89,35 @@ export async function createRequestAccount(broker: Pick<BrokerAuth, "operator">,
   };
 }
 
+/** Add dedicated subjects to the account that already takes this space's request imports. */
+export async function addRequestAccountClassCommands(broker: Pick<BrokerAuth, "operator">, auth: RequestAccountAuth, commands: readonly RequestClassCommand[]): Promise<RequestAccountAuth> {
+  const classCommands = [...(auth.classCommands ?? [])];
+  for (const command of commands) {
+    if (!classCommands.some(entry => entry.endpoint === command.endpoint && entry.command === command.command)) classCommands.push({ ...command });
+  }
+  if (classCommands.length === (auth.classCommands?.length ?? 0)) return auth;
+  const signer = operatorSigner(broker, "addRequestAccountClassCommands");
+  const claim = decodeNatsJwt<AccountClaims>(auth.account.jwt);
+  if (claim.iss !== signer.getPublicKey() || claim.sub !== auth.account.pub || !claim.nats)
+    throw new Error("cannot add dedicated class commands to an account not signed by the broker operator");
+  const { exports } = requestAccountClaim(auth.space, auth.endpoints, auth.account.signingPub, classCommands);
+  const jwt = await encodeAccount(claim.name ?? `REQ_${token(auth.space)}`, fromPublic(auth.account.pub), { ...claim.nats, exports }, { signer });
+  return { ...auth, classCommands, account: { ...auth.account, jwt } };
+}
+
+/** Add a request service to the existing account without changing its signing identity. */
+export async function addRequestAccountEndpoint(broker: Pick<BrokerAuth, "operator">, auth: RequestAccountAuth, endpoint: string): Promise<RequestAccountAuth> {
+  if (auth.endpoints.includes(endpoint)) return auth;
+  const signer = operatorSigner(broker, "addRequestAccountEndpoint");
+  const claim = decodeNatsJwt<AccountClaims>(auth.account.jwt);
+  if (claim.iss !== signer.getPublicKey() || claim.sub !== auth.account.pub || !claim.nats)
+    throw new Error("cannot add a request service to an account not signed by the broker operator");
+  const endpoints = [...auth.endpoints, endpoint];
+  const exports = requestAccountClaim(auth.space, endpoints, auth.account.signingPub, auth.classCommands).exports;
+  const jwt = await encodeAccount(claim.name ?? `REQ_${token(auth.space)}`, fromPublic(auth.account.pub), { ...claim.nats, exports }, { signer });
+  return { ...auth, endpoints, account: { ...auth.account, jwt } };
+}
+
 /** The request account with its claim signed again, so that no reader minted at or before `at` (Unix seconds)
  *  connects or stays connected. A reader minted after this has to carry a later issue second. */
 export async function retireRequestReaders(broker: Pick<BrokerAuth, "operator">, auth: RequestAccountAuth, at: number): Promise<RequestAccountAuth> {
@@ -81,11 +127,23 @@ export async function retireRequestReaders(broker: Pick<BrokerAuth, "operator">,
   if (claims.iss !== signer.getPublicKey() || claims.sub !== auth.account.pub)
     throw new Error("retireRequestReaders: the request account was not signed by this broker's operator - refusing to re-sign it");
   const jwt = await encodeAccount(claims.name ?? `REQ_${token(auth.space)}`, fromPublic(auth.account.pub),
-    { ...requestAccountClaim(auth.space, auth.endpoints, auth.account.signingPub), revocations: { "*": at } }, { signer });
+    { ...requestAccountClaim(auth.space, auth.endpoints, auth.account.signingPub, auth.classCommands), revocations: { "*": at } }, { signer });
   return { ...auth, account: { ...auth.account, jwt } };
 }
 
-const wantedSubjects = (auth: RequestAccountAuth): string[] => auth.endpoints.flatMap((endpoint) => requestAccountSubjects(auth.space, endpoint));
+/** End one endpoint's old request reader without revoking readers belonging to other services. */
+export async function retireRequestReader(broker: Pick<BrokerAuth, "operator">, auth: RequestAccountAuth, readerId: string, at: number): Promise<RequestAccountAuth> {
+  if (!isUserNkey(readerId) || !Number.isSafeInteger(at) || at <= 0) throw new Error("request reader retirement needs a user key and a positive issue second");
+  const signer = operatorSigner(broker, "retireRequestReader");
+  const claim = decodeNatsJwt<AccountClaims>(auth.account.jwt);
+  if (claim.iss !== signer.getPublicKey() || claim.sub !== auth.account.pub || !claim.nats)
+    throw new Error("cannot revoke a request reader in an account not signed by the broker operator");
+  const revocations = { ...claim.nats.revocations, [readerId]: Math.max(at, claim.nats.revocations?.[readerId] ?? 0) };
+  const jwt = await encodeAccount(claim.name ?? `REQ_${token(auth.space)}`, fromPublic(auth.account.pub), { ...claim.nats, revocations }, { signer });
+  return { ...auth, account: { ...auth.account, jwt } };
+}
+
+const wantedSubjects = (auth: RequestAccountAuth): string[] => requestSubjects(auth.space, auth.endpoints, auth.classCommands ?? []);
 
 /** What differs between the data account's service imports and the ones `auth` needs, or `undefined` when
  *  they are these and no other. A second service import in the data account is a fault: the broker keeps the
@@ -133,16 +191,23 @@ export async function importRequestAccount(broker: Pick<BrokerAuth, "operator">,
 }
 
 /** The commands of one endpoint instance that a request reader takes. */
-export interface RequestReader { endpoint: string; instanceId: string; commands: readonly string[] }
+export interface RequestReader { endpoint: string; instanceId: string; commands: readonly string[]; classOnly?: true }
 
 /** The subscriptions a request reader holds: the ones a serve credential has in the data account. */
-export const requestReaderRows = (space: string, reader: RequestReader): string[] =>
-  [...reader.commands, "describe"].flatMap((command) => epServeSubscribeRows(space, reader.endpoint, reader.instanceId, command));
+export const requestReaderRows = (space: string, reader: RequestReader): string[] => reader.classOnly
+  ? reader.commands.flatMap(command => requestClassCommandSubjects(space, { endpoint: reader.endpoint, command })
+    .map(subject => `${subject} ${epClassQueueGroup(reader.endpoint)}`))
+  : [...reader.commands, "describe"].flatMap((command) => epServeSubscribeRows(space, reader.endpoint, reader.instanceId, command));
 
 /** Mint the request account's one kind of user: it reads the requests of one endpoint instance and
  *  publishes nothing. */
 export async function mintRequestReaderCreds(auth: RequestAccountAuth, reader: RequestReader, identity: Identity, expiresInSeconds = STANDING_RENEWABLE_TTL_SEC): Promise<string> {
-  if (!auth.endpoints.includes(reader.endpoint)) throw new Error(`mintRequestReaderCreds: the request account of "${auth.space}" does not take requests for ${reader.endpoint}`);
+  if (reader.classOnly) {
+    const explicitlyExported = (command: string) => auth.classCommands?.some(entry => entry.endpoint === reader.endpoint && entry.command === command);
+    if (!reader.commands.length || reader.commands.some(command => !command.startsWith("live-") ||
+        (!auth.endpoints.includes(reader.endpoint) && !explicitlyExported(command))))
+      throw new Error("mintRequestReaderCreds: the request account does not take these class commands");
+  } else if (!auth.endpoints.includes(reader.endpoint)) throw new Error(`mintRequestReaderCreds: the request account of "${auth.space}" does not take requests for ${reader.endpoint}`);
   if (!Number.isSafeInteger(expiresInSeconds) || expiresInSeconds <= 0) throw new Error("mintRequestReaderCreds: expiresInSeconds must be a positive integer");
   const user = fromSeed(new TextEncoder().encode(identity.seed));
   const jwt = await encodeUser("request-reader", fromPublic(identity.id), fromPublic(auth.account.pub),
@@ -154,6 +219,9 @@ export async function mintRequestReaderCreds(auth: RequestAccountAuth, reader: R
 /** The publisher the broker states, or why the message states none that may be served. */
 export type StatedPublisher = { principal: string } | { refused: string };
 
+/** Broker-stated coordinates. The broker supplies a server name here, not its public server ID. */
+export type StatedPublisherConnection = { principal: string; serverName: string; cid: number };
+
 /** Read who published a message that came over the import from the data account `dataAccount`.
  *
  *  Only a client connection of that account that published the message itself counts. A message the server
@@ -162,6 +230,21 @@ export type StatedPublisher = { principal: string } | { refused: string };
  *  credential it minted, or the user name of one the sign-in service issued, which the broker shows without
  *  tags. Two that disagree are refused. */
 export function statedPublisher(headers: MsgHdrs | undefined, dataAccount: string): StatedPublisher {
+  const info = requestInfo(headers, dataAccount);
+  return "refused" in info ? info : { principal: info.principal };
+}
+
+/** Read the coordinates only after proving the publisher on an attributed request-account rail. */
+export function statedPublisherConnection(headers: MsgHdrs | undefined, dataAccount: string): StatedPublisherConnection | undefined {
+  const info = requestInfo(headers, dataAccount);
+  if ("refused" in info) return undefined;
+  const { server, id } = info.fields;
+  if (typeof server !== "string" || server.length === 0 || typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)
+    return undefined;
+  return { principal: info.principal, serverName: server, cid: id };
+}
+
+function requestInfo(headers: MsgHdrs | undefined, dataAccount: string): { principal: string; fields: Record<string, unknown> } | { refused: string } {
   const names = [...(headers?.keys() ?? [])].filter((name) => name.toLowerCase() === REQUEST_INFO_HEADER.toLowerCase());
   const values = names.length === 1 && names[0] === REQUEST_INFO_HEADER ? headers!.values(REQUEST_INFO_HEADER) : [];
   if (values.length !== 1) return { refused: "the broker states no publisher" };
@@ -181,7 +264,7 @@ export function statedPublisher(headers: MsgHdrs | undefined, dataAccount: strin
   if (tagged.length > 1 || (tagged.length === 1 && byTag === null) || (byTag !== null && byName !== null && byTag !== byName))
     return { refused: "the publisher's principal is not clear" };
   const principal = byTag ?? byName;
-  return principal === null ? { refused: "the publisher is no principal of the space" } : { principal };
+  return principal === null ? { refused: "the publisher is no principal of the space" } : { principal, fields: info };
 }
 
 /** Why a broker of this version cannot state a request's publisher, or `undefined` when it can. Before 2.12.6

@@ -8,10 +8,10 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import { JetStreamApiCodes, JetStreamApiError, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { DEFAULT_SERVER } from "./endpoint.js";
-import { CHANNEL_DEFAULTS_KEY, channelBucket, chatStream, isPrincipalOwnerToken, parseSubject, mintLifecycleUid, isPresenceRow } from "./subjects.js";
+import { CHANNEL_DEFAULTS_KEY, channelBucket, chatStream, isPrincipalOwnerToken, isTransferStream, parseSubject, mintLifecycleUid, isPresenceRow } from "./subjects.js";
 import { decodeChannelEntry } from "./channels.js";
 import { isEventChannel } from "./event-channel.js";
-import { isOptionalSpaceDeletionStream, spaceDeletionStreams } from "./space-deletion-targets.js";
+import { isOptionalSpaceDeletionStream, purgeTransferStreams, spaceDeletionStreams } from "./space-deletion-targets.js";
 import { newIdentity } from "./identity.js";
 import { mintCreds, type SpaceAuth } from "./provision.js";
 import { lastKvEntries } from "./kv-scan.js";
@@ -168,10 +168,25 @@ export async function deleteSpace(opts: { servers?: string; creds?: string; tls?
     // under this account and filtered to this space, never inferred from a prefix alone.
     const streams = spaceDeletionStreams(opts.space, await listOptionalDeletionStreams(nc, opts.space));
     const survived: string[] = [];
-    for (const s of streams)
-      await jsm.streams.delete(s).catch((e: unknown) => {
+    const remove = async (s: string) => {
+      try {
+        if (!await jsm.streams.delete(s)) throw new Error("stream deletion was not acknowledged");
+      } catch (e) {
         if (!(e instanceof JetStreamApiError && e.code === JetStreamApiCodes.StreamNotFound)) survived.push(`${s} (${(e as Error).message})`);
-      });
+      }
+    };
+    const transfers: string[] = [];
+    for (const s of streams) {
+      if (isTransferStream(opts.space, s)) transfers.push(s);
+      else await remove(s);
+    }
+    if (survived.length) survived.push(...transfers.map(s => `${s} (transfer stores are removed after the other space streams)`));
+    else {
+      await purgeTransferStreams(jsm, transfers);
+      for (const s of transfers) await remove(s);
+    }
     if (survived.length) throw new Error(`deleteSpace: ${opts.space} kept ${survived.length} of ${streams.length} streams: ${survived.join(", ")}`);
+    const remaining = await listOptionalDeletionStreams(nc, opts.space);
+    if (remaining.length) throw new Error(`deleteSpace: ${opts.space} still has optional streams: ${remaining.join(", ")}`);
   });
 }

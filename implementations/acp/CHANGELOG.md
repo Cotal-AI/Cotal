@@ -1,5 +1,149 @@
 # @cotal-ai/acp
 
+## 0.255.1
+
+No changes in this release.
+
+## 0.255.0
+
+No changes in this release.
+
+## 0.254.0
+
+### Patch Changes
+
+- 9615fe2: The npm packages no longer contain source maps. They pointed at source files that the packages don't include, and nothing read them. An installed release takes about 27 MB less disk space, and an update downloads less.
+
+## 0.253.0
+
+No changes in this release.
+
+## 0.252.0
+
+No changes in this release.
+
+## 0.251.0
+
+No changes in this release.
+
+## 0.250.2
+
+No changes in this release.
+
+## 0.250.1
+
+No changes in this release.
+
+## 0.250.0
+
+No changes in this release.
+
+## 0.249.2
+
+No changes in this release.
+
+## 0.249.1
+
+No changes in this release.
+
+## 0.249.0
+
+No changes in this release.
+
+## 0.248.0
+
+No changes in this release.
+
+## 0.247.0
+
+No changes in this release.
+
+## 0.246.0
+
+No changes in this release.
+
+## 0.245.0
+
+No changes in this release.
+
+## 0.244.0
+
+No changes in this release.
+
+## 0.243.1
+
+No changes in this release.
+
+## 0.243.0
+
+No changes in this release.
+
+## 0.242.0
+
+No changes in this release.
+
+## 0.241.0
+
+No changes in this release.
+
+## 0.240.0
+
+No changes in this release.
+
+## 0.239.1
+
+No changes in this release.
+
+## 0.239.0
+
+No changes in this release.
+
+## 0.238.0
+
+No changes in this release.
+
+## 0.237.0
+
+No changes in this release.
+
+## 0.236.1
+
+No changes in this release.
+
+## 0.236.0
+
+No changes in this release.
+
+## 0.235.0
+
+No changes in this release.
+
+## 0.234.0
+
+### Patch Changes
+
+- fd4f16e: Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.
+
+## 0.233.0
+
+No changes in this release.
+
+## 0.232.1
+
+No changes in this release.
+
+## 0.232.0
+
+No changes in this release.
+
+## 0.231.0
+
+No changes in this release.
+
+## 0.230.0
+
+No changes in this release.
+
 ## 0.229.1
 
 No changes in this release.

@@ -5,7 +5,8 @@ use tauri::{AppHandle, Manager};
 #[cfg(not(windows))]
 use tauri_plugin_autostart::ManagerExt;
 
-pub struct Presence(pub Mutex<Preferences>, pub Option<String>);
+/// The preferences, what the window says about reading them, and whether they couldn't be read. Then nothing is written over them.
+pub struct Presence(pub Mutex<Preferences>, pub Option<String>, bool);
 
 fn preference_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("presence.json"))
@@ -31,11 +32,15 @@ pub fn take_relocated_setup(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 pub fn load(app: &AppHandle) -> Result<Presence, String> {
-    let (preferences, notice) = crate::presence::load_preferences(&preference_path(app)?)?;
-    Ok(Presence(Mutex::new(preferences), notice))
+    let path = preference_path(app)?;
+    Ok(match crate::presence::load_preferences(&path) {
+        Ok((preferences, notice)) => Presence(Mutex::new(preferences), notice, false),
+        Err(error) => Presence(Mutex::new(Preferences { recovered: true, ..Preferences::default() }), Some(crate::presence::unread(&path, &error)), true),
+    })
 }
 
 fn save(app: &AppHandle, preferences: &Preferences) -> Result<(), String> {
+    if app.state::<Presence>().2 { return Ok(()); }
     let path = preference_path(app)?;
     fs::create_dir_all(path.parent().ok_or("Desktop preference directory is unavailable.")?).map_err(|e| e.to_string())?;
     let temporary = path.with_extension("json.new");

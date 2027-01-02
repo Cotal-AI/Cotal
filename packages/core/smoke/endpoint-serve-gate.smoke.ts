@@ -59,10 +59,13 @@ import {
   mintLifecycleUid,
   provisionEndpointGateOpen,
   endpointRegistrationBarrier,
+  reconcileEndpointGate,
   serveIssuanceGateKv,
   recordSpecKey,
   RECORD_KINDS,
   type EpServeLedgerRow,
+  type EndpointFamilyCopy,
+  type EndpointFamilyRead,
 } from "../src/index.js";
 import type { KV } from "@nats-io/kv";
 import { pickFreePort } from "./_free-port.js";
@@ -519,6 +522,49 @@ try {
     const rows = await barrier.enumerate();
     c("every row of the family is revoked", rows.length === rowCount && rows.every((row) => row.state === "revoked"), rows.length);
     c("the row that moved keeps what was written to it", rows.find((row) => row.exp === movedExp) !== undefined && movedExp > 0, { movedExp });
+  }
+
+  console.log("G3. repair resumes a cursor written from a warm registration read");
+  {
+    const endpoint = "copyrepair", instanceId = mintLifecycleUid(), opId = mintLifecycleUid();
+    // Two holders in cursor order. The first one also holds the gate, so the repair binds the same holders.
+    const [first, second] = ["d", "e"].map((letter) => ({ ...mkServeRow(mintLifecycleUid()), endpoint, lifecycleUid: instanceId,
+      holderPrincipal: `u_${letter.repeat(26)}.copy`, credentialKey: newIdentity().id, iat: 1 })) as [EpServeLedgerRow, EpServeLedgerRow];
+    const keys = [first.credentialKey, second.credentialKey].sort();
+    const registerArgs = {
+      space: SPACE, spec: { endpoint, owner: DEV_OWNER, clusterDigests: [dc], protocol: { v: 1 as const } },
+      instanceId, registrant: { owner: DEV_OWNER }, authority: { authorize: () => ({ authorized: true, revision: 0 }) }, readClusterArtifact,
+    };
+    const coordinates = { endpoint, instanceId, opId };
+    await provisionEndpointGateOpen(kv, { ...coordinates, principal: first.holderPrincipal });
+    for (const row of [first, second]) await serveIssuanceGateKv(kv, SPACE, coordinates).stage(row);
+    let copy: EndpointFamilyCopy | undefined;
+    const familyCopy = { load: () => copy, save: (next: EndpointFamilyCopy) => { copy = next; } };
+    let refuse = false;
+    const applied: string[][] = [], evictions: string[][] = [];
+    const revokeAtBroker = async (keys: readonly { key: string }[]) => { applied.push(keys.map(k => k.key)); };
+    const reads: EndpointFamilyRead[] = [];
+    const barrier = endpointRegistrationBarrier(kv, SPACE, { ...coordinates, familyCopy, revokeAtBroker,
+      onFamilyReadComplete: (read) => { reads.push(read); },
+      evict: (holders, swept) => { evictions.push([...(swept ?? [])].sort()); return holders.map((holder) => !refuse || holder === first.holderPrincipal); },
+    });
+    await registerServingInstance(recordsKv, { ...registerArgs, barrier });
+    refuse = true;
+    await rejects("a warm registration still refuses unverified eviction", () => registerServingInstance(recordsKv, {
+      ...registerArgs, barrier,
+    }), "unavailable");
+    const last = await barrier.progress!.load();
+    c("the warm read's refusal records both holders, both keys and the holder it verified", reads.map(read => read.mode).join() === "full,copy"
+      && last?.cursor.holders.join() === [first, second].map(row => row.holderPrincipal).join() && last.cursor.userKeys?.join() === keys.join()
+      && last.cursor.verified.join() === first.holderPrincipal && last.cursor.verifiedKeys?.join() === first.credentialKey, last?.cursor);
+    const repaired = await reconcileEndpointGate({ kv, recordsKv, space: SPACE, endpoint, instanceId, revokeAtBroker,
+      probeHolder: async () => ({ state: "gone", detail: "test fixture" }), log: () => {},
+      evictHolders: async (holders, swept) => { evictions.push([...(swept ?? [])].sort()); return holders.map(() => true); },
+    });
+    c("the repair reads the same rows, resumes that cursor and evicts only the holder that is left", repaired.familyRows === 2
+      && repaired.holdersVerifiedBeforeAttempt.join() === first.holderPrincipal && repaired.holdersVerifiedThisAttempt.join() === second.holderPrincipal
+      && applied.every(sent => [...sent].sort().join() === keys.join())
+      && evictions.map(swept => swept.join()).join("|") === [keys.join(), keys.join(), second.credentialKey].join("|"), { repaired, evictions });
   }
 
   await nc.drain();

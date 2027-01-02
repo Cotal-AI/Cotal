@@ -15,7 +15,8 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import type { PresenceCondition, PresenceConditionCode, PresenceStatus } from "@cotal-ai/core";
+import { reportedCondition, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
+import { claudeFailure, refusedStatus } from "./failure-condition.js";
 import {
   formatInjection,
   READ_TAKE_ROUNDS,
@@ -31,8 +32,10 @@ import {
 import type { AguiEmitterHolder } from "@cotal-ai/connector-core";
 import type { ClaudeEntry } from "./agui-map.js";
 import { recordCarriedFork } from "./carried.js";
-import { recordSessionState } from "./session-state.js";
+import { recordPermissionMode, recordSessionState } from "./session-state.js";
 import { watchForInterrupt } from "./interrupt-watch.js";
+import { claudeTurnEnd } from "./session-gate.js";
+import { TurnRequests } from "./turn-requests.js";
 
 const STOP_TRANSCRIPT_WAIT_MS = 750;
 const STOP_TRANSCRIPT_POLL_MS = 25;
@@ -233,10 +236,8 @@ function stopFailure(ev: HookEvent): { message: string; code?: string } | undefi
   };
 }
 
-/** The note a failed turn's run turns yield `blocked` with: claude's code, then its words. */
-function failureNote(failed: { message: string; code?: string }): string {
-  return failed.code && !failed.message.includes(failed.code) ? `${failed.code}: ${failed.message}` : failed.message;
-}
+/** The note a failed turn's run turns yield `blocked` with: claude's code, then the condition's sentence. */
+const failureNote = ({ source, message }: PresenceCondition): string => source ? `${source}: ${message}` : `${message}`;
 
 /** Claude's own words for a failed turn. Its hook schema names `error_details`, and 2.1.340 sends the
  *  text of a `model_not_found` in `last_assistant_message` with no `error_details`. */
@@ -246,50 +247,24 @@ function failureText(ev: HookEvent): string | undefined {
   return undefined;
 }
 
-const CLAUDE_FAILURE_CONDITIONS: Record<string, PresenceConditionCode> = {
-  rate_limit: "rate_limit",
-  overloaded: "overloaded",
-  authentication_failed: "auth",
-  oauth_org_not_allowed: "auth",
-  cloud_credential_error: "auth",
-  account_on_hold: "billing",
-  billing_error: "billing",
-  invalid_request: "request",
-  model_not_found: "model",
-  server_error: "server",
-  max_output_tokens: "context",
-  unknown: "failed",
-};
-
 /** Relay Claude Code's closed StopFailure vocabulary without reclassifying absent or unknown input. */
 function failureCondition(ev: HookEvent): PresenceCondition | undefined {
   if (ev.hook_event_name !== "StopFailure") return undefined;
-  const source = typeof ev.error === "string" && ev.error ? ev.error : undefined;
-  const message = failureText(ev);
-  return {
-    code: source === undefined ? "failed" : (CLAUDE_FAILURE_CONDITIONS[source] ?? "failed"),
-    ...(source ? { source } : {}),
-    ...(message ? { message } : {}),
-    since: Date.now(),
-  };
+  return claudeFailure(ev.error, refusedStatus(ev.last_assistant_message));
 }
 
-/** The condition a Notification raises: approval for a permission prompt, input when Claude needs an answer. */
-function notificationCondition(ev: HookEvent, message: string | undefined): PresenceCondition | undefined {
+/** The condition a Notification raises: approval for a permission prompt, input when Claude needs an
+ *  answer. Everyone in the space reads it, so the notification's own text stays out. */
+function notificationCondition(ev: HookEvent): PresenceCondition | undefined {
   const notificationType = typeof ev.notification_type === "string" ? ev.notification_type : undefined;
   if (notificationType !== "permission_prompt" && notificationType !== "agent_needs_input") return undefined;
-  return {
-    code: notificationType === "permission_prompt" ? "approval" : "input",
-    source: notificationType,
-    ...(message ? { message } : {}),
-    since: Date.now(),
-  };
+  return reportedCondition(notificationType === "permission_prompt" ? "approval" : "input", { source: notificationType });
 }
 
 /** Presence is advisory — never let a failed publish skip the delivery work around it. */
-const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
+const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string, failure?: string, turns?: "kept"): Promise<void> => {
   try {
-    await agent.setStatus(status, activity, failure);
+    await agent.setStatus(status, activity, failure, turns);
   } catch {
     /* best-effort */
   }
@@ -322,6 +297,8 @@ interface ClaudeHandleDeps {
   events?: () => EventHolder | undefined;
   /** Told which inbox items a frame surfaced; pass {@link WakePolicy.surfaced}. */
   surfaced?: (items: readonly InboxItem[]) => void;
+  /** Asked about each prompt with a wake's text; pass {@link WakePolicy.promptSeen}. */
+  wakePromptSeen?: (spent: boolean) => boolean;
   /** False when native ingress owns delivery and these hooks observe lifecycle only. */
   delivery?: boolean;
   /** Allow run-turn lifecycle and exact yield correlation while peer inbox delivery stays disabled. */
@@ -332,9 +309,13 @@ interface ClaudeHandleDeps {
   orientation?: () => Promise<string | undefined>;
   /** Told each time the main turn ended and the seat reads idle. */
   idle?: () => void;
+  /** The open turn ended on an interrupt, which no hook reports. */
+  interrupted?: () => void;
   /** Answer a `Stop` hook before the turn's end is settled, for a conversation whose hook cannot
    *  wait for the final answer (see {@link settleStop}). Every later event waits for that turn end. */
   replyFirst?: boolean;
+  /** Whether the Claude Code process behind these hooks still runs. Omitted reads as running. */
+  running?: () => boolean;
   /** Optional handoff state restored during an in-process worker swap. */
   initial?: { turnOpen?: boolean; lastDelivery?: { count: number; event: string } };
 }
@@ -348,6 +329,24 @@ const REPEAT_LABEL_CAP = 512;
 // host framing and count the assembled context, including briefing, run turns and notices.
 export const HOOK_CONTEXT_CHARS = 9_000;
 const WAITING_NOTE_RESERVE = 160;
+/** How many message ids the answer of an empty inbox names. */
+const READ_IDS_NAMED = 5;
+/** The prompts the command module submits to wake the session. Claude Code starts one that was submitted during a turn only after it, and the
+ *  agent can have read everything in that turn. The prompt is spent then, and refused. */
+const MESSAGES_WAKE = "Cotal messages are waiting. The connector will deliver them through the next prompt hook.";
+const WORK_WAKE = "Cotal work is waiting. The connector will deliver it through the next prompt hook.";
+const SPENT_WAKE = { decision: "block", reason: "Cotal: nothing is waiting to be delivered any more, so no turn starts.",
+  hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } };
+
+/** Names what was handed over last, by a `cotal_inbox` read and by a hook, without its content. */
+function emptyInboxNote(read: readonly string[], hook: { count: number; event: string } | undefined): string | undefined {
+  if (!read.length && !hook) return undefined;
+  const messages = (count: number) => `${count} message${count === 1 ? "" : "s"}`;
+  return ["No unread messages remain.",
+    ...(read.length ? [`The last messages cotal_inbox cleared for you: ${messages(read.length)} (${read.length > READ_IDS_NAMED ? "the last ones: " : ""}${read.slice(-READ_IDS_NAMED).join(", ")}).`] : []),
+    ...(hook ? [`The most recent confirmed Claude Code hook handoff carried ${messages(hook.count)} as additionalContext (${hook.event}).`] : []),
+    "This is a delivery receipt, not a new message."].join(" ");
+}
 
 function fittingMessages(pending: readonly InboxItem[], budget: number): InboxItem[] {
   const items: InboxItem[] = [];
@@ -369,12 +368,15 @@ export interface ClaudeHooks {
   handle: (agent: MeshAgent, ev: HookEvent) => Promise<Record<string, unknown>>;
   /** Pass as {@link ControlServerOpts.onReply}. */
   onReply: (ev: HookEvent, delivered: boolean, handoff?: boolean) => void;
-  /** Receipt for an empty inbox after a confirmed hook handoff. Contains no peer content. */
-  inboxDeliveryNote(): string | undefined;
+  /** What an empty inbox says once messages were handed over: by a confirmed hook, or by the last `cotal_inbox` read, whose message ids
+   *  `read` holds. Contains no peer content. */
+  inboxDeliveryNote(read?: readonly string[]): string | undefined;
   /** Mark a remote interrupt of the main turn open now. Claude Code fires no hook and writes no
    *  transcript record when a mod stops a turn, so the call returned ends that turn as `Stop` ends
    *  one. A turn that ended, or opened, since the mark is left as it is. */
   interrupting(agent: MeshAgent): () => Promise<void>;
+  /** Whether the open turn answers for a role request, which only this worker can settle. */
+  carrying(): boolean;
   /** Export minimal hook-side handoff state for an in-process worker swap. */
   exportState(): { turnOpen: boolean; lastDelivery: { count: number; event: string } | undefined };
 }
@@ -410,6 +412,10 @@ export interface ClaudeHooks {
  * does NOT substitute for this. `Stop` fires whether or not the reply survived, so it would commit a
  * batch the model never saw — the same loss, later. OpenCode can bind its ack to the turn because
  * `drive()` OWNS delivery; this connector only hands a reply off, so the ack binds to the handoff.
+ *
+ * **A role request needs both.** Other agents could do it, so an ack at the handoff leaves it with nobody
+ * when this agent dies in the middle. The confirmed handoff gives it to the turn, and the turn's end acks
+ * it or leaves it to the queue ({@link TurnRequests}).
  */
 export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
   const events = (): EventHolder | undefined => deps.events?.();
@@ -493,6 +499,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  only inside a turn and every terminal closes it, so a batch relayed after one cannot bring the
    *  seat back. */
   let promptOpen = false;
+  const requests = new TurnRequests(() => promptOpen, () => deps.running?.() ?? true);
   /** Batches awaiting a delivery verdict, keyed by the EVENT OBJECT the control server passes to
    *  both `handle` and `onReply`. Frames are separate socket connections and can overlap (a
    *  `PreToolUse` from a parallel tool batch while a `UserPromptSubmit` reply is still being
@@ -500,7 +507,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  the same mis-ack this file exists to prevent, just with a new cause. The event identity is the
    *  only thing that correlates a verdict to the reply that carried the batch. A WeakMap so an
    *  event whose verdict never arrives is collected rather than leaked. */
-  const inFlight = new WeakMap<HookEvent, { ids: string[]; agent: MeshAgent; turnIds?: string[]; onceIds?: string[] }>();
+  const inFlight = new WeakMap<HookEvent, { ids: string[]; agent: MeshAgent; turn?: number; turnIds?: string[]; onceIds?: string[] }>();
   /** Once tasks this session's frames claimed whose delivery verdict has not arrived. A turn end,
    *  a session end or a replaced session before the verdict seals them, so a late receipt cannot
    *  confirm a task whose turn already ended. */
@@ -514,6 +521,14 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     for (const [id, agent] of awaitingVerdict) agent.releaseTurns([id]);
     awaitingVerdict.clear();
   };
+  /** The main turn is over, by whatever ended it. */
+  const closeTurn = (agent: MeshAgent, finished: boolean): void => {
+    sealAwaiting();
+    requests.end(agent, finished);
+    turnOpen = promptOpen = false;
+    unwatchTurn();
+    pendingTool = undefined; // don't let a stale tool attach to an idle-wait notification
+  };
   /** Ids whose delivery could not be confirmed, so they are being surfaced again. Advisory only —
    *  it labels a possible repeat for the model. Bounded; on overflow the label is dropped (never
    *  the message), because the label is a courtesy and the message is the product. */
@@ -525,11 +540,8 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  been waiting on is gone, so its condition is cleared too. */
   const endInterruptedTurn = async (agent: MeshAgent, path: unknown, recorded: boolean): Promise<void> => {
     if (!turnOpen) return;
-    sealAwaiting();
-    turnOpen = false;
-    unwatchTurn();
-    promptOpen = false;
-    pendingTool = undefined;
+    closeTurn(agent, true);
+    deps.interrupted?.();
     flushEvents(path);
     if (!recorded) await closeEvents(Date.now());
     await safeCondition(agent, null);
@@ -597,7 +609,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     // unprotected in-flight batch is the very loss this guards against. The messages stay buffered
     // and go out on a later frame once a verdict frees capacity.
     if (!agent.holdInFlight(ids)) return fittingNote(stallNote());
-    inFlight.set(ev, { ids, agent });
+    inFlight.set(ev, { ids, agent, turn: requests.mark });
     deps.surfaced?.(items);
     // At-least-once, deliberately: an unconfirmed batch is re-surfaced rather than dropped, so a
     // reply that DID land but whose confirmation was lost shows the model the same message twice.
@@ -674,11 +686,8 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  `StopFailure`, see {@link stopFailure}), reset presence, and wake a held channel if anything is
    *  still pending. */
   const settleTurnEnd = async (agent: MeshAgent, ev: HookEvent, event: string): Promise<Record<string, unknown>> => {
-    sealAwaiting();
-    turnOpen = false;
-    unwatchTurn();
-    promptOpen = false;
-    pendingTool = undefined; // turn ended — don't let a stale tool attach to an idle-wait notification
+    const completed = turnOpen && event === "Stop" && deps.delivery === false;
+    closeTurn(agent, event === "Stop");
     const stoppedAt = Date.now();
     const finish = async (position?: string | null): Promise<void> => {
       flushEvents(ev.transcript_path);
@@ -697,8 +706,9 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       // second terminal to follow it.
       const failed = stopFailure(ev);
       if (position !== null) await closeEvents(stoppedAt, failed, position);
-      if (event === "StopFailure") await safeCondition(agent, failureCondition(ev) ?? null);
-      await safeStatus(agent, "idle", undefined, failed && failureNote(failed));
+      const condition = failureCondition(ev);
+      if (condition) await safeCondition(agent, condition);
+      await safeStatus(agent, "idle", undefined, condition && failureNote(condition), claudeTurnEnd(ev));
       // Now idle: if ambient channel chatter was held while we were busy, ask the channel to
       // wake one turn so its UserPromptSubmit surfaces the batch. (Ack sites are two: the
       // delivery verdict in onReply, and the focus ingest ack-drop for ambient/mentions a focus
@@ -707,7 +717,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       // Mode-and-channel-aware (pendingWake): open flushes held normal ambient too; dnd/focus and
       // per-channel `quiet` wake only for held DIRECTED items (quiet ambient remains pull-only).
       // This runs after a presence write that can fail; it must NOT be sequenced behind one.
-      if (agent.pendingWake() > 0) agent.requestWake();
+      if (agent.pendingWake() > 0) agent.requestWake(completed && !turnOpen ? "turn-end" : undefined);
       deps.idle?.();
     };
     const answer = events() ? stopAnswer(ev) : undefined;
@@ -721,7 +731,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // Nothing awaits this turn end, so a fault in it has no caller to reach. The run is
           // still closed where it was checked, the seat still reads idle and the queue is told.
           if (position !== null) await closeEvents(stoppedAt, undefined, position);
-          await safeStatus(agent, "idle");
+          await safeStatus(agent, "idle", undefined, undefined, claudeTurnEnd(ev));
           deps.idle?.();
         }
       }).catch(() => {});
@@ -734,9 +744,12 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
 
   const handle = async (agent: MeshAgent, ev: HookEvent): Promise<Record<string, unknown>> => {
     const event = ev.hook_event_name ?? "";
+    if (ev.agent_id === undefined) recordPermissionMode(deps.env ?? process.env, ev.permission_mode);
     // The turn before this event ends first: its run is closed and the seat reads idle before the
     // next prompt, tool or session end is handled.
     if (deps.replyFirst) await ending;
+    if (event === "UserPromptSubmit" && (ev.prompt === MESSAGES_WAKE || ev.prompt === WORK_WAKE) && deps.wakePromptSeen?.(agent.pendingWake() === 0)) return SPENT_WAKE;
+    requests.heard();
     try {
       // Only the main session's work dates this seat. Notifications and lifecycle resets are not progress.
       if (ev.agent_id === undefined && (event === "UserPromptSubmit" || event === "PreToolUse" || event === "PostToolBatch" || event === "Stop"))
@@ -778,10 +791,12 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           } catch {
             /* best-effort */
           }
-          // Boot push: the orientation card, a one-line note per subscribed channel (if the
-          // registry has loaded), plus any messages waiting and any turn. All advisory context.
-          const card = await orientation();
-          return await injectFrame(agent, ev, event, [card, agent.channelBriefing()], begun);
+          // Boot push: the orientation card and a one-line note per subscribed channel (if the registry has loaded). A
+          // session start begins no turn: work shown here outside one would be taken and acked with nobody to act on it, so
+          // it waits for the turn its wake starts, or the next prompt. A linked chat's own reader makes input of this context.
+          const opening = [await orientation(), agent.channelBriefing()];
+          if (!turnOpen && deps.delivery !== false) return withContextFor(agent, ev, event, opening.filter(Boolean).join("\n\n") || undefined);
+          return await injectFrame(agent, ev, event, opening, begun);
         }
         case "UserPromptSubmit": {
           const begun = terminals;
@@ -828,16 +843,14 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           if (!turnOpen || deps.delivery === false || !stalledInboxNotice(agent)) return {};
           return withContextFor(agent, ev, event, await surfaceAutomatic(agent, ev));
         case "Notification": {
-          // Claude Code's Notification carries the human-readable reason the session is
-          // blocked in `message`. Name a pending tool without exposing any tool arguments.
-          // Otherwise (idle-input / elicitation, no tool) the message itself is the content.
-          const msg = typeof ev.message === "string" ? ev.message : undefined;
-          const activity = pendingTool ?? msg;
+          // Everyone in the space reads the activity, so it names the pending tool or what the
+          // session waits for, never a tool argument or the text of the notification.
+          const activity = pendingTool ?? (ev.notification_type === "permission_prompt" ? "permission" : "input");
           promptOpen = turnOpen;
           // Both writes are queued before either settles, so a batch relayed meanwhile queues its
           // `working` behind the condition; queued between them, the condition would outlive the turn.
           const writes = [safeStatus(agent, "waiting", activity)];
-          const condition = notificationCondition(ev, msg);
+          const condition = notificationCondition(ev);
           if (condition) writes.push(safeCondition(agent, condition));
           await Promise.all(writes);
           return {};
@@ -847,10 +860,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
         case "StopFailure":
           return await settleTurnEnd(agent, ev, event);
         case "SessionEnd":
-          sealAwaiting();
-          turnOpen = false;
-          unwatchTurn();
-          promptOpen = false;
+          closeTurn(agent, false);
           flushEvents(ev.transcript_path); // best-effort — the process may exit before it lands
           // `/clear` and `/resume` end one conversation and start another in the same process.
           if (ev.reason !== "clear" && ev.reason !== "resume") recordSessionState(deps.env ?? process.env, ev, "quit");
@@ -878,7 +888,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
 
   /**
    * The reply carrying an injected batch either reached the runtime or it did not. Delivered ⇒
-   * commit exactly those ids (the sole ack site for automatic peer messages). Not delivered ⇒
+   * commit exactly those ids, except the role requests, which the turn settles. Not delivered ⇒
    * abandon them un-acked, so JetStream redelivers, `incoming` fires again, and the peer is nudged
    * again — a dropped reply costs a round trip, never the message.
    */
@@ -898,17 +908,17 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     // they re-inject on a later frame instead of auto-yielding `done` for unseen work.
     if (delivered && turnIds?.length) agent.commitSurfacedTurns(turnIds);
     if (!ids.length) return; // a turn-only frame holds no inbox batch to release or ack
-    agent.releaseInFlight(ids); // verdict is in, either way — ordinary backlog again
+    const due = delivered ? requests.shown(agent, batch.turn ?? requests.mark, ids) : ids;
+    agent.releaseInFlight(due); // verdict is in, either way — ordinary backlog again
     if (!delivered) {
       markUnconfirmed(unconfirmed, ids);
       return;
     }
     for (const id of ids) unconfirmed.delete(id);
     try {
-      const committed = agent.drainInboxDeliveries(ids);
+      const committed = agent.drainInboxDeliveries(due), count = committed.items.length + ids.length - due.length;
       if (committed.failedAckKeys?.length) markUnconfirmed(unconfirmed, committed.failedAckKeys);
-      if (committed.items.length)
-        lastDelivery = { count: committed.items.length, event: ev.hook_event_name ?? "" };
+      if (count) lastDelivery = { count, event: ev.hook_event_name ?? "" };
     } catch {
       // If the drain could not report individual outcomes, any replay may have been shown already.
       markUnconfirmed(unconfirmed, ids);
@@ -916,11 +926,9 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
   };
 
   return {
-    handle, onReply, adoptTranscript: adoptEvents, interrupting,
+    handle, onReply, adoptTranscript: adoptEvents, interrupting, carrying: () => requests.open,
     exportState: () => ({ turnOpen, lastDelivery: lastDelivery ? { ...lastDelivery } : undefined }),
-    inboxDeliveryNote: () => lastDelivery
-      ? `No unread messages remain. The most recent confirmed Claude Code hook handoff carried ${lastDelivery.count} message${lastDelivery.count === 1 ? "" : "s"} as additionalContext (${lastDelivery.event}). This is a delivery receipt, not a new message.`
-      : undefined,
+    inboxDeliveryNote: (read = []) => emptyInboxNote(read, lastDelivery),
   };
 }
 
@@ -936,6 +944,9 @@ export interface WakePolicy {
   /** These items rode a hook frame, which spends the nudge that announced them. If that frame's
    *  reply never reached the runtime, their next redelivery is news to the session again. */
   surfaced(items: readonly InboxItem[]): void;
+  /** A prompt with a wake's text reached the prompt hook, `spent` when nothing is left to hand over. True when it must start no turn: it is
+   *  spent, and this policy submitted it. A person can type the same words. */
+  promptSeen(spent: boolean): boolean;
   /** Teardown: stop the retry timer. */
   stop(): void;
 }
@@ -985,6 +996,7 @@ export function createWakePolicy(
   const announced = new WeakMap<InboxItem, readonly InboxItem[]>();
   let commandWakeOpen = false;
   let commandWakeRetry = false;
+  let promptsOut = 0; // submitted wake prompts that no prompt hook has seen yet
   /** Wake-eligible work, run turns included, that no live notice covers: what a retry still owes. */
   const owed = (): number => agent.pendingWake((item) => announced.has(item));
 
@@ -1021,9 +1033,8 @@ export function createWakePolicy(
     const submit = commandWake?.();
     if (!submit || commandWakeOpen) return;
     commandWakeOpen = true;
-    const notice = pullHint ? `Cotal: ${pullHint}` : tasks > 0
-      ? "Cotal work is waiting. The connector will deliver it through the next prompt hook."
-      : "Cotal messages are waiting. The connector will deliver them through the next prompt hook.";
+    const notice = pullHint ? `Cotal: ${pullHint}` : tasks > 0 ? WORK_WAKE : MESSAGES_WAKE;
+    if (!pullHint) promptsOut++;
     void submit(notice).then(
       () => {
         if (isMentionWake) pendingMentionWake = undefined;
@@ -1031,6 +1042,7 @@ export function createWakePolicy(
       },
       (error: Error) => {
         for (const item of covered) announced.delete(item);
+        if (!pullHint && promptsOut > 0) promptsOut--;
         log(`command wake failed: ${error.message}`);
         commandWakeRetry = true;
       },
@@ -1038,7 +1050,7 @@ export function createWakePolicy(
       commandWakeOpen = false;
       if (commandWakeRetry) {
         commandWakeRetry = false;
-        nudge();
+        if (agent.pendingWake() > 0) nudge();
       }
     });
   };
@@ -1125,6 +1137,17 @@ export function createWakePolicy(
     },
     surfaced(items: readonly InboxItem[]): void {
       for (const item of items) announced.delete(item);
+    },
+    promptSeen(spent: boolean): boolean {
+      if (promptsOut === 0) return false;
+      promptsOut--;
+      if (!spent) return false;
+      // The refused prompt hands nothing over, so an item it announced that can't be read yet, a role request whose take is undecided, is
+      // announced again once it can.
+      for (const item of agent.inboxPending("automatic")) announced.delete(item);
+      // A message that came after the refusal, while the command was still open, was left to that command's prompt. Look again once it is answered.
+      if (commandWakeOpen) commandWakeRetry = true;
+      return true;
     },
     stop(): void {
       clearRetry(true);

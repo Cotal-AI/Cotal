@@ -10,7 +10,8 @@ export { isLocalServer } from "./agent-channels.js";
 export { closeChannelNames, presenceReadCondition } from "./agent-messaging.js";
 export * from "./runtime.js";
 export * from "./launch.js";
-export * from "./stacks.js";
+export * from "./skill-links.js";
+export * from "./skill-sync.js";
 export * from "./agui.js";
 export * from "./agui-compaction.js";
 export * from "./agui-emitter.js";
@@ -18,6 +19,7 @@ export * from "./durable-source.js";
 export * from "./delta-journal.js";
 export * from "./merged-source.js";
 export * from "./streamed-parts.js";
+export { showConnectedTurns, type ConnectedTurnEdge } from "./connected-turns.js";
 export * from "./event-wal.js";
 export * from "./subject-frontier.js";
 export * from "./agui-holder.js";
@@ -26,6 +28,7 @@ export * from "./agui-wal-path.js";
 export { isCotalPayloadExcludedTool } from "./event-payload-policy.js";
 export * from "./tool-view-build.js";
 export * from "./framing.js";
+export { formatUnheld, goOnNote, heldAmong, takeShowable, type Showable } from "./held-messages.js";
 export * from "./inline-delivery.js";
 export * from "./feedback.js";
 export * from "./tool-specs.js";
@@ -33,14 +36,17 @@ export { aheadNote, connectionNotReadyWarning, INBOX_WINDOW_CHARS, READ_TAKE_ROU
 export { shownSpawnName, spawnResult } from "./tool-specs-manager.js";
 export type { AttachmentFolders } from "./tool-specs-artifacts.js";
 export * from "./orientation.js";
+export type { LiveRightAskTransport } from "./live-rights-client.js";
 export * from "./briefing.js";
 export * from "./docs.js";
 export * from "./connector-version.js";
 export * from "./tools.js";
 export * from "./gateway.js";
+export { endFileShare, sendFile, type FileAnswer, type FileMessage, type FileSender, type FileTarget, type FileToolNames } from "./file-send.js";
 export { inProcessGatewayTools, type InProcessGatewayTool } from "./gateway-inproc.js";
 export { createCodexPersonalHost, type ApprovalNotice, type CodexPersonalEvents, type CodexPersonalHost, type CodexPersonalHostOptions, type CodexThreadFacts } from "./personal-host.js";
 export * from "./control.js";
+export { askBackgroundWork, backgroundWorkRefusal, type BackgroundWork } from "./background-work.js";
 export * from "./relay.js";
 export { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
 export type { AgentNaming, NameFromMessage, NameRequest } from "./agent-naming.js";
@@ -68,7 +74,7 @@ export { MCP_CONSENT_ENV, launchConsent, materialConsent } from "./mcp-consent.j
 export { protectedBroker } from "@cotal-ai/core";
 export {
   PromptRefused, PROMPT_ANSWER_REPLY_MS, PROMPT_DESK_MIN_MAX_PAYLOAD, PROMPT_OPEN_MS, PROMPT_SETTLE_MS,
-  PROMPT_SUMMARY_MAX_BYTES,
+  PROMPT_SUMMARY_MAX_BYTES, promptTitle,
   type Delivery, type Evidence, type PromptDesk, type PromptHold, type PromptHooks, type PromptSpec, type PromptVerdict,
 } from "./prompt-desk.js";
 export { registerOnceExit } from "./once.js";

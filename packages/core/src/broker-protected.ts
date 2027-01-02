@@ -6,15 +6,16 @@
  * connection uses now can be one nobody configured. This protects each hop to the broker; the broker
  * itself sees the body.
  */
-import { isIP } from "node:net";
-
 const LOOPBACK_NAMES = new Set(["localhost", "127.0.0.1", "::1"]);
+const OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]\\d|\\d)";
+/** An IPv4 literal in 127.0.0.0/8, spelled as `net.isIP` accepts it. The browser entry carries this
+ *  module, so it imports no Node built-in. */
+const LOOPBACK_V4 = new RegExp(`^127(?:\\.${OCTET}){3}$`);
 
 /** Whether `host`, with or without a port or IPv6 brackets, is a loopback address. */
 function loopbackHost(host: string): boolean {
   const name = host.replace(/^\[|\]$/g, "").toLowerCase();
-  if (LOOPBACK_NAMES.has(name)) return true;
-  return isIP(name) === 4 && name.startsWith("127.");
+  return LOOPBACK_NAMES.has(name) || LOOPBACK_V4.test(name);
 }
 
 /** Whether a broker connection protects what it carries: it requires TLS, or every server it may dial

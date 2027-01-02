@@ -97,21 +97,19 @@ try {
     const first = cotal(cfg, ["ext", "seed", "--reset"]);
     const prefix = join(cfg, "cotal", "extensions");
     const hermes = join(prefix, "node_modules", "@cotal-ai", "connector-hermes");
-    // Still a prefix dependency: npm restores it during the first add, before any relink reads it.
+    // Still a prefix dependency.
     rmSync(hermes, { recursive: true, force: true });
     const listed = cotal(cfg, ["ext", "seed", "--reset"]);
     check("absent built-in the prefix lists: --reset restores and verifies it",
       first.status === 0 && listed.status === 0 && existsSync(join(hermes, "dist", "index.js")) && seededAll(cfg), listed.stderr);
-    // No longer a prefix dependency: the other adds name the repair, then its own add reinstalls it.
+    // No longer a prefix dependency: the seed reinstalls it with the others, so there is nothing to warn about.
     rmSync(hermes, { recursive: true, force: true });
     const manifest = readJson(join(prefix, "package.json"));
     delete manifest.dependencies["@cotal-ai/connector-hermes"];
     writeJson(join(prefix, "package.json"), manifest);
     const unlisted = cotal(cfg, ["ext", "seed", "--reset"]);
-    check("absent built-in the prefix does not list: --reset names the repair, then reinstalls and verifies it",
-      unlisted.status === 0 &&
-        unlisted.stderr.includes(`! @cotal-ai/connector-hermes is in the extensions manifest but not installed at ${hermes}`) &&
-        unlisted.stderr.includes("`cotal ext seed --repair` reinstalls it") &&
+    check("absent built-in the prefix does not list: --reset reinstalls and verifies it",
+      unlisted.status === 0 && !unlisted.stderr.includes("shared peers were not linked") &&
         existsSync(join(hermes, "dist", "index.js")) && seededAll(cfg), unlisted.stderr);
   }
 

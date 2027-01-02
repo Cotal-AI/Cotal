@@ -16,30 +16,41 @@
  *     (crash recovery) resumes the transcript when there is one, and refuses by name when there is none
  *     or when it belongs to another folder; a validate-only launch makes the same refusals, so a
  *     batch is refused before any of its seats starts; and a session that is a fork this connector
- *     retained for the seat continues only while the copy on disk is the retained one;
+ *     retained for the seat continues only while the copy on disk is the retained one; and a project
+ *     folder its group can write is reopened only when the host's rule accepts it. The Manager's real
+ *     rule then judges a folder with this account's private group, an access list, another group and a
+ *     group that gained a member, for the reopen, the retained picker fork and the saved-session list;
  *  3. over the real control socket, `quiesce` on an idle seat answers the session id and its transcript
- *     file, both as the session-state file records them, and refuses while a turn runs;
+ *     file, both as the session-state file records them, and refuses while a turn runs, a background command
+ *     runs or a wake-up is scheduled that sleep can lose; the `session` reply gives the same answer and pauses nothing.
+ *     It says that the session is confirmed only while the last main event named the same one;
  *  4. a message relayed while the seat is quiesced is held, and after `unquiesce` it reaches the next turn;
  *  5. the connector declares `supportsSleep`, `supportsSessionReopen` and `supportsSessionContinuation`.
  *
  * Run: pnpm smoke:claude-sleep-continuation
  */
 import { strict as assert } from "node:assert";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { chmodSync, chownSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CONTROL_PROTOCOL_VERSION, CotalEndpoint, controlCall, discardLaunchArtifacts, discardLaunchMaterial, isReachable, setupSpaceStreams, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
+import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
+import { commandSocketPath } from "../src/command-feed.js";
 import type { ClaudeSession, ClaudeSessionOptions } from "../src/mcp.js";
+import { quiesceClaudeSession, unquiesceClaudeSession } from "../src/session-gate.js";
 
 const require = createRequire(import.meta.url);
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const SESSION = "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+const UNUSED = "2b7d9e10-3c4f-4a5b-8d6e-7f8091a2b3c4";
 
 async function child(): Promise<void> {
   const { check, finish } = createSuite();
@@ -74,6 +85,37 @@ async function child(): Promise<void> {
   const peer = new CotalEndpoint({ servers, space, card: { name: "dm_peer", kind: "endpoint" }, consume: false, watchChannels: false });
   peer.on("error", () => {});
   try {
+    let resume!: () => void;
+    const held = { id: SESSION }, agent = {
+      quiesced: true,
+      unquiesce: () => new Promise<void>(resolve => { resume = resolve; }),
+    } as Parameters<typeof quiesceClaudeSession>[0];
+    const lifting = unquiesceClaudeSession(agent);
+    await Promise.resolve();
+    check("a Claude session cannot be quiesced during unquiesce", quiesceClaudeSession(agent, held).ok === false);
+    resume();
+    await lifting;
+    check("a settled unquiesce lets the next quiesce proceed", quiesceClaudeSession(agent, held).ok === true);
+    // A live connector upgrade replaces the worker's bundle and keeps the supervisor's, so the two ends of the fence are two copies of this module.
+    const { buildSync } = require("esbuild") as { buildSync(options: Record<string, unknown>): unknown };
+    const bundled = (name: string): typeof import("../src/session-gate.js") => {
+      const outfile = join(root, `${name}.cjs`);
+      buildSync({ entryPoints: [fileURLToPath(new URL("../src/session-gate.ts", import.meta.url))], bundle: true, platform: "node", format: "cjs", target: "node20", logLevel: "error", outfile });
+      return require(outfile);
+    };
+    const supervisor = bundled("supervisor"), upgraded = bundled("upgraded-worker");
+    const resumed = supervisor.unquiesceClaudeSession(agent);
+    await Promise.resolve();
+    const during = upgraded.quiesceClaudeSession(agent, held);
+    check("after a live upgrade the new worker refuses to sleep while the supervisor still resumes the agent",
+      supervisor.quiesceClaudeSession !== upgraded.quiesceClaudeSession && !during.ok && during.reason === "Claude is resuming its conversation", during);
+    resume();
+    await resumed;
+    check("and it sleeps once that resume has ended", upgraded.quiesceClaudeSession(agent, held).ok === true);
+    const obstructed = join(root, "not-a-folder");
+    writeFileSync(obstructed, "");
+    const unsafe = quiesceClaudeSession(agent, { id: SESSION, transcript: join(obstructed, `${SESSION}.jsonl`) });
+    check("a transcript read error does not expose a path or session ID", !unsafe.ok && unsafe.reason === "Claude could not verify its saved conversation file", unsafe);
     console.log("[1] a reopenSession launch resumes the transcript and renders again what Claude does not restore");
     mkdirSync(dirname(transcript), { recursive: true, mode: 0o700 });
     writeFileSync(transcript, `${JSON.stringify({ type: "user", sessionId: SESSION, cwd, message: { role: "user", content: "the code word is heron" } })}\n`, { mode: 0o600 });
@@ -142,6 +184,147 @@ async function child(): Promise<void> {
     check("2d-7 with the retained copy back, the seat continues it by path", flagValue(back.spec?.args ?? [], "--resume") === transcript, back);
     for (const path of records) unlinkSync(path);
 
+    const { assertClaudeSessionInReach } = await import("../src/saved-session-record.js");
+    const said = (folder: string, file: string, env: NodeJS.ProcessEnv = {}): string => {
+      try { assertClaudeSessionInReach({ id: SESSION, transcript: file }, folder, { HOME: home, CLAUDE_CONFIG_DIR: profile, ...env }); return "in reach"; } catch (error) { return (error as Error).message; }
+    };
+    check("2d-8 the conversation of an ordinary folder is in reach, and so is one without a turn yet", said(cwd, transcript) === "in reach" && said(cwd, `${transcript}.none`) === "in reach");
+    const named = ["CLAUDE_CODE_PROJECT_DIR_NAME", "CLAUDE_ENV_FILE"].map((name) => said(cwd, transcript, { [name]: "set" }));
+    check("2d-9 with either variable set it is not, and the reason names them", named.every((reason) => /CLAUDE_CODE_PROJECT_DIR_NAME or CLAUDE_ENV_FILE is set/.test(reason)), named);
+    const elsewhere = said(root, transcript);
+    check("2d-10 a file of another folder is not in reach, and the reason names no path", elsewhere === "Claude could not verify its saved conversation file", elsewhere);
+
+    console.log("[2e] a project folder its group can write is judged by the host's rule");
+    const project = dirname(transcript);
+    const asked: number[] = [];
+    const rule = (answer?: string): LaunchOpts["folderWriterGap"] => (fd) => { asked.push(fstatSync(fd).ino); return answer; };
+    const owned = outcome({ reopenSession: SESSION, folderWriterGap: rule("never asked") });
+    check("2e-1 a folder only its owner can write needs no rule", owned.spec !== undefined && asked.length === 0, { owned, asked });
+    chmodSync(project, 0o775);
+    const unruled = outcome({ reopenSession: SESSION });
+    check("2e-2 without a rule, a group-writable folder is refused by path", unruled.spec === undefined && unruled.error?.includes(`the project folder is writable by its group, and only this user may write it: ${project}`) === true, unruled);
+    const accepted = outcome({ reopenSession: SESSION, folderWriterGap: rule() });
+    check("2e-3 with a rule that accepts it at each opening of the folder, the seat reopens the transcript", flagValue(accepted.spec?.args ?? [], "--resume") === transcript && asked.length === 2 && asked.every((ino) => ino === lstatSync(project).ino), { accepted, asked });
+    const refusedByRule = outcome({ reopenSession: SESSION, folderWriterGap: rule("is group-writable and its group has other members") });
+    check("2e-4 a rule that refuses it is quoted in the refusal", refusedByRule.spec === undefined && refusedByRule.error?.includes("the project folder is group-writable and its group has other members") === true, refusedByRule);
+    chmodSync(project, 0o777);
+    const world = outcome({ reopenSession: SESSION, folderWriterGap: rule() });
+    check("2e-5 a folder every account can write is refused whatever the rule says", world.spec === undefined && world.error?.includes("the project folder is writable by every local account") === true && asked.length === 3, { world, asked });
+    chmodSync(project, 0o300);
+    let listable = true;
+    try { readdirSync(project); } catch { listable = false; }
+    const unlisted = outcome({ reopenSession: SESSION });
+    check("2e-6 a folder this account can search but not list still reopens an ordinary session", !listable && flagValue(unlisted.spec?.args ?? [], "--resume") === transcript, unlisted);
+    chmodSync(project, 0o330);
+    const unopened = outcome({ reopenSession: SESSION, folderWriterGap: () => undefined });
+    check("2e-6b the same folder is refused with a reason once its group can write it", unopened.spec === undefined && unopened.error?.includes("the project folder is writable by its group and cannot be opened to check who else can write it") === true, unopened);
+    chmodSync(project, 0o775);
+    const unread: LaunchOpts["folderWriterGap"] = () => { throw new Error("is group-writable and its evidence could not be read"); };
+    const unreadLaunch = outcome({ reopenSession: SESSION, folderWriterGap: unread });
+    check("2e-7 a rule that could not read its evidence refuses the launch with that reason", unreadLaunch.spec === undefined && unreadLaunch.error?.includes("the project folder is group-writable and its evidence could not be read") === true, unreadLaunch);
+
+    const wordless = [new Error(""), "no evidence", undefined].map((thrown) => outcome({ reopenSession: SESSION, folderWriterGap: () => { throw thrown; } }));
+    check("2e-8 a rule that throws without a reason refuses the launch too", wordless.every(({ spec, error }) => spec === undefined && error?.includes("the project folder could not be checked for other writers") === true), wordless);
+    let moved = false;
+    const swapped = outcome({ reopenSession: SESSION, folderWriterGap: () => {
+      if (!moved) { renameSync(project, `${project}.kept`); symlinkSync(`${project}.kept`, project); moved = true; }
+      return undefined;
+    } });
+    unlinkSync(project);
+    renameSync(`${project}.kept`, project);
+    check("2e-9 a link put in the folder's place after its first check refuses the launch", moved && swapped.spec === undefined && swapped.error?.includes("could not read the retained fork records of this folder") === true, swapped);
+
+    console.log("[2f] the Manager's real rule on each path that trusts the folder");
+    const { openFolderWriterGap } = await import("../../../packages/workspace/src/protected-records.js");
+    const { reopenClaudePickerFork } = await import("../src/retained-picker-fork.js");
+    const version = join(root, "claude-version");
+    writeFileSync(version, "#!/bin/sh\necho 0.0.0\n", { mode: 0o700 });
+    const picked = `cfr1_${"c".repeat(24)}`, pickedRecord = join(project, `.cotal-${picked}.json`);
+    writeFileSync(pickedRecord, JSON.stringify({ seat, store: profileId, id: SESSION, pin: filePin(transcript) }), { mode: 0o600 });
+    const listing = async (folderWriterGap = openFolderWriterGap) => {
+      const listed = await claudeConnector.sessions!.list({ cwd, resolvedBinaries: { claude: version }, folderWriterGap });
+      return listed.supported ? "a listing" : listed.reason;
+    };
+    const unreadList = await listing(unread).then((reason) => `answered: ${reason}`, (e: Error) => `rejected: ${e.message}`);
+    check("2f a list whose rule could not read its evidence rejects with that reason and does not say that there is no store", unreadList === "rejected: is group-writable and its evidence could not be read", unreadList);
+    renameSync(project, `${project}.kept`);
+    symlinkSync(`${project}.kept`, project);
+    const linked = await listing();
+    unlinkSync(project);
+    writeFileSync(project, "");
+    const filed = await listing();
+    unlinkSync(project);
+    renameSync(`${project}.kept`, project);
+    check("2f-0 a link or a file in the folder's place ends the list with a reason", [linked, filed].every((reason) => reason.endsWith("and the store is not a folder")), { linked, filed });
+    chmodSync(project, 0o700);
+    const qualified = (name: string, first = "", version = "2.1.332 (Claude Code)") => {
+      const claude = join(root, name);
+      writeFileSync(claude, `#!/bin/sh\n${first}echo "${version}"\n`, { mode: 0o700 });
+      return claudeConnector.sessions!.list({ cwd, resolvedBinaries: { claude }, folderWriterGap: openFolderWriterGap }).then((listed) => listed.supported ? listed.sessions.map((s) => s.id) : { unsupported: listed.reason }, (e: Error) => e.message);
+    };
+    const undisturbed = await qualified("claude-qualified");
+    const replacedFolder = await qualified("claude-replacing", `mv "${project}" "${project}.kept" && mkdir -m 700 "${project}"\n`);
+    rmSync(project, { recursive: true });
+    renameSync(`${project}.kept`, project);
+    check("2f-0b a project folder replaced after its check ends the list, and the same list without that is answered", JSON.stringify(undisturbed) === JSON.stringify([SESSION]) && replacedFolder === "Claude Code did not provide a usable saved-session listing", { undisturbed, replacedFolder });
+    const later = await Promise.all(["2.1.358", "2.2.0", "3.0.0"].map((v) => qualified(`claude-${v}`, "", `${v} (Claude Code)`)));
+    check("2f-0c with a later Claude Code release the same store lists the same conversation", later.every((answer) => JSON.stringify(answer) === JSON.stringify([SESSION])), later);
+    const older = await Promise.all(["2.1.331 (Claude Code)", "2.1.358-rc.1 (Claude Code)", "2.1.358", "another program 9.9.9"].map((v, i) => qualified(`claude-old-${i}`, "", v)));
+    const notClaude = "the program did not report a Claude Code release";
+    check("2f-0d an older release, a prerelease and a program that does not say it is Claude Code are answered as unsupported, with that reason",
+      JSON.stringify(older) === JSON.stringify(["Claude Code 2.1.331 is older than 2.1.332", "Claude Code reported version 2.1.358-rc.1, which is not an exact release", notClaude, notClaude]
+        .map((why) => ({ unsupported: `Saved sessions need Claude Code 2.1.332 or later: ${why}` }))), older);
+    // Why each path refuses the folder as it is now; an empty reason is a path that took it. For the list
+    // that is its folder check alone: it reads the folder first and ends at the version this stand-in reports.
+    const judge = async (): Promise<{ reopen: string; fork: string; list: string }> => {
+      const base = { space, name: "sleeper", lifecycleUid: "a".repeat(32), cwd, folderWriterGap: openFolderWriterGap } as LaunchOpts;
+      let fork = "";
+      try { if (reopenClaudePickerFork({ ...base, resume: picked }, process.env) !== transcript) fork = "another path"; } catch (e) { fork = (e as Error).message; }
+      const list = await listing();
+      return { reopen: outcome({ reopenSession: SESSION, folderWriterGap: openFolderWriterGap }).error ?? "", fork, list: /^Saved sessions need Claude Code/.test(list) ? "" : list };
+    };
+    const refusedFor = (r: { reopen: string; fork: string; list: string }, why: string) => [r.reopen, r.fork, r.list].every((reason) => reason.includes(why));
+    chmodSync(project, 0o775);
+    // Read apart from the rule under test, so a rule that refuses everything fails here.
+    const rowsOf = (file: string) => readFileSync(file, "utf8").split("\n").map((line) => line.split(":"));
+    const accounts = rowsOf("/etc/passwd"), me = accounts.find((row) => row[2] === String(process.getuid!()));
+    const sources = readFileSync("/etc/nsswitch.conf", "utf8").split("\n").filter((line) => /^\s*(passwd|group)\s*:/.test(line)).flatMap((line) => line.replace(/#.*$/, "").split(":")[1]!.trim().split(/\s+/));
+    const python = spawnSync("python3", ["-I", "-c", ""]).status === 0;
+    const privateGroup = me !== undefined && sources.length > 0 && sources.every((source) => source === "files" || source === "systemd") &&
+      accounts.filter((row) => row[3] === me[3]).length === 1 && rowsOf("/etc/group").some((row) => row[2] === me[3] && (row[3] === "" || row[3] === me[0]));
+    if (!privateGroup || !python) console.log(`  - 2f-1 to 2f-5 not run: ${privateGroup ? "python3 is missing, which writes their access list" : "this account has no private group in the local files"}`);
+    else {
+      const own = await judge();
+      check("2f-1 the account's own private group may write the folder: the reopen and the retained fork take it, and the list passes its folder check", own.reopen === "" && own.fork === "" && own.list === "", own);
+      const acl = (code: string) => execFileSync("python3", ["-I", "-c", `import os,struct,sys; u=0xffffffff; ${code}`, project]);
+      acl("os.setxattr(sys.argv[1], 'system.posix_acl_access', struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *e) for e in [(1,7,u),(2,7,65534),(4,7,u),(16,7,u),(32,5,u)]))");
+      const listedAcl = await judge();
+      check("2f-2 an access list that lets another account write refuses all three", refusedFor(listedAcl, "has an extended ACL"), listedAcl);
+      acl("os.removexattr(sys.argv[1], 'system.posix_acl_access')");
+      chmodSync(project, 0o775);
+      const other = process.getgroups!().find((gid) => gid !== process.getgid!());
+      if (other === undefined) console.log("  - 2f-3 not run: this account has one group");
+      else {
+        chownSync(project, -1, other);
+        const shared = await judge();
+        check("2f-3 another group of this account refuses all three", refusedFor(shared, "its group is not your primary group"), shared);
+        chownSync(project, -1, process.getgid!());
+        chmodSync(project, 0o775);
+      }
+      const tools = join(root, "tools"), path = process.env.PATH;
+      const getent = execFileSync("sh", ["-c", "command -v getent"], { encoding: "utf8" }).trim();
+      mkdirSync(tools, { mode: 0o700 });
+      writeFileSync(join(tools, "getent"), `#!/bin/sh\n[ "$1" = group ] && { echo "mine:x:$2:visitor"; exit 0; }\nexec ${getent} "$@"\n`, { mode: 0o700 });
+      process.env.PATH = `${tools}:${path}`;
+      const joined = await judge();
+      process.env.PATH = path;
+      check("2f-4 a member the group gained since the last check refuses all three", refusedFor(joined, "its group has other members"), joined);
+      const left = await judge();
+      check("2f-5 and once that member is gone, the next check accepts all three", left.reopen === "" && left.fork === "" && left.list === "", left);
+    }
+    unlinkSync(pickedRecord);
+    chmodSync(project, 0o700);
+
     console.log("[2c] a first launch pins its session id, and names it before Claude starts");
     const managedRoot = join(root, "workspace");
     mkdirSync(managedRoot, { mode: 0o700 });
@@ -179,6 +362,7 @@ async function child(): Promise<void> {
     const sessionState = join(root, "session-state.json");
     const input = new PassThrough(), output = new PassThrough();
     output.resume(); input.on("error", () => {}); output.on("error", () => {});
+    process.chdir(cwd); // Claude Code starts the connector in the agent's folder.
     const { serveClaudeSession } = require("@cotal-ai/connector-claude-code/mcp") as { serveClaudeSession(opts: ClaudeSessionOptions): Promise<ClaudeSession> };
     session = await serveClaudeSession({
       env: {
@@ -186,7 +370,7 @@ async function child(): Promise<void> {
         COTAL_SERVERS: servers, COTAL_WORKSPACE_ROOT: root, COTAL_CONTROL_SOCKET: control, COTAL_CONTROL_KEY: token,
         COTAL_CONTROL_VERSION: "1", COTAL_CHANNEL: "0", COTAL_CLAUDE_SESSION_STATE: sessionState,
       },
-      input, output,
+      input, output, claudePid: process.pid,
     });
     const call = async (frame: Record<string, unknown>) =>
       JSON.parse(await controlCall({ path: control, token, version: CONTROL_PROTOCOL_VERSION }, frame, { timeoutMs: 13_000, maxReplyBytes: 1 << 20 })) as Record<string, unknown>;
@@ -197,11 +381,87 @@ async function child(): Promise<void> {
     const beforeStart = await call({ op: "session" });
     check("3d before SessionStart, the seat names no session", beforeStart.ok === false, beforeStart);
     await hook({ hook_event_name: "SessionStart", source: "startup" });
+    {
+      const started = await call({ op: "session" });
+      const NEXT = "0b9d8c7e-1a2b-4c3d-9e8f-7a6b5c4d3e2f", next = { session_id: NEXT, transcript_path: join(dirname(transcript), `${NEXT}.jsonl`) };
+      await hook({ hook_event_name: "UserPromptSubmit", prompt: "from a conversation no start named", ...next });
+      const moved = await call({ op: "session" });
+      await hook({ hook_event_name: "Stop" });
+      const back = await call({ op: "session" });
+      await hook({ hook_event_name: "PostToolUse", agent_id: "helper", ...next });
+      const helped = await call({ op: "session" });
+      await hook({ hook_event_name: "SessionEnd", reason: "clear" });
+      const between = await call({ op: "session" });
+      await hook({ hook_event_name: "SessionStart", source: "clear", ...next });
+      const cleared = await call({ op: "session" });
+      await hook({ hook_event_name: "SessionEnd", reason: "resume", ...next });
+      await hook({ hook_event_name: "SessionStart", source: "resume" });
+      const resumed = await call({ op: "session" });
+      const confirmed = (reply: Record<string, unknown>): unknown => reply.confirmed === true ? reply.sessionId : undefined;
+      check("3p the seat confirms the session its last main event named, and none between two sessions or when an event names another",
+        confirmed(started) === SESSION && moved.sessionId === SESSION && confirmed(moved) === undefined && confirmed(back) === SESSION && confirmed(helped) === SESSION &&
+        confirmed(between) === undefined && confirmed(cleared) === NEXT && confirmed(resumed) === SESSION, { started, moved, back, helped, between, cleared, resumed });
+    }
+    const check3 = async () => (await call({ op: "session" })).sleep as Record<string, unknown> | undefined;
+    // The transcript file stands from the cells above. A path with no file is what Claude names before the first turn.
+    const before = { session_id: UNUSED, transcript_path: transcript.replace(SESSION, UNUSED) };
+    const resumedEmpty = async (source: string) => { await hook({ hook_event_name: "SessionStart", source, ...before }); return check3(); };
+    const reopened = await resumedEmpty("resume");
+    check("3q a reopened session without its file is not called unused", reopened?.ok === true && reopened.sessionId === UNUSED && !("unused" in reopened) && !("sessionFile" in reopened), reopened);
+    await hook({ hook_event_name: "SessionStart", source: "startup" });
+    const cleared = await resumedEmpty("clear");
+    check("3r a session that began empty is called unused until its first turn", cleared?.ok === true && cleared.sessionId === UNUSED && cleared.unused === true, cleared);
+    await hook({ hook_event_name: "UserPromptSubmit", prompt: "first", ...before });
+    await hook({ hook_event_name: "Stop", ...before });
+    const had = await check3();
+    check("3s and not after it, also when its file is missing", had?.ok === true && had.sessionId === UNUSED && !("unused" in had) && !("sessionFile" in had), had);
+    await hook({ hook_event_name: "SessionStart", source: "startup" });
+    const withFile = await check3();
+    check("3t a session whose file stands names the file", withFile?.ok === true && withFile.sessionFile === transcript && !("unused" in withFile), withFile);
     await hook({ hook_event_name: "UserPromptSubmit", prompt: "work" });
     const busy = await call({ op: "quiesce" });
     // Without a handler the control server refuses every quiesce as unsupported; this cell needs the turn's own reason.
     check("3a quiesce during a turn refuses for the turn, not as unsupported", busy.ok === false && typeof busy.reason === "string" && !/not supported/.test(busy.reason), busy);
+    const inTurn = await check3();
+    check("3e the session reply says during a turn what quiesce says", inTurn?.ok === false && inTurn.reason === busy.reason, { inTurn, busy });
     await hook({ hook_event_name: "Stop" });
+    const unsaid = await check3();
+    check("3f a turn end that reports no work outside a turn leaves it unknown", unsaid?.ok === true && unsaid.background === "unknown" &&
+      unsaid.sessionId === SESSION && unsaid.sessionFile === transcript, unsaid);
+    const task = { id: "b1", type: "shell", status: "running", description: "PRIVATE", command: "PRIVATE" }, cron = { id: "c1", schedule: "0 9 * * *", recurring: false, prompt: "PRIVATE" };
+    for (const [cell, work, reason] of [
+      ["3g a running background command", { background_tasks: [task], session_crons: [] }, "a background command is running"],
+      ["3h another background task", { background_tasks: [{ ...task, type: "subagent" }], session_crons: [] }, "a background task is running"],
+      ["3i a wake-up that fires once", { background_tasks: [], session_crons: [cron] }, "a wake-up is scheduled"],
+    ] as const) {
+      await hook({ hook_event_name: "Stop", ...work });
+      const checked = await check3(), asked = await call({ op: "quiesce" });
+      if (asked.ok) await call({ op: "unquiesce" });
+      check(`${cell} refuses the quiesce, and the session reply says the same`, asked.ok === false && asked.reason === reason && checked?.ok === false && checked.reason === reason, { asked, checked });
+    }
+    await hook({ hook_event_name: "Stop", background_tasks: [], session_crons: [{ ...cron, recurring: true }] });
+    const repeats = await check3();
+    check("3j a repeating wake-up holds sleep while Claude Code's version is not known", repeats?.ok === false && repeats.reason === "a repeating wake-up is scheduled", repeats);
+    const reader = createConnection(commandSocketPath(process.pid));
+    reader.on("error", () => {});
+    reader.write(`${JSON.stringify({ op: "hello", mod: CONNECTOR_VERSION, claude: "2.1.330" })}\n`);
+    const ready = await Promise.race([once(reader, "data").then(([data]) => String(data)), wait(5_000)]);
+    const returns = await check3();
+    check("3m on a version that brings it back it does not count", ready?.includes('{"op":"ready"}\n') === true && returns?.ok === true && returns.background === "none", { ready, returns });
+    reader.destroy();
+    await hook({ hook_event_name: "Stop", background_tasks: [], session_crons: [{ ...cron, recurring: true }, cron] });
+    const mixed = await check3();
+    check("3n a wake-up that fires once counts beside a repeating one", mixed?.ok === false && mixed.reason === "a wake-up is scheduled", mixed);
+    await hook({ hook_event_name: "Stop", background_tasks: [], session_crons: [] });
+    const free = await check3();
+    check("3o a turn end that reports an empty list says so", free?.ok === true && free.background === "none", free);
+    await hook({ hook_event_name: "SubagentStop", agent_id: "a1", background_tasks: [task], session_crons: [] });
+    await hook({ hook_event_name: "Stop", agent_id: "a1", background_tasks: [task], session_crons: [] });
+    const nested = await check3();
+    check("3k only the main session's turn end counts", nested?.ok === true && nested.background === "none", nested);
+    await hook({ hook_event_name: "StopFailure", error: "server_error" });
+    const failed = await check3();
+    check("3l after a turn that ended in an error it is unknown", failed?.ok === true && failed.background === "unknown", failed);
     const idle = await call({ op: "quiesce" });
     let recorded: { sessionId?: string } = {};
     try { recorded = JSON.parse(readFileSync(sessionState, "utf8")); } catch { /* checked below */ }

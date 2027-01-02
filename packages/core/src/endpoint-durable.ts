@@ -8,14 +8,14 @@ import type { LifecycleState } from "./endpoint-lifecycle-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
-import { readAcl } from "./acls.js";
 import { endpointChannelRoute, isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { membershipInAllow, isChannelFamily, parsePrincipalKey, lifecycleNameKey, token, parseSubject, subjectMatches } from "./subjects.js";
 import type { CotalMessage } from "./types.js";
-import { AckPolicy, DeliverPolicy } from "@nats-io/jetstream";
+import { AckPolicy, DeliverPolicy, type JsMsg } from "@nats-io/jetstream";
 import { nanos } from "@nats-io/transport-node";
+import { readStored } from "./pull-window.js";
 
 /** What the durable-membership component reads from its endpoint. State is read when it is used, never
  *  copied, and every method is looked up on the endpoint at call time, so a member a caller replaced on
@@ -43,10 +43,10 @@ export class EndpointDurable {
    *  inside one entry, {@link membershipInAllow}). A leader-served read: the handle is opened without
    *  direct reads, so a row narrowed before this read began is the row it returns. */
   async aclAllows(owner: string, lifecycleUid: string, channel: string): Promise<boolean> {
-    const row = await readAcl(await this.parts.durableBackstop.aclRegistry(), owner, lifecycleUid);
-    if (!row || !membershipInAllow(row.record.allowSubscribe, channel, this.conn.pluginChannelsEnabled)) return false;
+    const row = await this.parts.durableBackstop.exactReadAcl(owner, lifecycleUid);
+    if (!row || !membershipInAllow(row.allowSubscribe, channel, this.conn.pluginChannelsEnabled)) return false;
     return !isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel) ||
-      membershipInAllow(row.record.issuedAllowSubscribe ?? [], channel, true);
+      membershipInAllow(row.issuedAllowSubscribe ?? [], channel, true);
   }
 
   /** Idempotently copy the eligible chat messages in `(fromSeqExcl, toSeqIncl]` for `channel` into the
@@ -62,7 +62,8 @@ export class EndpointDurable {
   async catchupCopy(
     owner: string, lifecycleUid: string, channel: string, fromSeqExcl: number, toSeqIncl: number, generation: number,
   ): Promise<number> {
-    if (!this.conn.js || !this.conn.jsm || toSeqIncl <= fromSeqExcl) return 0;
+    const nc = this.conn.nc;
+    if (!nc || !this.conn.js || !this.conn.jsm || toSeqIncl <= fromSeqExcl) return 0;
     const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
     if (route.kind !== "chat") return 0;
     const subject = route.subject("*", "*");
@@ -83,37 +84,36 @@ export class EndpointDurable {
     const cuP = parsePrincipalKey(owner);
     const name = `cu_${cuP ? lifecycleNameKey(cuP.owner, cuP.actor, lifecycleUid) : `${token(owner)}-${lifecycleUid}`}_${generation}`;
     // A failed read throws, leaving the pending row to retry over the same window.
-    await this.parts.consumers.deleteConsumerIfPresent(route.stream, name);
-    await this.conn.jsm.consumers.add(route.stream, {
-      name, filter_subject: subject, ack_policy: AckPolicy.None, mem_storage: true,
-      inactive_threshold: nanos(30_000), deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: fromSeqExcl + 1,
-    });
+    const js = this.conn.js, jsm = this.conn.jsm;
+    const open = async (after = fromSeqExcl) => {
+      await this.parts.consumers.deleteConsumerIfPresent(route.stream, name);
+      await jsm.consumers.add(route.stream, {
+        name, filter_subject: subject, ack_policy: AckPolicy.None, mem_storage: true,
+        inactive_threshold: nanos(30_000), deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: after + 1,
+      });
+      return js.consumers.get(route.stream, name);
+    };
     let copied = 0;
+    const copy = async (m: JsMsg): Promise<void> => {
+      if (hasStoredOrigin(m.headers)) return;
+      let msg: CotalMessage;
+      try { msg = m.json<CotalMessage>(); } catch { return; }
+      const parsed = parseSubject(m.subject);
+      if (!parsed || parsed.kind !== route.kind || !subjectMatches(subject, m.subject)) return;
+      if (route.kind === "chat" && isRoutedPluginChannel(this.conn.pluginChannelsEnabled, parsed.rest)) return;
+      if (!isFromSubjectSender(msg, parsed) || msg.from.id === owner) return;
+      if (!(await stored(parsed.rest))) return;
+      await this.parts.durableBackstop.publishDinbox(owner, lifecycleUid, {
+        msg, channel: parsed.rest, seq: m.seq, reason: "durable-channel", generation, ...(family ? { row: channel } : {}),
+      });
+      copied++;
+    };
     try {
-      const consumer = await this.conn.js.consumers.get(route.stream, name);
-      let pending = (await consumer.info()).num_pending;
-      while (pending > 0) {
-        const want = Math.min(pending, 256);
-        const iter = await consumer.fetch({ max_messages: want, expires: 5_000 });
-        let got = 0;
-        for await (const m of iter) {
-          got++;
-          if (m.seq > toSeqIncl) return copied;
-          if (hasStoredOrigin(m.headers)) continue;
-          let msg: CotalMessage;
-          try { msg = m.json<CotalMessage>(); } catch { continue; }
-          const parsed = parseSubject(m.subject);
-          if (!parsed || parsed.kind !== route.kind || !subjectMatches(subject, m.subject)) continue;
-          if (route.kind === "chat" && isRoutedPluginChannel(this.conn.pluginChannelsEnabled, parsed.rest)) continue;
-          if (!isFromSubjectSender(msg, parsed) || msg.from.id === owner) continue;
-          if (!(await stored(parsed.rest))) continue;
-          await this.parts.durableBackstop.publishDinbox(owner, lifecycleUid, {
-            msg, channel: parsed.rest, seq: m.seq, reason: "durable-channel", generation, ...(family ? { row: channel } : {}),
-          });
-          copied++;
-        }
-        if (got < want) break;
-        pending -= got;
+      for await (const m of readStored(nc, open)) {
+        if (m.seq > toSeqIncl) break;
+        await copy(m);
+        // Nothing after this one belongs to the copy, so another pull could only fail it.
+        if (m.seq === toSeqIncl) break;
       }
     } finally {
       await this.parts.consumers.deleteConsumerIfPresent(route.stream, name);

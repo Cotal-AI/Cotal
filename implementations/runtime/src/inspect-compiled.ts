@@ -1,5 +1,5 @@
 import {
-  ENGINE_LANGUAGE_VERSION,
+  isCompiledLanguageVersion,
   WALKER_LANGUAGE_VERSION,
   RunDivergence,
   ScopeBranchMissing,
@@ -13,7 +13,7 @@ import {
 import { resolveWorkerEntry } from "./engine-host.js";
 
 export function assertPlanningVersion(pins: RunPins): void {
-  if (pins.languageVersion !== WALKER_LANGUAGE_VERSION && pins.languageVersion !== ENGINE_LANGUAGE_VERSION)
+  if (pins.languageVersion !== WALKER_LANGUAGE_VERSION && !isCompiledLanguageVersion(pins.languageVersion))
     throw new RuntimeFault("L5023", `planning does not support recorded language version ${pins.languageVersion}`);
 }
 
@@ -27,7 +27,9 @@ export async function inspectCompiled(req: {
   readonly file?: string;
 }): Promise<{ orphans: readonly JournalEntry[]; reachedCut: boolean; error?: Error }> {
   const { module } = transform(req.source, req.file !== undefined ? { file: req.file } : {});
-  const result = await runInWorker({ ...req, module, handler: "inspection" }, { entry: resolveWorkerEntry() }).done;
+  const compiledVersion = req.pins.languageVersion;
+  if (!isCompiledLanguageVersion(compiledVersion)) throw new RuntimeFault("L5023", `compiled planning does not support version ${compiledVersion}`);
+  const result = await runInWorker({ ...req, module, compiledVersion, handler: "inspection" }, { entry: resolveWorkerEntry() }).done;
   const snapshot = result.inspection;
   if (snapshot === undefined) throw new Error("compiled inspection returned no journal snapshot");
   const exit = snapshot.exit;

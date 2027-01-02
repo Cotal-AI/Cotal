@@ -167,6 +167,11 @@ const permission = (input: unknown, extra: Record<string, unknown> = {}): HookEv
 const batch = (calls: { tool_name?: unknown; tool_input?: unknown; tool_response?: unknown }[], extra: Record<string, unknown> = {}): HookEvent =>
   ({ ...BASE, hook_event_name: "PostToolBatch", tool_calls: calls.map((c, i) => ({ tool_use_id: `toolu_${i}`, tool_response: "ok", ...c })), ...extra });
 const bash = (command: string) => ({ tool_name: "Bash", tool_input: { command } });
+/** Claude begins call `id`, right before it asks about it. */
+const begins = (id: string, command: string, extra: Record<string, unknown> = {}): HookEvent =>
+  ({ ...BASE, hook_event_name: "PreToolUse", tool_use_id: id, ...bash(command), ...extra });
+/** The batch that lists the calls `ids` as over. */
+const over = (ids: string[], extra: Record<string, unknown> = {}): HookEvent => batch(ids.map((id) => ({ ...bash("over"), tool_use_id: id })), extra);
 const stop = (): HookEvent => ({ ...BASE, hook_event_name: "Stop", stop_hook_active: false });
 const subagentStop = (agent_id: string): HookEvent =>
   ({ ...BASE, hook_event_name: "SubagentStop", agent_id, agent_type: "general-purpose", agent_transcript_path: "/tmp/a.jsonl", stop_hook_active: false });
@@ -296,10 +301,73 @@ for (const [option, note, out] of [["allow", undefined, ALLOW_OUT], ["deny", "no
   check("end with nothing attempted and the hook's connection gone: nothing is written", writes.length === 0, writes);
 }
 
-// ---- no batch settles a prompt ------------------------------------------------------------------
-// A batch names calls by tool and input. Another request can carry the same tool and input, so a
-// batch is never evidence about one prompt: every shape below leaves every prompt as it was.
-console.log("\nno PostToolBatch settles a prompt");
+// ---- a call that is over closes its prompt ------------------------------------------------------
+// Nobody tells Cotal that somebody answered in the terminal. The call's own end does.
+console.log("\na call that is over closes the prompt it asked");
+{
+  const w = world();
+  fire(w, begins("t1", "make a"));
+  const first = await hold(w, permission({ command: "make a" }));
+  check("answered in the terminal, its command still running: the prompt stays open", isOpen(state(w, first.id)), state(w, first.id));
+  const seq = list(w).seq;
+  fire(w, over(["t1"]));
+  await flush();
+  check("its call is over and the turn goes on: withdrawn, seen none, the hook gets {} and the list has a new revision",
+    closedAs(state(w, first.id), { kind: "withdrawn", seen: NONE }) && isDeepStrictEqual(first.h.output, {}) && list(w).open.length === 0 && list(w).seq > seq, state(w, first.id));
+  fire(w, begins("t2", "make b"));
+  const second = await hold(w, permission({ command: "make b" }));
+  check("the next question of the same turn stands alone", isDeepStrictEqual(openIds(w), [second.id]), openIds(w));
+  fire(w, over(["t1"]));
+  await flush();
+  check("a batch of the earlier call moves nothing", isOpen(state(w, second.id)), state(w, second.id));
+}
+{
+  const w = world();
+  fire(w, begins("t1", "same"));
+  fire(w, begins("t2", "same"));
+  fire(w, begins("t3", "same", { agent_id: "agent-1" }));
+  const main = await hold(w, permission({ command: "same" }));
+  const sub = await hold(w, permission({ command: "same" }, { agent_id: "agent-1" }));
+  fire(w, over(["t2"]));
+  await flush();
+  check("two unfinished calls with one name and input: the end of one closes nothing", isOpen(state(w, main.id)) && isOpen(state(w, sub.id)), [state(w, main.id), state(w, sub.id)]);
+  fire(w, over(["t1"]));
+  await flush();
+  check("... the end of both closes the main thread's, and the subagent's stays",
+    closedAs(state(w, main.id), { kind: "withdrawn", seen: NONE }) && isOpen(state(w, sub.id)), [state(w, main.id), state(w, sub.id)]);
+  fire(w, over(["t3"], { agent_id: "agent-1" }));
+  await flush();
+  check("... and the subagent's closes with its own call", closedAs(state(w, sub.id), { kind: "withdrawn", seen: NONE }), state(w, sub.id));
+}
+{
+  const w = world();
+  fire(w, begins("t1", "other"));
+  const unknown = await hold(w, permission({ command: "asked" }));
+  fire(w, over(["t1"]));
+  await flush();
+  check("no announced call has its name and input: another call's end closes nothing", isOpen(state(w, unknown.id)), state(w, unknown.id));
+  fire(w, begins("t2", "sent"));
+  const sent = await hold(w, permission({ command: "sent" }));
+  void answer(w, sent.id, "allow");
+  await flush();
+  receipt(w, sent.h);
+  await flush();
+  fire(w, over(["t2"]));
+  await flush();
+  check("a prompt answered here keeps its answer when its call is over", isSent(state(w, sent.id), "delivered", "allow"), state(w, sent.id));
+  fire(w, begins("t3", "again"));
+  fire(w, stop());
+  fire(w, begins("t4", "again"));
+  const next = await hold(w, permission({ command: "again" }));
+  fire(w, over(["t4"]));
+  await flush();
+  check("a call left over from an ended turn does not hold a later prompt open", closedAs(state(w, next.id), { kind: "withdrawn", seen: NONE }), state(w, next.id));
+}
+
+// ---- a batch settles nothing by name and input ---------------------------------------------------
+// Another request can carry the same tool and input, so without a call Claude announced, a batch is no
+// evidence about one prompt: every shape below leaves every prompt as it was.
+console.log("\nno PostToolBatch settles a prompt by its name and input");
 {
   const w = world();
   const open1 = await hold(w, permission({ command: "s" }));

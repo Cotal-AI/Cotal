@@ -11,11 +11,12 @@
  *  - C1 custodied-move-happy: load-and-auth preflight -> hold-service -> release-custody (counts + words only) -> stop -> launch -> verifies captured lifecycle uids.
  *  - C2 preflight-load-and-auth-refused-keeps-old: failing load-and-authenticate preflight run (claims nothing) before release-custody sends zero hold/release/stop and keeps old Manager.
  *  - C3 parent-ipc-release-custody-fence: release-custody is parent IPC only and bound to the attempt's hold-service fence; missing hold or mismatched attempt replies ok:false and releases zero seats.
- *  - C4 unconfirmed-release-no-stop: unconfirmed release ("no reply") sends zero stop, aborts hold-service, keeps old Manager with moveNote undefined.
+ *  - C4 unconfirmed-release-no-stop: unconfirmed release ("no reply") sends zero stop, aborts hold-service, and keeps the old Manager.
  *  - C5 partial-release-reclaim: seat 1 held + seat 2 not held sends zero stop, re-claims seat 1 under old Manager via adoptReleasedSeats(), aborts hold-service, keeps all lifecycle uids.
  *  - C5b abort-after-release-timeout-reclaims: release-custody releases both seats on the Manager while reply is lost/timed out -> daemon sends abort -> abort re-claims both seats under old Manager with zero stop.
  *  - C5c foreign-abort-refused-while-custody-released: release-custody under attempt A then abort under attempt B is refused (ok:false), zero reclaims, seats stay released.
  *  - C6a transient-work-in-flight-retries-and-moves: bounded work in flight defers with moveNote undefined, then retries on the next tick once cleared and moves.
+ *  - C6a2 a-move-that-gives-up-tells-the-watchers: a move that finds a workflow effect after its hold aborts and notifies the status watchers once the Manager is no longer marked as stopping.
  *  - C6b asleep-sleeper-moves-without-skip: Manager holding a durable state="asleep" v2 seat record alongside a custodied seat moves cleanly with moveNote undefined.
  *  - C6b2 asleep-only-manager-moves: Manager holding zero running seats and one durable state="asleep" v2 seat record moves cleanly instead of falling between idle and custodied movers.
  *  - W4 asleep-only-plus-active-workflow-handover: Manager holding zero running seats, one durable state="asleep" v2 sleeper, and one parked checkpoint workflow sends release-custody before stop so the run stays running/pending (not released/consumed by old gen) and completes once on generation 2.
@@ -50,7 +51,7 @@
  *  - C7c duplicate-custody-dirs-adopt-pointer-and-hold-stale: pointer's dir is adopted, stale same-name custody dir is reported in the held census and untouched with zero signals, and an unreadable seat record with a valid pointer is visibly held and retried.
  *  - C8 post-boot-retry-and-permanent-refusal: transient adopt failure retries on bounded backoff until adopted; typed permanent refusal stops immediately without retrying.
  *  - C8b imperative-options-adopt-running-seat: a running released seat with unresolved launch-option keys is adopted after real retained authority validation; its keys remain and a later relaunch still refuses.
- *  - C8c pending-adoption-warning-is-sanitized: the daemon observes a released seat missing from the successor and prints its name with the fixed adoption-pending reason.
+ *  - C8c pending-adoption-warning-is-sanitized: the daemon reports how many released seats the successor has not confirmed adopting.
  *  - C8d/C8e older-writer integrity: a missing or changed retained config holds a live seat, while an otherwise identical control adopts.
  *  - C9 transition-load-and-auth-non-rotating-idp: transition source (0.206.0, no release-custody) runs load-and-auth preflight (claims nothing), keeps idp-sessions.json byte-identical, stops cooperatively with zero SIGKILL, and adopts from custodyRoot().
  *  - T1 transition-0206-active-workflow-no-gate-no-stopping-then-moves-when-idle: transition source (0.206.0) with held seat and active workflow sends zero arm-workflow-gate/hold-service/release-custody/stop, never sets stopping or moving, logs at most one factual line per Manager, and moves via cooperative stop once inspect reports no workflow.
@@ -70,7 +71,8 @@ import { bootToken, processStartToken, recordPath, socketPath } from "@cotal-ai/
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import "@cotal-ai/connector-claude-code";
-import { createIdleMover, moveNote, type MoverDeps } from "../daemon/manager-move.js";
+import { createIdleMover, type MoverDeps } from "../daemon/manager-move.js";
+import { moveNote } from "../daemon/manager-move-note.js";
 import { GenerationRefusalError, hostedManagerChildren, parseGenerationRefusalReason } from "../daemon/manager-children.js";
 import { decodeExternalFrame, guardedFrame } from "../daemon/manager-supervisor.js";
 import { ManagerUnit } from "../daemon/manager-unit.js";
@@ -100,6 +102,7 @@ const LINES = [
   "C5b abort-after-release-timeout-reclaims",
   "C5c foreign-abort-refused-while-custody-released",
   "C6a transient-work-in-flight-retries-and-moves",
+  "C6a2 a-move-that-gives-up-tells-the-watchers",
   "C6b asleep-sleeper-moves-without-skip",
   "C6b2 asleep-only-manager-moves",
   "W4 asleep-only-plus-active-workflow-handover",
@@ -138,6 +141,14 @@ const LINES = [
   "C8d older-writer-missing-config-held",
   "C8e older-writer-changed-config-held",
   "C9 transition-load-and-auth-non-rotating-idp",
+  "C9b cooperative-stop-keeps-reason-until-exit",
+  "C9c cooperative-stop-still-answering-retries",
+  "C2b prior-note-hidden-during-stops",
+  "C2c ineligible-manager-clears-note",
+  "C2d retry-note-expires-without-an-attempt",
+  "C2e transient-idle-probe-keeps-custodied-note",
+  "C6a3 no-successor-when-old-manager-exits-after-hold",
+  "C6a4 space-turned-off-after-hold-stays-off",
   "T1 transition-0206-active-workflow-no-gate-no-stopping-then-moves-when-idle",
   "T2 transition-0206-effect-in-flight-no-arm-gate-no-stopping",
   "C10 transition-old-runtime-recovery",
@@ -258,7 +269,7 @@ async function olderWriterIntegrityPair(mutation: "missing" | "changed") {
       let entryBuilder!: PreservedResume;
       const writer = new Preservation(config, {
         agents: () => writerAgents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
         resumeEntryOf: (agent: ManagedAgent) => entryBuilder.resumeEntryOf(agent),
       } as unknown as PreservationDeps, state, { seatStop: {} as never });
@@ -271,8 +282,9 @@ async function olderWriterIntegrityPair(mutation: "missing" | "changed") {
       }
       successor = new Preservation(config, {
         agents: () => successorAgents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
+        retirementPending: () => false,
         validateRetainedAuthority: async () => { authorityChecks++; return {}; },
         watchExit: () => {},
       } as unknown as PreservationDeps, state, { seatStop: {} as never });
@@ -348,12 +360,16 @@ function createMoverFixture(opts: {
   workflowsActive?: boolean;
   workflowEffectInFlight?: boolean;
   workflowStepStuck?: boolean;
+  /** A workflow effect starts between the hold and the check after it, so the move gives up there. */
+  effectAfterHold?: boolean;
+  seatCountAfterHold?: number;
   lifecycleInFlight?: number;
   reservedLaunches?: number;
   sleeperState?: "asleep" | "waking";
   delayedAdoptProbe?: boolean;
   neverAdoptProbe?: boolean;
   preflightLoadAuthFails?: boolean;
+  cooperativeStopPending?: "still-answering" | "stopping";
   transitionSourceNoReleaseOp?: boolean;
   newLaunchFails?: boolean;
   failLaunchCount?: number;
@@ -400,16 +416,20 @@ function createMoverFixture(opts: {
   let fenced = false;
   let released = false;
   let oldSeats = opts.seats.length;
+  let seatCountAfterHold = opts.seatCountAfterHold;
+  let effectAfterHold = opts.effectAfterHold;
   let releaseConfirmedBeforeStop = false;
   let stopSawZeroSeats = false;
   let sigkillEscalated = false;
   let postLaunchProbes = 0;
   let preflightLoadAuthCalls = 0;
+  let preflightLoadAuthFails = opts.preflightLoadAuthFails;
+  let cooperativeStopRequested = false;
   let oldRuntimeRecoveryLaunches = 0;
   let scheduled = 0;
   let launchAttempts = 0;
   let sawRefused = false;
-  const custody = opts.custody ?? "custodied";
+  let custody = opts.custody ?? "custodied";
   let workflowsActive = opts.workflowsActive ?? false;
   let workflowEffectInFlight = opts.workflowEffectInFlight ?? false;
   let lifecycleInFlight = opts.lifecycleInFlight ?? 1;
@@ -417,6 +437,8 @@ function createMoverFixture(opts: {
 
   const calls: string[] = [];
   const logged: string[] = [];
+  const notices: boolean[] = [];
+  const noticedMoves: Array<string | undefined> = [];
   const realLog = console.log;
   console.log = (...args: unknown[]) => {
     const line = args.join(" ");
@@ -512,8 +534,10 @@ function createMoverFixture(opts: {
         return res;
       }
       if (op === "inspect") {
+        if (!live.child) return undefined;
+        if (cooperativeStopRequested && opts.cooperativeStopPending === "stopping") return undefined;
         return {
-          seats: oldSeats,
+          seats: fenced && !released ? seatCountAfterHold ?? oldSeats : oldSeats,
           workflowsActive,
           ...(workflowEffectInFlight ? { workflowEffectInFlight: true } : {}),
           knowsGate: true as const,
@@ -532,6 +556,7 @@ function createMoverFixture(opts: {
           throw new Error("workflow effect in flight");
         }
         fenced = true;
+        if (effectAfterHold) workflowEffectInFlight = true;
         return undefined;
       }
       if (op === "prepare") {
@@ -567,6 +592,7 @@ function createMoverFixture(opts: {
     resume: () => {},
     stop: async (l: Live) => {
       calls.push("stop");
+      l.view = { ...l.view, state: "stopping" };
       await opts.onStop?.();
       releaseConfirmedBeforeStop = released;
       stopSawZeroSeats = oldSeats === 0;
@@ -575,6 +601,11 @@ function createMoverFixture(opts: {
     stopCooperative: async (l: Live) => {
       calls.push("stop-cooperative");
       sigkillEscalated = false;
+      if (opts.cooperativeStopPending) {
+        cooperativeStopRequested = true;
+        l.view = { ...l.view, state: "stopping" };
+        return false;
+      }
       l.child = undefined;
     },
     launch: async (l: Live) => {
@@ -601,7 +632,7 @@ function createMoverFixture(opts: {
     probeReplacementBoot: async () => {
       calls.push("preflight-load-auth");
       preflightLoadAuthCalls++;
-      if (opts.preflightLoadAuthFails) throw new Error("replacement load-and-authenticate preflight failed");
+      if (preflightLoadAuthFails) throw new Error("replacement load-and-authenticate preflight failed: private-fixture-text");
     },
     failed: (l: Live) => {
       l.view = { ...l.view, state: "refused" };
@@ -609,8 +640,14 @@ function createMoverFixture(opts: {
       return l.view;
     },
     schedule: () => { scheduled++; },
-    refresh: async () => ({}),
-    notify: () => {},
+    refresh: async () => {
+      if (live.child && !live.stopping) {
+        live.view = { ...live.view, state: "answering" };
+        extendedDeps.notify();
+      }
+      return live.view;
+    },
+    notify: () => { notices.push(live.stopping); noticedMoves.push(moveNote(live, time).next); },
     root: () => root,
     intent: () => intent,
     mismatch: () => undefined,
@@ -623,11 +660,19 @@ function createMoverFixture(opts: {
     root,
     idpSessionsFile,
     live,
+    note: (observed = live) => moveNote(observed, time).next,
     oldChild,
     newChild,
     recoveredChild,
     calls,
     logged,
+    /** Whether the Manager was marked as stopping, at each notice to the status watchers. */
+    notices,
+    noticedMoves,
+    clearPreflightFailure: () => { preflightLoadAuthFails = false; },
+    setCustody: (next: typeof custody) => { custody = next; },
+    clearEffectAfterHold: () => { effectAfterHold = false; workflowEffectInFlight = false; },
+    setSeatCountAfterHold: (count?: number) => { seatCountAfterHold = count; },
     count: (name: string) => calls.filter((c) => c === name).length,
     nonInspectCalls: () => calls.filter((c) => c !== "inspect"),
     releaseConfirmedBeforeStop: () => releaseConfirmedBeforeStop,
@@ -698,10 +743,11 @@ try {
         seq[4] === "launch";
       const onNewVersion = f.live.child instanceof ManagerUnit && f.live.child.version === "0.207.0";
       const verifiedAdopted = f.postLaunchProbes() >= 2;
-      const noNote = moveNote(f.live).next === undefined;
+      const noNote = f.note() === undefined;
+      const loggedMove = f.logged.length === 1 && f.logged[0].includes("The replacement started.");
       grade(
         LINES[0],
-        seqOk && f.releaseConfirmedBeforeStop() && f.stopSawZeroSeats() && onNewVersion && verifiedAdopted && noNote,
+        seqOk && f.releaseConfirmedBeforeStop() && f.stopSawZeroSeats() && onNewVersion && verifiedAdopted && noNote && loggedMove,
         {
           seqOk,
           preflightCalls: f.preflightLoadAuthCalls(),
@@ -710,6 +756,7 @@ try {
           onNewVersion,
           postProbes: f.postLaunchProbes(),
           noNote,
+          loggedMove,
         },
       );
     } finally {
@@ -717,8 +764,7 @@ try {
     }
   }
 
-  // C8c: the daemon observes a successor that did not adopt a released seat and emits one named,
-  // bounded warning without an underlying runtime or authority error.
+  // C8c: adoption still unconfirmed when the move returns is reported as a count.
   {
     const f = createMoverFixture({
       seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
@@ -727,9 +773,9 @@ try {
     try {
       await f.tick(0);
       await f.ticks(65);
-      const expected = "machine daemon: hosted Manager for demo has not adopted released seat(s) seatA yet (reason adoption-pending); it keeps retrying in the background";
-      const named = f.logged.filter((line) => line === expected).length === 1;
-      grade("C8c pending-adoption-warning-is-sanitized", named && f.postLaunchProbes() > 0, { named, postProbes: f.postLaunchProbes() });
+      const expected = "machine daemon: hosted Manager move for demo. The replacement started. Adoption is unconfirmed for 1 released seat.";
+      const countOnly = f.logged.length === 1 && f.logged[0] === expected;
+      grade("C8c pending-adoption-warning-is-sanitized", countOnly && f.postLaunchProbes() > 0, { countOnly, postProbes: f.postLaunchProbes() });
     } finally {
       f.done();
     }
@@ -744,6 +790,19 @@ try {
     try {
       await f.tick(0);
       await f.ticks(65);
+      const note = f.note();
+      const retryAt = f.live.moveRetryAt;
+      const matchingLog = f.logged.length === 1 && f.logged[0].includes("Replacement boot check failed.");
+      const notified = note !== undefined && f.noticedMoves.at(-1) === note;
+      const oldAgents = f.live.agents;
+      f.live.agents = undefined;
+      await f.tick();
+      f.live.agents = oldAgents;
+      await f.ticks(285);
+      const retained = note?.includes("Replacement boot check failed.") === true && f.note() === note && f.logged.length === 1;
+      const replacement = makeUnit("0.206.1", f.oldChild.pid);
+      const hiddenForReplacement = f.note({ ...f.live, child: replacement }) === undefined;
+      replacement.release();
       const ok =
         f.preflightLoadAuthCalls() === 1 &&
         f.count("hold-service") === 0 &&
@@ -751,17 +810,94 @@ try {
         f.count("stop") === 0 &&
         f.count("launch") === 0 &&
         f.live.child === f.oldChild &&
-        moveNote(f.live).next === undefined;
-      grade(LINES[1], ok, {
+        retryAt === 1_360_000;
+      const privateText = [...f.logged, note ?? ""].some(line => line.includes("private-fixture-text"));
+      f.clearPreflightFailure();
+      await f.ticks(75);
+      const cleared = f.live.child === f.newChild && f.live.moveBlock === undefined && f.note() === undefined;
+      grade(LINES[1], ok && matchingLog && notified && retained && hiddenForReplacement && !privateText && cleared, {
+        matchingLog, notified, retained, hiddenForReplacement, privateText, cleared,
         preflightCalls: f.preflightLoadAuthCalls(),
-        holds: f.count("hold-service"),
-        releases: f.count("release-custody"),
-        stops: f.count("stop"),
-        keptOld: f.live.child === f.oldChild,
+        keptWithoutTouching: ok,
       });
     } finally {
       f.done();
     }
+  }
+
+  {
+    let duringMoveStop: string | undefined;
+    const f = createMoverFixture({
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      preflightLoadAuthFails: true,
+      onStop: () => { duringMoveStop = f.note(); },
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(60);
+      const hadNote = f.note()?.includes("Replacement boot check failed.") === true;
+      const duringUnrelatedStop = f.note({ ...f.live, stopping: true, view: { ...f.live.view, state: "stopping" } });
+      f.clearPreflightFailure();
+      await f.ticks(300);
+      const unrelatedClear = duringUnrelatedStop === undefined;
+      const moveClear = duringMoveStop === undefined && f.count("stop") === 1;
+      grade("C2b prior-note-hidden-during-stops", hadNote && unrelatedClear && moveClear, { hadNote, unrelatedClear, moveClear });
+    } finally { f.done(); }
+  }
+
+  {
+    const cleared = { outsideCustody: false, transitionWorkflow: false };
+    for (const kind of ["outsideCustody", "transitionWorkflow"] as const) {
+      const f = createMoverFixture({
+        seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+        preflightLoadAuthFails: true,
+        oldVersion: kind === "transitionWorkflow" ? "0.206.0" : undefined,
+      });
+      try {
+        await f.tick(0);
+        await f.ticks(60);
+        const hadNote = f.note() !== undefined;
+        const notices = f.noticedMoves.length;
+        if (kind === "outsideCustody") f.setCustody("legacy");
+        else f.setWorkflowsActive(true);
+        await f.tick();
+        cleared[kind] = hadNote && f.live.moveBlock === undefined && f.note() === undefined &&
+          f.noticedMoves.length === notices + 1 && f.noticedMoves.at(-1) === undefined;
+      } finally { f.done(); }
+    }
+    grade("C2c ineligible-manager-clears-note", cleared.outsideCustody && cleared.transitionWorkflow, cleared);
+  }
+
+  {
+    const f = createMoverFixture({
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      preflightLoadAuthFails: true,
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(60);
+      const hadNote = f.note() !== undefined;
+      const notices = f.noticedMoves.length;
+      f.live.agents = undefined;
+      await f.tick(300_000);
+      const expired = f.live.moveBlock === undefined && f.note() === undefined && f.noticedMoves.length === notices + 1;
+      const noAttempt = f.preflightLoadAuthCalls() === 1;
+      grade("C2d retry-note-expires-without-an-attempt", hadNote && expired && noAttempt, { hadNote, expired, noAttempt });
+    } finally { f.done(); }
+  }
+
+  {
+    const f = createMoverFixture({ seats: [], workflowsActive: true, preflightLoadAuthFails: true });
+    try {
+      await f.tick(0);
+      await f.ticks(60);
+      const note = f.note();
+      f.setWorkInFlight(2, 0);
+      await f.tick();
+      const retained = note?.includes("Replacement boot check failed.") === true && f.note() === note;
+      const noAttempt = f.preflightLoadAuthCalls() === 1;
+      grade("C2e transient-idle-probe-keeps-custodied-note", retained && noAttempt, { retained, noAttempt });
+    } finally { f.done(); }
   }
 
   // C3: release-custody is parent IPC only and bound to the attempt's hold-service fence; missing hold or mismatch releases zero seats.
@@ -817,7 +953,7 @@ try {
     });
   }
 
-  // C4: unconfirmed release ("no reply") sends zero stop, aborts hold-service, keeps old Manager with moveNote undefined.
+  // C4: unconfirmed release ("no reply") sends zero stop, aborts hold-service, and keeps the old Manager.
   {
     const f = createMoverFixture({
       seats: [
@@ -836,13 +972,11 @@ try {
         seq[2] === "release-custody" &&
         seq[3] === "abort";
       const keptOld = f.live.child === f.oldChild && f.live.stopping === false && f.live.moving === undefined;
-      const noNote = moveNote(f.live).next === undefined;
-      grade(LINES[3], seqOk && f.count("stop") === 0 && f.count("launch") === 0 && keptOld && noNote, {
+      grade(LINES[3], seqOk && f.count("stop") === 0 && f.count("launch") === 0 && keptOld, {
         seqOk,
         stops: f.count("stop"),
         launches: f.count("launch"),
         keptOld,
-        noNote,
       });
     } finally {
       f.done();
@@ -904,9 +1038,10 @@ try {
     const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
     const deps = {
       agents: () => agents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
+      retirementPending: () => false,
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
     } as unknown as PreservationDeps;
@@ -1035,9 +1170,10 @@ try {
     const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
     const deps = {
       agents: () => agents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
+      retirementPending: () => false,
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
     } as unknown as PreservationDeps;
@@ -1075,7 +1211,7 @@ try {
         await handle({ kind: "machine-generation", attemptId: "att-timeout", op: "hold-service" });
         await handle({ kind: "machine-generation", attemptId: "att-timeout", op: "release-custody" });
         // Simulate reply lost / 15 s timeout on the daemon side even though the Manager released both seats.
-        return false;
+        throw new Error("private-fixture-text");
       },
       onAbort: async () => {
         await handle({ kind: "machine-generation", attemptId: "att-timeout", op: "abort" });
@@ -1085,6 +1221,12 @@ try {
       await f.tick(0);
       await f.ticks(65);
       const sameUids = agents.size === 2 && agents.get("seatA")?.lifecycleUid === UID_A && agents.get("seatB")?.lifecycleUid === UID_B;
+      const note = f.note();
+      const matchingLog = f.logged.length === 1 && f.logged[0].includes("Custody release was not confirmed.");
+      const notified = note !== undefined && f.noticedMoves.at(-1) === note;
+      await f.tick();
+      const retained = note?.includes("Custody release was not confirmed.") === true && f.note() === note && f.logged.length === 1;
+      const privateText = [...f.logged, note ?? ""].some(line => /private-fixture-text|seatA|seatB/.test(line));
       const ok =
         f.count("release-custody") === 1 &&
         f.count("abort") === 1 &&
@@ -1092,7 +1234,8 @@ try {
         reclaimCalls === 2 &&
         sameUids &&
         f.live.child === f.oldChild;
-      grade("C5b abort-after-release-timeout-reclaims", ok, {
+      grade("C5b abort-after-release-timeout-reclaims", ok && matchingLog && notified && retained && !privateText, {
+        matchingLog, notified, retained, privateText,
         releases: f.count("release-custody"),
         aborts: f.count("abort"),
         stops: f.count("stop"),
@@ -1148,9 +1291,10 @@ try {
     const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
     const deps = {
       agents: () => agents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
+      retirementPending: () => false,
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
     } as unknown as PreservationDeps;
@@ -1208,7 +1352,7 @@ try {
     try {
       await f.tick(0);
       await f.ticks(20);
-      const deferredCleanly = f.count("hold-service") === 0 && f.count("stop") === 0 && moveNote(f.live).next === undefined;
+      const deferredCleanly = f.count("hold-service") === 0 && f.count("stop") === 0 && f.note() === undefined;
       f.setWorkInFlight(1, 0);
       await f.ticks(65);
       const movedAfterClear =
@@ -1228,6 +1372,103 @@ try {
     }
   }
 
+  // C6a2: while a move holds the Manager, its agent list reads as unreadable. A move that gives up after the hold tells the watchers that the list is back.
+  {
+    const f = createMoverFixture({
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      effectAfterHold: true,
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(65);
+      const gaveUp = f.count("hold-service") === 1 && f.count("abort") === 1 && f.count("stop") === 0 && f.live.child === f.oldChild && !f.live.stopping;
+      const note = f.note();
+      const matchingLog = f.logged.length === 1 && f.logged[0].includes("A workflow effect was in flight.");
+      const notified = note !== undefined && f.notices.at(-1) === false && f.noticedMoves.at(-1) === note;
+      f.clearEffectAfterHold();
+      await f.tick();
+      const retained = note?.includes("A workflow effect was in flight.") === true && f.note() === note && f.logged.length === 1;
+      f.setSeatCountAfterHold(2);
+      await f.ticks(285);
+      const noEarlyRetry = f.count("hold-service") === 1 && f.note() === note;
+      await f.tick();
+      const newReason = "The seat count changed from 1 to 2.";
+      const replaced = f.live.child === f.oldChild && f.count("stop") === 0 && f.count("abort") === 2 &&
+        f.note()?.includes(newReason) === true && f.logged.length === 2 && f.logged[1].includes(newReason);
+      grade("C6a2 a-move-that-gives-up-tells-the-watchers", gaveUp && matchingLog && notified && retained && noEarlyRetry && replaced, { gaveUp, matchingLog, notified, retained, noEarlyRetry, replaced });
+    } finally {
+      f.done();
+    }
+  }
+
+  {
+    const f = createMoverFixture({
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      oldVersion: "0.206.0",
+      cooperativeStopPending: "stopping",
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(65);
+      const note = f.note();
+      const notified = note !== undefined && f.noticedMoves.at(-1) === note;
+      await f.tick(300_000);
+      const kept = f.live.child === f.oldChild && f.count("stop-cooperative") === 1 && f.count("stop") === 0 &&
+        f.count("launch") === 0 && f.count("abort") === 0 && f.live.stopping && f.logged.length === 1 &&
+        note?.includes("Waiting for the old Manager to exit.") === true && f.note() === note;
+      f.live.child = undefined;
+      const hiddenAfterExit = f.note() === undefined;
+      grade("C9b cooperative-stop-keeps-reason-until-exit", kept && notified && hiddenAfterExit, { kept, notified, hiddenAfterExit });
+    } finally { f.done(); }
+  }
+
+  {
+    const f = createMoverFixture({
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      oldVersion: "0.206.0",
+      cooperativeStopPending: "still-answering",
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(60);
+      const answering = String(f.live.view.state) === "answering" && !f.live.stopping &&
+        f.note()?.includes("The old Manager still answers.") === true;
+      await f.ticks(295);
+      const noEarlyRetry = f.count("stop-cooperative") === 1;
+      await f.tick();
+      const retried = f.count("stop-cooperative") === 2 && f.count("abort") === 2;
+      grade("C9c cooperative-stop-still-answering-retries", answering && noEarlyRetry && retried, { answering, noEarlyRetry, retried });
+    } finally { f.done(); }
+  }
+
+  {
+    const f = createMoverFixture({
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      onHoldService: async () => { f.live.child = undefined; },
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(60);
+      const accurateLog = f.logged.length === 1 && f.logged[0].includes("The old Manager exited before the move could finish.");
+      const noStop = f.count("release-custody") === 0 && f.count("stop") === 0;
+      grade("C6a3 no-successor-when-old-manager-exits-after-hold", accurateLog && noStop && f.note() === undefined, { accurateLog, noStop });
+    } finally { f.done(); }
+  }
+
+  {
+    const f = createMoverFixture({
+      seats: [{ name: "seatA", lifecycleUid: UID_A, defaultAction: "release-custody", releaseWord: "held" }],
+      // The removal of a space: its hosting file goes first, then the Manager is marked as stopping and stopped.
+      onHoldService: async () => { rmSync(join(f.root, "manager-host.json")); f.live.stopping = true; f.live.child = undefined; },
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(60);
+      const noStart = f.scheduled() === 0 && f.count("launch") === 0, markStays = f.live.stopping;
+      grade("C6a4 space-turned-off-after-hold-stays-off", f.count("hold-service") === 1 && noStart && markStays, { held: f.count("hold-service"), scheduled: f.scheduled(), markStays });
+    } finally { f.done(); }
+  }
+
   // C6b: Manager holding a durable state="asleep" v2 seat record alongside a custodied seat moves cleanly.
   {
     const f = createMoverFixture({
@@ -1244,7 +1485,7 @@ try {
         f.count("launch") === 1 &&
         f.live.child instanceof ManagerUnit &&
         f.live.child.version === "0.207.0" &&
-        moveNote(f.live).next === undefined;
+        f.note() === undefined;
       grade("C6b asleep-sleeper-moves-without-skip", moved, {
         holds: f.count("hold-service"),
         releases: f.count("release-custody"),
@@ -1270,11 +1511,11 @@ try {
         f.count("launch") === 1 &&
         f.live.child instanceof ManagerUnit &&
         f.live.child.version === "0.207.0" &&
-        moveNote(f.live).next === undefined;
+        f.note() === undefined;
       grade("C6b2 asleep-only-manager-moves", moved, {
         stops: f.count("stop"),
         launches: f.count("launch"),
-        noNote: moveNote(f.live).next === undefined,
+        noNote: f.note() === undefined,
       });
     } finally {
       f.done();
@@ -1654,7 +1895,7 @@ try {
         f.count("launch") === 1 &&
         f.live.child instanceof ManagerUnit &&
         f.live.child.version === "0.207.0" &&
-        moveNote(f.live).next === undefined;
+        f.note() === undefined;
       if (movedToNew) {
         runEpoch = 2;
         if (scenario.rerunsUnjournaledWorkByDesign) uncommittedComputeRuns++;
@@ -1708,7 +1949,7 @@ try {
         f.count("hold-service") === 0 &&
         f.count("stop") === 0 &&
         f.live.child === f.oldChild &&
-        moveNote(f.live).next === undefined;
+        f.note() === undefined;
       block1.release();
       await p1;
       const writesAfterStep1 = sys.broker.noticeWrites;
@@ -1721,7 +1962,7 @@ try {
         gen1.pause.reason !== undefined &&
         f.live.child instanceof ManagerUnit &&
         f.live.child.version === "0.207.0" &&
-        moveNote(f.live).next === undefined;
+        f.note() === undefined;
       const gen2 = sys.makeGeneration("mgr-2", 2);
       const step2 = await sys.beginStep("notify", "c6c4-step2", 0, { step: 2 });
       await gen2.effectHost.notify(NOTIFY_REQ, step2.ctx);
@@ -1920,17 +2161,17 @@ try {
       const heldReported = f.logged.filter((line) => line === "machine daemon: a workflow step on the hosted Manager for demo has not returned in 10 minutes").length;
       const badWording = f.logged.filter((line) => /wait|update|leaving it running|stop your agents|re-?run/i.test(line)).length;
       const noCut = f.count("stop") === 0 && f.count("launch") === 0 && f.live.child === f.oldChild;
-      const noNote = moveNote(f.live).next === undefined;
+      const note = f.note()?.includes("A workflow step has not returned in 10 minutes.") === true;
       const stillInFlightAtCap = gen1.mgr.hostedWorkflowEffectInFlight() && sys.broker.noticeWrites === 0;
       block1.release();
       await p1;
-      grade("C6c7 continuous-effects-cap-ends-as-visible-held-run", heldReported === 1 && badWording === 0 && noCut && noNote && stillInFlightAtCap && sys.broker.noticeWrites === 1, {
+      grade("C6c7 continuous-effects-cap-ends-as-visible-held-run", heldReported === 1 && badWording === 0 && noCut && note && stillInFlightAtCap && sys.broker.noticeWrites === 1, {
         heldReported,
         badWording,
         stops: f.count("stop"),
         stillInFlightAtCap,
         noticeWrites: sys.broker.noticeWrites,
-        noNote,
+        note,
       });
     } finally {
       gen1.hosting.disarmWorkflowGate();
@@ -1974,7 +2215,7 @@ try {
         f.count("launch") === 1 &&
         f.live.child instanceof ManagerUnit &&
         f.live.child.version === "0.207.0" &&
-        moveNote(f.live).next === undefined;
+        f.note() === undefined;
       const gen2 = sys.makeGeneration("mgr-2", 2);
       await gen2.effectHost.notify(NOTIFY_REQ, sys.resumeStep(step2.key));
       gen2.hosting.disarmWorkflowGate();
@@ -2756,9 +2997,10 @@ try {
     const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
     const deps = {
       agents: () => agents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
+      retirementPending: () => false,
       validateRetainedAuthority: async () => ({}),
       watchExit: () => {},
     } as unknown as PreservationDeps;
@@ -2864,7 +3106,7 @@ try {
       const keptRunning = f.count("hold-service") === 0 && f.count("stop") === 0 && f.live.child === f.oldChild;
       const reported = f.logged.filter((line) => /outside custody|in-process/i.test(line)).length;
       const badWording = f.logged.filter((line) => /wait|stop your agents|re-?run/i.test(line)).length;
-      const noNote = moveNote(f.live).next === undefined;
+      const noNote = f.note() === undefined;
       grade("C6d seat-outside-custody-kept-and-reported", keptRunning && reported >= 1 && badWording === 0 && noNote, {
         keptRunning,
         reported,
@@ -2926,8 +3168,9 @@ try {
       const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
       const deps = {
         agents: () => agents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
+        retirementPending: () => false,
         validateRetainedAuthority: async () => ({}),
         watchExit: () => {},
       } as unknown as PreservationDeps;
@@ -3003,8 +3246,9 @@ try {
       const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
       const deps = {
         agents: () => agents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
+        retirementPending: () => false,
         validateRetainedAuthority: async () => ({}),
         watchExit: () => {},
       } as unknown as PreservationDeps;
@@ -3088,8 +3332,9 @@ try {
       const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
       const deps = {
         agents: () => agents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
+        retirementPending: () => false,
         validateRetainedAuthority: async () => ({}),
         watchExit: () => {},
       } as unknown as PreservationDeps;
@@ -3165,7 +3410,7 @@ try {
       const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
       const deps = {
         agents: () => agents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
         recordContinuityAtStop: () => {},
         dropSeatRecord: (a: { name: string }) => {
@@ -3177,8 +3422,12 @@ try {
           a.handle.stop();
           return undefined;
         },
+        recordPendingRetirement: () => true,
         logSeatReaped: () => {},
+        serveBound: () => true,
+        shredUserSecrets: async () => {},
         deprovision: async () => {},
+        retirementPending: () => false,
         validateRetainedAuthority: async (entry: { name: string }) => {
           if (entry.name === "seatB") {
             refusedChecks++;
@@ -3238,6 +3487,7 @@ try {
     let processRunning = true;
     let successor: Preservation | undefined;
     const name = "seatOptions";
+    const instanceId = "i".repeat(26);
     const secretFiles = agentLifecycleSecretFilePaths(root, "demo", name, UID_A);
     const entry = {
       ...seatEntry(root, name, UID_A),
@@ -3294,14 +3544,14 @@ try {
       },
     });
     const config = { workspaceRoot: root, space: "demo", execution: "local", preserveStopTimeoutMs: 5_000 } as unknown as ManagerConfig;
-    const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
+    const state = { managerInstanceId: instanceId, userMode: true } as unknown as ManagerStartState;
     const runtime = {
       kind: "pty" as const,
       adopt: async (): Promise<AgentHandle> => { adoptCalls++; return handle; },
     };
     const old = new Preservation(config, {
       agents: () => oldAgents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       resumeEntryOf: () => entry,
     } as unknown as PreservationDeps, state, { seatStop: {} as never });
     const errors: string[] = [];
@@ -3317,18 +3567,19 @@ try {
       authModule.grantManagedActor(userAuthStateDir(root, "demo"), {
         owner: ADOPTION_OWNER, actor: name, lifecycleUid: UID_A, tokenHash: minted.tokenHash,
         scope: [], allowSubscribe: ["general"], allowPublish: [], role: "worker",
-        custody: { kind: "local-manager", instanceId: "i".repeat(26) },
+        custody: { kind: "local-manager", instanceId },
       });
       await store.put(agentSecretKeyForFile(entry.identity.actorToken.path, "demo"), minted.actorToken);
       await store.put(agentSecretKeyForFile(entry.identity.sentinelCredential.path, "demo"), callout.sentinelCreds);
       entry.identity.actorToken.sha256 = createHash("sha256").update(minted.actorToken).digest("hex");
       entry.identity.sentinelCredential.sha256 = createHash("sha256").update(callout.sentinelCreds).digest("hex");
-      writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId: "inst", crashes: [], agent: entry });
+      writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, crashes: [], agent: entry });
       let realAuthority!: import("../../implementations/manager/src/preserved-resume.js").PreservedResume;
       const deps = {
         agents: () => successorAgents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: (file: string) => sha256File(file),
+        retirementPending: () => false,
         validateRetainedAuthority: async (retained: typeof entry, purpose?: "relaunch" | "adopt-running") => {
           authorityChecks++;
           return realAuthority.validateRetainedAuthority(retained, purpose);

@@ -6,8 +6,13 @@ import { configFromEnv, DOCS_VERSION, type MeshAgent } from "@cotal-ai/connector
 import { startCotalMcp } from "../src/mcp.js";
 
 const config = configFromEnv({ COTAL_NAME: "version-fixture", COTAL_SPACE: "versionfixture", COTAL_SERVERS: "nats://127.0.0.1:1" });
-let reached = 0;
-const agent = new Proxy({} as MeshAgent, { get() { reached++; throw new Error("metadata must not reach the mesh agent"); } });
+// The server hangs one listener on the agent so its tool list can follow the agent's rights, and it
+// reads the agent's session state to build that list. Both stay in this process. The stand-in
+// therefore records calls, not property reads, and only a call other than `on` or `off` counts as
+// the broker or the agent doing work for a metadata request.
+const LOCAL_CALLS = new Set(["on", "off"]);
+const calls: string[] = [];
+const agent = new Proxy({} as MeshAgent, { get(_t, prop) { return () => { calls.push(String(prop)); }; } });
 const endpoint = await startCotalMcp(agent, config, () => {}, () => "fixture-thread");
 let checked = 0;
 let failed = 0;
@@ -27,8 +32,9 @@ try {
       check(`session ${i}: orientation remains discoverable`, (await client.listTools()).tools.some(tool => tool.name === "cotal_orientation"), true);
     } finally { await client.close(); }
   }
-  check("metadata requires no broker or agent call", reached, 0);
+  check("CONTROL: the stand-in records a call, the tool list's listener", calls.includes("on"), true);
+  check("metadata requires no broker or agent call", calls.filter((name) => !LOCAL_CALLS.has(name)), []);
 } finally { await endpoint.close(); }
-assert.equal(checked, 5);
+assert.equal(checked, 6);
 console.log(`CODEX MCP VERSION: ${checked - failed}/${checked} passed`);
 process.exitCode = failed ? 1 : 0;

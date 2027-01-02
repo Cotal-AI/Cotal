@@ -772,7 +772,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       const clock = deadline(AGGREGATION_DEADLINE_MS);
       try {
         const dms = await within(
-          ep.dmHistory({ limit, signal: clock.signal }).catch((e: unknown) => {
+          ep.dmHistory({ limit, signal: clock.signal, throwOnDenied: true }).catch((e: unknown) => {
             throw new Error(`direct messages: the read failed: ${e instanceof Error ? e.message : String(e)}`);
           }),
           clock.until,

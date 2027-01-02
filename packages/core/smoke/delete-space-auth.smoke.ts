@@ -17,11 +17,12 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect } from "@nats-io/transport-node";
+import { connect, PermissionViolationError, RequestError } from "@nats-io/transport-node";
 import { JetStreamApiCodes, JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import {
   canonicalBackupStreamConfig, createSpaceAuth, deleteSpace, displayLabelStream, displayLabelStreamConfig, isReachable, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity,
-  pluginFanoutDurableConfig, serverConfig, setupSpaceStreams,
+  ensureTransferStore, objectStoreStream, pluginFanoutDurableConfig, serverConfig, setupSpaceStreams, transferBucket,
+  purgeTransferStreams,
   displayLabelBucket, openDisplayLabelBucket, readDisplayLabels, spaceDeletionStreams, standaloneConnectOpts, writeDisplayLabels,
 } from "../src/index.js";
 import { PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
@@ -71,6 +72,10 @@ async function pluginTeardown(): Promise<number> {
   const other = `${space}_other`;
   const history = pluginChannelStream(space), decoy = pluginChannelStream(other);
   const label = displayLabelStream(space), otherLabel = displayLabelStream(other);
+  const instanceId = mintLifecycleUid();
+  const transferInstances = [instanceId, mintLifecycleUid()];
+  const transferBuckets = transferInstances.map(id => transferBucket(space, id));
+  const transfers = transferBuckets.map(objectStoreStream);
   const actor = newIdentity().id;
   const subject = (name: string) => pluginChannelSubject(name, actor, actor, `${PLUGIN_CHANNEL_ROOT}.fixture.post`);
   const labelRow = (name: string) => displayLabelStreamConfig(name).subjects![0]!.replace(">", "channel.fixture");
@@ -80,8 +85,9 @@ async function pluginTeardown(): Promise<number> {
       `$JS.API.CONSUMER.CREATE.${name}.>`, `$JS.API.CONSUMER.INFO.${name}.${PLUGIN_FANOUT_DURABLE}`,
     ]), ...[label, otherLabel].flatMap((name) => [
       `$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.UPDATE.${name}`,
-    ])] },
-    sub: { allow: ["_INBOX_plugin_teardown_fixture.>"] },
+    ]), ...transfers.flatMap(name => [`$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.UPDATE.${name}`]),
+    ...transferBuckets.map(bucket => `$O.${bucket}.M.fixture`)] },
+    sub: { allow: ["_INBOX_plugin_teardown_fixture.>", "$JS.API.STREAM.DELETE.>", "$JS.API.STREAM.PURGE.>"] },
   });
   let labelProbes = 0;
   const denied = async (operation: () => Promise<unknown>) => {
@@ -137,7 +143,23 @@ async function pluginTeardown(): Promise<number> {
       const info = await jsm.streams.info(name);
       assert.equal(JSON.stringify({ config: info.config, state: info.state }), labelsBefore.get(name), `${name} is untouched by the refused deletions`);
     }
-    await deleteSpace({ servers, auth, space });
+    for (const id of transferInstances) {
+      const bucket = await ensureTransferStore(nc, space, id);
+      await jetstream(nc).publish(`$O.${bucket}.M.fixture`, new Uint8Array([19]));
+    }
+    const sealed = { ...(await jsm.streams.info(transfers[0]!)).config, sealed: true };
+    await jsm.streams.update(transfers[0]!, sealed);
+    const deletes: string[] = [];
+    const watch = ["DELETE", "PURGE"].map(verb => nc.subscribe(`$JS.API.STREAM.${verb}.>`, { callback: (error, msg) => {
+      if (!error) deletes.push(msg.subject.slice("$JS.API.STREAM.".length));
+    } }));
+    await nc.flush();
+    try { await deleteSpace({ servers, auth, space }); await nc.flush(); }
+    finally { watch.forEach(sub => sub.unsubscribe()); }
+    assert.ok(deletes.includes(`DELETE.${history}`) && deletes.includes(`DELETE.${label}`));
+    assert.deepEqual(deletes.slice(-4, -2).sort(), transfers.map(name => `PURGE.${name}`).sort());
+    assert.deepEqual(deletes.slice(-2).sort(), transfers.map(name => `DELETE.${name}`).sort());
+    for (const name of transfers) await assert.rejects(() => jsm.streams.info(name), isStreamNotFound);
     await assert.rejects(() => jsm.streams.info(history), isStreamNotFound);
     await assert.rejects(() => jsm.streams.info(label), isStreamNotFound);
     const survivor = await jsm.streams.info(otherLabel);
@@ -208,6 +230,27 @@ try {
   await check("a second delete of the gone space resolves", async () => {
     await deleteSpace({ servers, auth, space });
   });
+  await check("transfer purge stops at an unconfirmed reply and advances after a definite absence", async () => {
+    for (const previous of [undefined, "acknowledged", "absent", "publish-denied", "subscription-denied"] as const) {
+      const progress: Array<string | null> = [];
+      let submitted: string | null = null;
+      const jsm = { streams: { purge: async (name: string) => {
+        if (name === "first" && previous === "absent") throw new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.StreamNotFound, description: "stream not found" });
+        if (name === "first" && previous === "publish-denied")
+          throw new RequestError("denied", { cause: new PermissionViolationError("denied", "publish", "$JS.API.STREAM.PURGE.first") });
+        if (name === "first" && previous === "subscription-denied") throw new PermissionViolationError("denied", "subscription", "_INBOX.reply");
+        if (name === "first" && previous === "acknowledged") return { success: true };
+        if (previous === "acknowledged") throw new Error("fixture timeout");
+        return { success: false };
+      } } } as unknown as Awaited<ReturnType<typeof jetstreamManager>>;
+      await assert.rejects(() => purgeTransferStreams(jsm, previous === undefined ? ["first", "unreached"] : ["first", "second", "unreached"], {
+        submitted: name => { submitted = name; progress.push(name); }, acknowledged: name => progress.push(`ack:${name}`),
+      }), /purge.*unconfirmed/i);
+      const firstUnconfirmed = previous === undefined || previous === "subscription-denied";
+      assert.equal(submitted, firstUnconfirmed ? "first" : "second");
+      assert.deepEqual(progress, firstUnconfirmed ? ["first"] : previous === "acknowledged" ? ["first", "ack:first", null, "second"] : ["first", null, "second"]);
+    }
+  });
   let labelProbes = 0;
   await check("authenticated teardown remints for only the observed plugin history and removes it, not another space's history", async () => { labelProbes = await pluginTeardown(); });
   await check("every label deletion outside the exact scope was refused by the broker: 4 with no transfer grant (info and delete of both buckets), 3 for the other space's bucket under the exact grant", async () => {
@@ -221,4 +264,4 @@ try {
 
 console.log(`\ndelete-space-auth.smoke: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
-if (failed > 0 || passed !== 6) process.exitCode = 1;
+if (failed > 0 || passed !== 7) process.exitCode = 1;

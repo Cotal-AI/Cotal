@@ -4,11 +4,13 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { drainAndClose } from "@cotal-ai/core";
+import { drainAndClose, isDerivedOwner } from "@cotal-ai/core";
 import { isConnectRefusal, spaceFromSegment, workflowUpdateWait } from "@cotal-ai/workspace";
 import { managerCleanupFile } from "./manager-cleanup.js";
+import { clearMoveNote } from "./manager-move-note.js";
 import type { Live, ProbeSession } from "./manager.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
+import type { ManagerInvocation } from "./manager-withdrawal.js";
 
 /** What the child-control helpers read from createHostedManagers. Both are bound once before the
  *  helpers are built and never reassigned. */
@@ -57,23 +59,46 @@ export class GenerationRefusalError extends Error {
   }
 }
 
-/** `knowsGate` is parsed from the child's own inspect answer and never sent: a boolean `effectInFlight` there is how a child shows it knows the gate operations. */
-export type HostedGenerationWork = { seats: number; workflowsActive: boolean; workflowEffectInFlight?: boolean; knowsGate?: true; runId?: string };
+/** `knowsGate` is parsed from the child's own inspect answer and never sent: a boolean `effectInFlight` there is how a child shows it knows the gate operations.
+ *  `appStartHold` says that the child starts no agent of an app that is being signed out. `person` is the account on this computer that the
+ *  child was registered with, by the computer's own key for it, and what the child's space calls that person. */
+export type HostedGenerationWork = { seats: number; workflowsActive: boolean; workflowEffectInFlight?: boolean; knowsGate?: true; appStartHold?: true; person?: { readonly account: string; readonly owner: string }; runId?: string };
 type StartupDeadline = { reason: string; lastLine?: string; log: (reason: string) => void };
 export interface HostedManagerChildren {
   /** `reason` goes only with a `hold-service`; a Manager that knows it tells refused work why it is held. */
   generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "arm-workflow-gate" | "hold-service" | "release-custody" | "prepare" | "abort", reason?: "update") => Promise<HostedGenerationWork | undefined>;
   isRateLimited: (error: unknown) => boolean;
   closeProbeSession: (l: Live, expected?: ProbeSession) => void;
-  stopChild: (l: Live, deadline?: StartupDeadline) => Promise<string | undefined>;
+  stopChild: (l: Live, deadline?: StartupDeadline, requestedByCotal?: boolean) => Promise<string | undefined>;
   stopChildCooperative: (l: Live) => Promise<boolean>;
   spaces: (refusals?: boolean) => string[];
+}
+
+function personIn(value: unknown): HostedGenerationWork["person"] {
+  const { account, owner } = (value ?? {}) as Record<string, unknown>;
+  return typeof account === "string" && /^[0-9a-f]{64}$/.test(account) && typeof owner === "string" && isDerivedOwner(owner) ? { account, owner } : undefined;
 }
 
 async function awaitChildExit(exited: Promise<void>, ms: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { return await Promise.race([exited.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), ms); })]); }
   finally { if (timer) clearTimeout(timer); }
+}
+
+/** The retained Manager that a removal of its space is about, confirmed by the system. Where none runs, there is nothing to wait for: a caller
+ *  that waits anyway gives one the time to begin. */
+export function hostToWithdraw(l: Live | undefined): Promise<ManagerInvocation | undefined> | undefined {
+  return l?.child instanceof ManagerUnit ? confirmedHost(l, l.child) : undefined;
+}
+
+/** A stop that is already under way can end the Manager while the system is asked, and then there is none. */
+async function confirmedHost(l: Live, unit: ManagerUnit): Promise<ManagerInvocation | undefined> {
+  try { return await unit.withdrawalTarget(); }
+  catch (error) {
+    await l.stopTask?.catch(() => {});
+    if (l.child) throw error;
+    return undefined;
+  }
 }
 
 /** The child-control helpers over one daemon's hosted Managers. Bodies read their deps by the closure's names. */
@@ -91,14 +116,15 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
       error ? reject(error) : resolve(work);
     };
     const receive = (raw: unknown) => {
-      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; ok?: unknown; seats?: unknown; runId?: unknown; effectInFlight?: unknown; counts?: unknown; words?: unknown; reason?: unknown } | null;
+      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; ok?: unknown; seats?: unknown; runId?: unknown; effectInFlight?: unknown; appStartHold?: unknown; person?: unknown; counts?: unknown; words?: unknown; reason?: unknown } | null;
       if (frame?.kind === "machine-generation-result" && frame.attemptId === attemptId && frame.op === op) {
         // A confirmed seat count with ok:false identifies workflow work, not an unreadable fence.
         const seats = typeof frame.seats === "number" && Number.isSafeInteger(frame.seats) && frame.seats >= 0 ? frame.seats : undefined;
         const runId = typeof frame.runId === "string" && /^run-[a-f0-9]{32}$/.test(frame.runId) ? frame.runId : undefined;
         if (op === "inspect") {
           if (seats === undefined || typeof frame.ok !== "boolean") { finish(new Error("hosted Manager did not confirm its seat count")); return; }
-          work = { seats, workflowsActive: !frame.ok, ...(frame.effectInFlight === true ? { workflowEffectInFlight: true } : {}), ...(typeof frame.effectInFlight === "boolean" ? { knowsGate: true as const } : {}), runId };
+          const person = personIn(frame.person);
+          work = { seats, workflowsActive: !frame.ok, ...(frame.effectInFlight === true ? { workflowEffectInFlight: true } : {}), ...(typeof frame.effectInFlight === "boolean" ? { knowsGate: true as const } : {}), ...(frame.appStartHold === true ? { appStartHold: true as const } : {}), ...(person ? { person } : {}), runId };
           finish();
           return;
         }
@@ -135,15 +161,17 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     l.probeSession = undefined;
     void drainAndClose(current.nc, 2000).catch(() => {});
   };
-  function stopChild(l: Live, deadline?: StartupDeadline): Promise<string | undefined> {
-    return l.stopTask ??= stopChildOnce(l, deadline).finally(() => { l.stopTask = undefined; });
+  function stopChild(l: Live, deadline?: StartupDeadline, requestedByCotal = true): Promise<string | undefined> {
+    return l.stopTask ??= stopChildOnce(l, deadline, requestedByCotal).finally(() => { l.stopTask = undefined; });
   }
-  async function stopChildOnce(l: Live, deadline?: StartupDeadline): Promise<string | undefined> {
+  async function stopChildOnce(l: Live, deadline: StartupDeadline | undefined, requestedByCotal: boolean): Promise<string | undefined> {
+    l.asking?.abort();
     closeProbeSession(l);
     const child = l.child;
     if (!child) return;
     // Entering retirement is not a new Manager observation.
     l.view = { ...l.view, state: "stopping" };
+    clearMoveNote(l, notify);
     // Retirement and deregistration need broker round trips even with no seats. Observe over
     // parent IPC before disconnecting, then allow five seconds per seat, capped at one minute.
     let seats: number | undefined;
@@ -154,10 +182,13 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     const graceMs = seats === undefined ? 60_000 : Math.min(60_000, 15_000 + seats * 5000);
     let requested = false;
     if (child instanceof ManagerUnit) {
-      try { requested = await child.stop(); }
+      try { requested = await child.stop(requestedByCotal); }
       catch { requested = await child.signal("SIGTERM"); }
     }
-    else if (child.connected) { child.disconnect(); requested = true; }
+    else if (child.connected) {
+      child.send({ kind: "manager-unit-stop", requested: requestedByCotal }, () => { if (child.connected) child.disconnect(); });
+      requested = true;
+    }
     // Signal only this retained ChildProcess. Never rediscover a child from a recorded pid.
     if (await awaitChildExit(l.exited!, graceMs)) l.view = { ...l.view, lastStop: "graceful" };
     else {
@@ -171,6 +202,8 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     }
     l.child = undefined;
     l.agents = undefined;
+    if (child instanceof ManagerUnit && !child.stopEndingConfirmed)
+      throw new Error("the Manager ended, but a seat ending could not be saved and the agent may start again after a computer restart");
     const deadlineReason = requested ? deadline?.reason : undefined;
     if (deadline && deadlineReason) {
       const detail = deadline.lastLine ? `${deadlineReason}. Last startup line: ${deadline.lastLine}` : deadlineReason;
@@ -192,9 +225,9 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     }
     const graceMs = seats === undefined ? 60_000 : Math.min(60_000, 15_000 + seats * 5000);
     if (child instanceof ManagerUnit) {
-      try { await child.stop(); }
+      try { await child.stop(true); }
       catch { await child.signal("SIGTERM"); }
-    } else if (child.connected) child.disconnect();
+    } else if (child.connected) child.send({ kind: "manager-unit-stop", requested: true }, () => { if (child.connected) child.disconnect(); });
     if (!(await awaitChildExit(l.exited!, graceMs))) return false;
     l.view = { ...l.view, lastStop: "graceful" };
     l.child = undefined;

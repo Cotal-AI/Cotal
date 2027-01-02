@@ -19,12 +19,14 @@
  * is exactly why it needs a static guard: the behaviour it protects cannot be tested on the pull
  * request that changes it.
  *
- * ONE DELIBERATE EXCEPTION. `docs.yml` keeps a single pending slot on a push to main and queues
- * only a release. A docs deploy publishes the whole site at its commit, so the newest waiting
- * deploy covers every push before it, while a queue of one deploy per push cannot keep up on a
- * day with many merges. The deploy in progress is never cancelled on a push, so main still
- * completes a build between pushes. The exception is named in `MAIN_SINGLE` with that reason, and
- * a release of that workflow must still queue.
+ * TWO DELIBERATE EXCEPTIONS, both named in `MAIN_SINGLE` with their reason. `docs.yml` keeps a
+ * single pending slot on a push to main and queues only a release. A docs deploy publishes the
+ * whole site at its commit, so the newest waiting deploy covers every push before it, while a queue
+ * of one deploy per push cannot keep up on a day with many merges. A release of that workflow must
+ * still queue. `ci.yml` keeps a single pending slot on a push to main as well: its group runs about
+ * 15 runs a day, main took 100 to 145 merges a day, and at 100 waiting runs GitHub refused every
+ * further run. For both, the run in progress is never cancelled on a push, so main still completes
+ * a run between pushes.
  *
  * It also refuses rather than guesses. An expression it does not recognise is a FAILURE, not a skip,
  * because a skip is how a reader turns into a green that means nothing.
@@ -105,14 +107,13 @@ const { check, finish, passed, failed } = createSuite();
 // claude-load.yml starts only when a Changesets run completes, and declares no group, so only the
 // total counts it.
 // first-hop-0.206.0.yml starts on a dispatch only and declares no group, so only the total counts it.
-// transition-0206-workflow.yml (#13116) starts on a dispatch only and declares no group, so only the
-// total counts it.
 // agents-server-canary.yml (#13127) starts on a dispatch only and declares no group, so only the
 // total counts it.
 // linux-repository-refresh.yml (#13353) starts on a schedule or a dispatch only. Its one job declares
 // a group that queues, and it is not push-to-main startable, so only the total counts it.
 // desktop-release-rerun.yml (#13530) starts only when a Desktop apps run completes, and declares no
 // group, so only the total counts it.
+// Published desktop clean-computer checks start on Desktop apps completion or by dispatch.
 const EXPECTED_WORKFLOWS = 31;
 const EXPECTED_PUSH_TO_MAIN = 9;
 /** Of those, the ones that declare a concurrency group and therefore CAN evict. Every push-to-main
@@ -126,9 +127,17 @@ const EXPECTED_PUSH_TO_MAIN = 9;
 const EXPECTED_GROUPED = 7;
 
 /** Workflows whose push to main deliberately keeps the single pending slot, with the reason. Every
- *  other grouped workflow must resolve to `max` there. A release of these must still resolve to `max`. */
-const MAIN_SINGLE: Record<string, string> = {
-  "docs.yml": "a deploy publishes the whole site at its commit, so the newest waiting deploy covers every earlier push",
+ *  other grouped workflow must resolve to `max` there. One that a release can start must still
+ *  resolve to `max` on that release. */
+const MAIN_SINGLE: Record<string, { reason: string; queuesRelease: boolean }> = {
+  "docs.yml": {
+    reason: "a deploy publishes the whole site at its commit, so the newest waiting deploy covers every earlier push",
+    queuesRelease: true,
+  },
+  "ci.yml": {
+    reason: "one run at a time cannot keep up with a day's merges, and the newest waiting push contains every earlier one",
+    queuesRelease: false,
+  },
 };
 
 /** The events that reach these workflows and the GitHub name each resolves against. */
@@ -286,15 +295,17 @@ for (const g of grouped.flatMap((w) => w.groups)) {
   if (!q) continue;
   check(`${g.where}: \`queue\` is a form this check understands`, q.kind !== "unknown", { raw: g.queue });
   const onPush = q.kind === "unknown" ? undefined : valueOn(q, "push");
-  const reason = MAIN_SINGLE[g.where];
-  if (reason !== undefined) {
+  const single = MAIN_SINGLE[g.where];
+  if (single !== undefined) {
     // A named exception: the push keeps one pending slot, and a release still queues in order.
-    const onRelease = q.kind === "unknown" ? undefined : valueOn(q, "release");
-    check(`${g.where}: resolves to \`single\` on a push to main, by design: ${reason} (got ${onPush ?? "unresolvable"})`, onPush === "single");
-    check(`${g.where}: resolves to \`max\` on a release (got ${onRelease ?? "unresolvable"})`, onRelease === "max");
+    check(`${g.where}: resolves to \`single\` on a push to main, by design: ${single.reason} (got ${onPush ?? "unresolvable"})`, onPush === "single");
+    if (single.queuesRelease) {
+      const onRelease = q.kind === "unknown" ? undefined : valueOn(q, "release");
+      check(`${g.where}: resolves to \`max\` on a release (got ${onRelease ?? "unresolvable"})`, onRelease === "max");
+    }
     const cancel = g.cancel === undefined ? undefined : resolve(g.cancel);
     const cancelOnPush = g.cancel === undefined ? "false" : cancel?.kind === "unknown" ? undefined : cancel && valueOn(cancel, "push");
-    check(`${g.where}: does not cancel the deploy in progress on a push to main (got ${cancelOnPush ?? "unresolvable"})`, cancelOnPush === "false");
+    check(`${g.where}: does not cancel the run in progress on a push to main (got ${cancelOnPush ?? "unresolvable"})`, cancelOnPush === "false");
     continue;
   }
   check(`${g.where}: resolves to \`max\` on a push to main (got ${onPush ?? "unresolvable"})`, onPush === "max");

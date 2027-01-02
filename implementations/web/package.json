@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/web",
   "description": "Cotal browser observability dashboard as an owned service preset.",
-  "version": "0.229.1",
+  "version": "0.255.1",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -64,7 +64,8 @@
     "vite": "^8.3.4"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "publishConfig": {
     "access": "public"

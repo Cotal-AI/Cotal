@@ -110,20 +110,23 @@ export const ownsPresence = (execution: ExecutionState): boolean => execution ==
  *  boundary, so it ends no workflow turn. A turn end that came while a send was in flight is still a
  *  turn end. It goes out once the last send settles with no execution. While a later prompt is only
  *  submitted it waits: that prompt starting drops it, since its own end is then the boundary, and
- *  the submission being abandoned publishes it. */
+ *  the submission being abandoned publishes it. An end whose meaning is still being asked waits and is
+ *  dropped the same way. */
 export class IdleGate {
   /** This gate raised `working` for a send, and owes the seat its `idle` back. */
   private raised = false;
-  /** A turn ended while a send was in flight, and its end is not published yet. */
-  private deferred = false;
+  /** A turn that ended, whose end is not published yet, and why it failed. `asking` while {@link goesOn} answers. */
+  private deferred: { failure?: string; asking?: boolean } | undefined;
   /** The session is gone: its `offline` decides presence, and the gate publishes nothing more. */
   private gone = false;
   constructor(
     private readonly inFlight: () => number,
-    /** The turn end: `idle` through the turn boundary. */
-    private readonly turnEnd: () => Promise<void>,
+    /** The turn end: `idle` through the turn boundary, with why the turn failed. */
+    private readonly turnEnd: (failure?: string, turns?: "kept") => Promise<void>,
     /** A presence-only write, which is no turn boundary. */
     private readonly show: (status: "working" | "idle") => Promise<void>,
+    /** Whether OpenCode begins another execution by itself after this end. Undefined when nothing has to be asked. */
+    private readonly goesOn: () => Promise<"kept" | undefined> | undefined = () => undefined,
   ) {}
   /** A send was written. */
   acquired(execution: ExecutionState): void {
@@ -133,9 +136,9 @@ export class IdleGate {
   }
   /** A turn ended. With no send in flight its end is written now, through the same path as a
    *  deferred one, so {@link holdsEnd} and {@link released} cover it until it is written. */
-  async turnEnded(): Promise<void> {
-    if (this.inFlight() > 0) this.deferred = true;
-    else await this.end();
+  async turnEnded(failure?: string): Promise<void> {
+    this.deferred = { failure };
+    if (this.inFlight() === 0) await this.end();
   }
   /** A send settled. */
   settled(execution: ExecutionState): void {
@@ -143,25 +146,22 @@ export class IdleGate {
     const raised = this.raised;
     this.raised = false;
     if (ownsPresence(execution)) {
-      this.deferred = false;
+      this.deferred = undefined;
       return;
     }
-    if (this.deferred && execution === undefined) {
-      this.deferred = false;
-      void this.end();
-    } else if (raised) void this.show("idle");
+    if (this.deferred && execution === undefined) void this.end();
+    else if (raised) void this.show("idle");
   }
   /** A submitted prompt started: its own end is the boundary now, so a deferred end is dropped, and
    *  so are the prompts waiting for it, since that execution's end drives what waits. */
   executionStarted(): void {
     if (this.deferred) this.waiters.clear();
-    this.deferred = false;
+    this.deferred = undefined;
   }
   /** A submitted prompt was abandoned before it started, its turns already released: a deferred end
    *  goes out now if no send holds it. Returns that write, which {@link released} also gives. */
   submissionAbandoned(): Promise<void> {
     if (!this.deferred || this.gone || this.inFlight() > 0) return Promise.resolve();
-    this.deferred = false;
     return this.end();
   }
   /** The turn end this gate last let out. A next prompt is posted only once it is written, so the
@@ -181,18 +181,33 @@ export class IdleGate {
     return this.gone;
   }
   private ending: Promise<void> = Promise.resolve();
-  private writing = false;
+  private writing: Promise<void> | undefined;
   private readonly waiters = new Set<() => void>();
+  /** Let the deferred end out, once it is known what it means. An execution that starts before that drops it. */
   private end(): Promise<void> {
-    this.writing = true;
-    const ending: Promise<void> = this.turnEnd().finally(() => {
-      if (this.ending !== ending) return; // a later end is being written, and its own write clears it
-      this.writing = false;
+    const end = this.deferred!;
+    if (end.asking) return this.ending;
+    const answer = end.failure === undefined ? this.goesOn() : undefined;
+    if (answer === undefined) return this.write();
+    end.asking = true;
+    return this.ending = answer.then((turns) => {
+      if (this.deferred !== end) return undefined;
+      end.asking = false;
+      return this.inFlight() === 0 ? this.write(turns) : undefined; // else the send that came meanwhile lets it out
+    });
+  }
+  private write(turns?: "kept"): Promise<void> {
+    const failure = this.deferred?.failure;
+    this.deferred = undefined;
+    const ending: Promise<void> = this.turnEnd(failure, turns).finally(() => {
+      if (this.writing !== ending) return; // a later end is being written, and its own write clears it
+      this.writing = undefined;
       if (this.deferred) return;
       const waiting = [...this.waiters];
       this.waiters.clear();
       if (!this.gone) for (const w of waiting) w();
     });
+    this.writing = ending;
     this.ending = ending;
     return ending;
   }
@@ -203,9 +218,8 @@ export class IdleGate {
   sessionGone(): Promise<void> {
     this.gone = true;
     this.waiters.clear();
-    const deferred = this.deferred;
-    this.deferred = this.raised = false;
-    return deferred ? this.end() : Promise.resolve();
+    this.raised = false;
+    return this.deferred ? this.write() : Promise.resolve();
   }
 }
 

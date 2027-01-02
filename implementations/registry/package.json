@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/registry",
   "description": "Cotal registry: the registered endpoint that answers discovery questions, starting with the endpoints a caller's recorded grants cover.",
-  "version": "0.229.1",
+  "version": "0.255.1",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -30,7 +30,8 @@
     "@nats-io/kv": "3.5.0"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "publishConfig": {
     "access": "public"

@@ -1357,7 +1357,7 @@ use_desktop_command() {
     :
   elif [ -e "$BIN_DIR/cotal" ] || [ -L "$BIN_DIR/cotal" ]; then
     die "This computer has two Cotal installations: the Cotal app and $(tildify "$BIN_DIR/cotal")." \
-      "Open the Cotal app and choose Repair in Settings to move the background service first. Then run this installer again." \
+      "Open the Cotal app and choose Use this app to move the background service first. Then run this installer again." \
       "The existing launcher was left in place."
   else
     _write_app_launcher=1

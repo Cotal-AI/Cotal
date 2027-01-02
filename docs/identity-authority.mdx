@@ -191,8 +191,8 @@ generation only for the same caller, a generation that is still live and an iden
 otherwise it connects the credential without the listing rows. In a space where `see` is
 activated, an `agent` connection is refused instead, and the client reconnects under a new inbox
 name ([SPEC §13.15](../SPEC.md#1315-issued-authority)). In user mode, `CotalEndpoint.reconnect()`
-chooses a fresh inbox name so the new connection can list its current grants even when it uses the
-same bearer. The owner, actor and lifecycle stay the same.
+and a retry of a failed initial bind choose a fresh inbox name so the new connection can list its
+current grants even when it uses the same bearer. The owner, actor and lifecycle stay the same.
 
 The registry's `resolve` engine starts with the same disclosure read. It checks the current
 publish permissions from the space authority separately. The two sets must permit the same

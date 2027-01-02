@@ -81,6 +81,8 @@ export interface EndpointOptions {
    *  the connect: the rails would be refused at the broker anyway, and a silent legacy fallback is
    *  exactly what the versioned rail exists to rule out. */
   acceptedToken?: string;
+  /** Discover the issued generation under this user-mode connection's own accepted nonce. */
+  issuedUserAuthority?: true;
   servers?: string;
   /** Connection token (soft-shared auth). Mutually exclusive with user/pass. */
   token?: string;
@@ -142,11 +144,15 @@ export interface EndpointOptions {
    *  empty ⇒ NO channels: the endpoint joins nothing, and {@link CotalEndpoint.multicast} refuses
    *  a call with no explicit channel rather than picking one. */
   channels?: string[];
-  /** The credential's complete channel read ACL when the composition has it. An explicit empty list
-   * means provisioning omitted the DLV durable. When omitted, static credentials select the optional
-   * bind from their presented publish permissions; bearer callers need the resolved ACL. A denied
-   * bind still refuses startup. */
+  /** Use authenticated delivery calls for channel access. The issuer must omit native channel rows. */
+  mediatedChannels?: true;
+  /** Trusted admission selected the dedicated file ingress for this connection. */
+  mediatedArtifacts?: true;
+  /** Launch-time read ACL. An explicit empty list reports that launch omitted the DLV durable.
+   * An accepted static credential supplies its own channel access and delivery eligibility. */
   allowSubscribe?: string[];
+  /** Launch-time post ACL, used as last-known when the current transport gives no channel view. */
+  allowPublish?: string[];
   /** Presence heartbeat interval (ms). */
   heartbeatMs?: number;
   /** Presence liveness window (ms); a peer is considered gone after this. */
@@ -310,6 +316,11 @@ export function resolveEndpointPrincipal(opts: EndpointOptions, identity: Endpoi
     if (!opts.creds) throw new Error("EndpointOptions.acceptedToken names a static issuance and needs creds beside it (SPEC 13.15)");
     identity.acceptedToken = assertGeneration(opts.acceptedToken, "acceptedToken");
   }
+  if (opts.issuedUserAuthority !== undefined) {
+    if (opts.issuedUserAuthority !== true || !identity.userMode || opts.acceptedToken !== undefined || opts.dmOnly)
+      throw new Error("EndpointOptions.issuedUserAuthority requires a user-mode endpoint and cannot use a static accepted token.");
+    identity.issuedUserAuthority = true;
+  }
   // `card.id` is the principal DOT-FORM `<owner>.<actor>` — the wire identity every `from.id` carries;
   // principalKey validates both tokens.
   const principal = principalKey(identity.owner, identity.actor);
@@ -339,7 +350,8 @@ export function resolveEndpointSettings(opts: EndpointOptions, identity: Endpoin
   identity.transportConnectTimeoutMs = opts.transportConnectTimeoutMs;
   // No implicit channel: an endpoint reads exactly what its caller lists. Omitted means none.
   identity.channels = opts.channels ?? [];
-  identity.allowSubscribe = opts.allowSubscribe;
+  identity.allowSubscribe = opts.allowSubscribe?.slice();
+  identity.allowPublish = opts.allowPublish?.slice();
   identity.heartbeatMs = opts.heartbeatMs ?? 2000;
   identity.ttlMs = opts.ttlMs ?? 6000;
   identity.doRegister = opts.registerPresence ?? true;
@@ -407,6 +419,16 @@ export class DmBindRefusedError extends Error {
   constructor(readonly stream: string, readonly durable: string, cause: unknown) {
     super(`dm-bind-refused: binding durable "${durable}" on stream "${stream}" was refused (${cause instanceof Error ? cause.message : String(cause)})`, { cause });
     this.name = "DmBindRefusedError";
+  }
+}
+
+/** The posts these channels already had could not all be read when the endpoint started. It is bound and
+ *  receives what is posted from then on. Emitted as `error`. */
+export class EarlierPostsUnreadError extends Error {
+  readonly code = "earlier-posts-unread" as const;
+  constructor(readonly channels: readonly string[], cause: unknown) {
+    super(`the earlier posts of ${channels.map((c) => `#${c}`).join(", ")} could not all be read at the start (${cause instanceof Error ? cause.message : String(cause)})`, { cause });
+    this.name = "EarlierPostsUnreadError";
   }
 }
 

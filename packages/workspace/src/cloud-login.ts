@@ -4,6 +4,8 @@ import type { MeshEntry } from "./mesh-registry.js";
 
 /** Hosted deployment auth base. Custom providers retain their own auth URLs. */
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
+/** Every address of that one server, the current one first. */
+export const COTAL_CLOUD_IDPS: readonly string[] = [COTAL_CLOUD_IDP, "https://cloud.cotal.ai/api/auth"];
 
 /** The Cloud origin is an explicit alias, never a discovery or retry rule for other hosts. */
 export function cloudAuthUrl(url: string): string {

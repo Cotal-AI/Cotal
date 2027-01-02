@@ -1,4 +1,4 @@
-import { assertLifecycleToken, canonicalJson, type ConversationGrant } from "@cotal-ai/core";
+import { assertLifecycleToken, canonicalJson, checkConversationResumeGrant, type ConversationGrant } from "@cotal-ai/core";
 import { assertWithinSpawnerGrant, exchangeScope, readAgentExchangeRow, SpawnerGrantRefusal } from "./ledger.js";
 
 function canonicalResumeGrant(grant: ConversationGrant): string {
@@ -9,7 +9,7 @@ function canonicalResumeGrant(grant: ConversationGrant): string {
 }
 
 /** Confirm an existing approval without issuing, changing or extending a credential. */
-export async function checkConversationResumeExchange(dir: string, owner: string, actor: string, actorToken: string, value: unknown, readRouting: () => Promise<{ enabled: boolean }>) {
+export async function checkConversationResumeExchange(dir: string, owner: string, actor: string, actorToken: string, value: unknown, readRouting: () => Promise<{ enabled: boolean }>, includeCurrentGrant: boolean) {
   const resume = value as { v?: unknown; lifecycleUid?: unknown; grant?: ConversationGrant } | null;
   const bad = { status: 400, body: { error: "invalid conversation resume request" } };
   if (!resume || Object.keys(resume).length !== 3 || resume.v !== 1 || typeof resume.lifecycleUid !== "string" || !resume.grant ||
@@ -33,8 +33,19 @@ export async function checkConversationResumeExchange(dir: string, owner: string
     if (error instanceof SpawnerGrantRefusal) return refused;
     return { status: 503, body: { error: "conversation resume check unavailable" } };
   }
-  if (canonicalResumeGrant(resume.grant) !== canonicalResumeGrant({
+  const current: ConversationGrant = {
     scope: issued, role: live.role ?? null, allowSubscribe: live.allowSubscribe, allowPublish: live.allowPublish, subscribe: [], endpoints: [],
-  })) return refused;
-  return { status: 200, body: { v: 1, lifecycleUid, status: "resumed" } };
+  };
+  const resumed = { v: 1, lifecycleUid, status: "resumed" };
+  if (canonicalResumeGrant(resume.grant) === canonicalResumeGrant(current)) return { status: 200, body: resumed };
+  if (!includeCurrentGrant) return refused;
+  let claimed: ConversationGrant;
+  try { claimed = checkConversationResumeGrant(resume.grant); } catch { return refused; }
+  if (claimed.role !== current.role) return refused;
+  try {
+    const grant = checkConversationResumeGrant({ ...current,
+      scope: [...new Set(current.scope)], allowSubscribe: [...new Set(current.allowSubscribe)], allowPublish: [...new Set(current.allowPublish)],
+    });
+    return { status: 200, body: { ...resumed, grant } };
+  } catch { return { status: 503, body: { error: "conversation resume check unavailable" } }; }
 }

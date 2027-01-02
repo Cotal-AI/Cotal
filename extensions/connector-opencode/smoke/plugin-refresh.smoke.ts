@@ -59,9 +59,10 @@ try {
   check("neither refresh nor machine preparation enables personal chats", !existsSync(discovery) && !existsSync(dir));
   if (!native) {
     let busy = true;
+    const uid = process.geteuid?.() ?? 0;
     mock.method(childProcess, "spawnSync", (command: string, args: string[]) => ({ status: 0,
       stdout: command === "opencode" ? args[0] === "--version" ? "2.4.3" : "stopped" : process.platform === "win32"
-        ? `"${busy ? "opencode" : "node"}.exe","100"` : busy ? "opencode" : "node" }));
+        ? `"${busy ? "opencode" : "node"}.exe","100"` : `    0 init\n${uid + 1} opencode\n${uid} ${busy ? "/opt/bin/opencode" : "node"}\n` }));
     syncBuiltinESMExports();
     assert.throws(install, /close OpenCode/);
     check("a running server blocks the first discovery write", !existsSync(discovery) && !existsSync(dir));
@@ -69,6 +70,7 @@ try {
   }
   // (c) a cold install, with no reporter.
   await install();
+  if (!native && process.platform !== "win32") check("another user's OpenCode does not block it", existsSync(discovery));
   mock.restoreAll();
   syncBuiltinESMExports();
   await install();

@@ -1,0 +1,2 @@
+# Offline: which agents a team boot finds as left by an earlier stop, what it removes, and what keeps a stop from counting as complete.
+smoke:team-left-agents

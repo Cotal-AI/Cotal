@@ -28,6 +28,7 @@ import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { createPromptDesk, type ServedPromptDesk } from "../../connector-core/src/prompt-desk.js";
 import { serveLinkedPrompts, type LinkedPromptServer, type LiveConnection } from "../src/linked-prompts.js";
 import { observePersonalHook, readPromptMaterial } from "../src/native-binding.js";
+import { callFacts } from "../src/permission-wire.js";
 
 const { check, finish } = createSuite();
 if (process.platform === "win32") skipSuite("a linked conversation's prompts use Unix sockets");
@@ -317,6 +318,27 @@ async function theImageRead(): Promise<void> {
   }
 }
 
+/** `event` as the host gets it over the personal pipe. */
+const crossed = (event: Record<string, unknown>): Record<string, unknown> =>
+  ({ hook_event_name: event.hook_event_name, session_id: SESSION, transcript_path: transcriptOf(SESSION), calls: JSON.parse(JSON.stringify(callFacts(event))) });
+
+async function theCallsEnd(): Promise<void> {
+  console.log("\na call answered in the terminal is over");
+  const input = { command: `echo ${SECRET} at the terminal` };
+  const began = crossed({ ...permission(input), hook_event_name: "PreToolUse", tool_use_id: "toolu_linked" });
+  check("a call crosses the personal pipe as its id and a digest, without its name or its input",
+    JSON.stringify(began).includes("toolu_linked") && !/Bash|echo/.test(JSON.stringify(began)) && !JSON.stringify(began).includes(SECRET), Object.keys(began));
+  server!.observe(began);
+  const asked = await held(permission(input));
+  if (!asked.id) return check("its permission opens a prompt", false);
+  server!.observe(crossed({ hook_event_name: "PostToolBatch", tool_calls: [{ tool_use_id: "toolu_other", tool_name: "Bash", tool_input: input }] }));
+  check("the end of another call with its name and input leaves it open", isOpen(stateOf(asked.id)), stateOf(asked.id));
+  server!.observe(crossed({ hook_event_name: "PostToolBatch", tool_calls: [{ tool_use_id: "toolu_linked", tool_name: "Bash", tool_input: input, tool_response: SECRET }] }));
+  const printed = await asked.run.done, state = stateOf(asked.id);
+  check("the end of its own call closes it withdrawn while the turn goes on, and the hook prints no decision",
+    printed === "" && state?.kind === "closed" && state.outcome.kind === "withdrawn", { printed, state });
+}
+
 function theLogs(): void {
   console.log("\nwhat the logs carry");
   const lines = [...hostWarnings, ...deskWarnings, ...hookLogs];
@@ -341,6 +363,7 @@ try {
   await theGate();
   await theReceipt();
   await theImageRead();
+  await theCallsEnd();
   theLogs();
 } catch (e) {
   check("the suite ran to its end", false, (e as Error).stack);

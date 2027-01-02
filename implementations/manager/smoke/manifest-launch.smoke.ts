@@ -37,7 +37,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, symlin
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Manager } from "../src/manager.js";
-import { loadLaunchSpec, materializePersona, launchAgentToStartOpts, launchSpecForRun } from "../src/launch.js";
+import { loadLaunchSpec, materializePersona, launchAgentToStartOpts, launchSpecForRun, parseLaunchSpec } from "../src/launch.js";
 import { createSpaceAuth, loadAgentFile, mintCreds, newIdentity, principalKey, setupSpaceStreams, registry, DEV_OWNER, type Connector, type LaunchSpec, type AgentHandle, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
 import { bootBroker } from "./_boot-broker.js";
@@ -240,6 +240,15 @@ function writeSpec(name: string, body: unknown): string {
   const owned = loadLaunchSpec(writeSpec("o1.json", { ...(specOf() as object), owner: OWNER }));
   check("apply-time owner loads through the strict schema", owned.owner === OWNER, owned.owner);
   throws("malformed owner rejected (not a derived token)", () => loadLaunchSpec(writeSpec("o2.json", { ...(specOf() as object), owner: "u_HACK" })));
+
+  // A file permission that came from the person who started the team names the grant it is from.
+  const marked = (agent: Partial<MeshLaunchAgent>, owner: string | undefined = OWNER) => ({ ...(agent1({ capabilities: ["spawn", "artifacts"], filesFromStarter: "b".repeat(26), ...agent }) as object), ...(owner ? { owner } : {}) });
+  check("a local launch file carries the grant that an agent's file permission is from", loadLaunchSpec(writeSpec("f1.json", marked({}))).agents[0].filesFromStarter === "b".repeat(26));
+  throws("the mark is rejected in a launch file without an owner", () => loadLaunchSpec(writeSpec("f2.json", marked({}, ""))));
+  throws("the mark is rejected without a file permission beside it", () => loadLaunchSpec(writeSpec("f3.json", marked({ capabilities: ["spawn"] }))));
+  throws("the mark is rejected when it is no lifecycle", () => loadLaunchSpec(writeSpec("f4.json", marked({ filesFromStarter: "../x" }))));
+  throws("the mark is rejected in a pushed launch spec", () => parseLaunchSpec(marked({}), "pushed"));
+  check("and the same pushed spec without it is taken", parseLaunchSpec(marked({ filesFromStarter: undefined }), "pushed").agents[0].capabilities?.join() === "spawn,artifacts");
 }
 
 // --- launchSpecForRun + the `launch` control op: spawn -f onto a RUNNING manager ----------------

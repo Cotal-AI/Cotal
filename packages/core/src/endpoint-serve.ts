@@ -44,7 +44,7 @@ import {
 import type { GuardObligation } from "./endpoint-guard.js";
 import { parseDescribeObservation, type DescribeRequestContext } from "./endpoint-describe-observation.js";
 import { carriesStoredProvenance } from "./endpoint-provenance.js";
-import { statedPublisher } from "./request-account.js";
+import { requestAccountBrokerFault, requestClassCommandSubjects, statedPublisher, statedPublisherConnection, type StatedPublisherConnection } from "./request-account.js";
 import { AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_CONTROLS, AGENT_CMD_TURN_NOW, AGENT_ENDPOINT, turnNowTextContract } from "./agent-endpoint.js";
 import { AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA, type NativeControlsOutput } from "./agent-native-schema.js";
 
@@ -69,7 +69,11 @@ export interface EpServeContext {
   subject: ParsedEpRequest;
   /** The broker-delivered request subject. */
   requestSubject?: string;
+  /** Present only for requests attributed by the broker through the request account. */
+  publisherConnection?: StatedPublisherConnection;
   request: EndpointRequest;
+  /** Size of the received wire request before parsing. */
+  requestBytes?: number;
   /** This process's `performance.now()` when the request arrived, taken before validation. A
    *  host measures a request budget against it in this process only: it is never persisted, sent,
    *  or compared with another process's clock. */
@@ -80,6 +84,8 @@ export interface EpServeContext {
   /** After output validation, prepare a final synchronous check which can replace the held reply
    *  with a refusal. No asynchronous work runs between invoking that check and publishing. */
   beforeReply?: (prepare: () => Promise<() => void>) => void;
+  /** Prepare the final authorized payload, then fence its release after validation. */
+  prepareReply?: (prepare: () => Promise<{ data: unknown; release: () => void }>) => void;
 }
 
 const describeContexts = new WeakMap<EpServeContext, DescribeRequestContext>();
@@ -288,6 +294,7 @@ async function assertTargetModeAuthorized(
  *  both routes run it, so a request meets one validator whichever route it rode. A hook refuses by
  *  throwing an {@link EpEnvelopeError}. */
 interface RouteSteps<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D extends ServedCommand<C>> {
+  beginWork?: () => () => void;
   /** This route's request shape, or `null`: no sender, so it MUST NOT be handled. */
   parse(subject: string): P | null;
   /** Whether this process is the one the request is for, before anything is said about the
@@ -300,9 +307,11 @@ interface RouteSteps<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D 
   beforeEffect(env: EndpointRequest, parsed: P, def: D): Promise<readonly GuardObligation[] | undefined>;
   /** The handler's context. */
   context(a: {
-    parsed: P; env: EndpointRequest; def: D; subject: string; original: unknown; receivedAtMonotonicMs: number;
+    parsed: P; env: EndpointRequest; def: D; subject: string; original: unknown; receivedAtMonotonicMs: number; requestBytes: number;
+    publisherConnection?: StatedPublisherConnection;
     obligations: readonly GuardObligation[] | undefined; replyFits: (data: unknown, ceiling: number) => boolean;
     beforeReply: (prepare: () => Promise<() => void>) => void;
+    prepareReply: (prepare: () => Promise<{ data: unknown; release: () => void }>) => void;
   }): C;
   /** The reply subject, derived from this process and the parsed request. */
   replySubject(parsed: P): string;
@@ -313,6 +322,8 @@ interface RouteSteps<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D 
    *  replaces a reply that authority does not cover. */
   finalReply?(reply: EndpointReply): EndpointReply;
 }
+
+type IncomingEndpointRequest = Pick<Msg, "subject" | "data"> & { publisherConnection?: StatedPublisherConnection };
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -332,7 +343,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   nc: NatsConnection,
   steps: RouteSteps<P, C, D>,
   pick: (parsed: P, env: EndpointRequest) => D | undefined,
-  msg: { subject: string; data: Uint8Array },
+  msg: IncomingEndpointRequest,
   arrivedOn: NatsConnection = nc,
 ): Promise<void> {
   const receivedAtMonotonicMs = performance.now();
@@ -343,6 +354,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   let dispatched = false;
   let returned = false;
   let prepareRelease: (() => Promise<() => void>) | undefined;
+  let prepareData: (() => Promise<{ data: unknown; release: () => void }>) | undefined;
   let releasing = false;
   let reply: EndpointReply;
   try {
@@ -380,8 +392,10 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     const obligations = await steps.beforeEffect(env, parsed, def);
     const requestId = env.id;
     const ctx = steps.context({
-      parsed, env, def, subject: msg.subject, original, receivedAtMonotonicMs, obligations,
+      parsed, env, def, subject: msg.subject, original, receivedAtMonotonicMs, obligations, requestBytes: msg.data.byteLength,
+      ...(msg.publisherConnection && { publisherConnection: msg.publisherConnection }),
       beforeReply: (prepare) => { prepareRelease = prepare; },
+      prepareReply: (prepare) => { prepareData = prepare; },
       replyFits: (data, ceiling) => {
         const maxPayload = nc.info?.max_payload;
         if (!Number.isSafeInteger(maxPayload) || maxPayload === undefined || maxPayload <= 0)
@@ -398,6 +412,8 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     }
     let data = await def.handler(ctx);
     returned = true;
+    const prepared = prepareData ? await prepareData() : undefined;
+    if (prepared) data = prepared.data;
     if (def.projectOutput) data = def.projectOutput(data);
     // §13.7: the reply validates against the output schema BEFORE it is published, under the
     // same fixed budget as args — an invalid reply is a server bug and fails loud, never
@@ -408,6 +424,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
       const release = await prepareRelease();
       release();
     }
+    prepared?.release();
     reply = successReply(env.id, data);
   } catch (err) {
     if (env && !env.replyExpected) return; // a failed cast stays silent (§13.5 at-most-once)
@@ -584,11 +601,14 @@ export function serveEndpoint(
     /** Called synchronously right before each publish; a lease holder replaces a reply its ended
      *  authority does not cover. */
     replyGate?: (reply: EndpointReply) => EndpointReply;
+    beginWork?: () => () => void;
     /** Take requests on `nc`, a connection of the space's request account, instead of the serve
      *  connection, and only those that the broker states the named caller published from the data
      *  account `dataAccount` (SPEC 13.2). `onStated` hears of each. Any other request gets no reply: the
      *  broker did not name the caller of its subject as the publisher. `onRefused` hears of those. */
     requests?: { nc: NatsConnection; dataAccount: string; onStated?: () => void; onRefused: (command: string, reason: string) => void };
+    /** Additional class-only aliases, served only on a broker-attributed request reader. */
+    dedicated?: { nc: NatsConnection; commands: readonly { command: string; handler: EpCommandDef["handler"] }[] };
   } = {},
 ): EpServeHandle {
   assertServeGrantAuthorized(serve); // §13.9: the serve table consumes ONLY registry-authorized serve authority
@@ -601,9 +621,6 @@ export function serveEndpoint(
       throw new Error(`command "${cmd}" declares principal-route authorities; a service route never serves it (SPEC 13.21)`);
   }
   const identity: EpServeIdentity = { endpoint: serve.endpoint, instanceId: serve.instanceId, epoch: serve.epoch };
-  const e = endpointToken(identity.endpoint);
-  const iId = assertLifecycleToken(identity.instanceId, "instanceId");
-  const incarnationQueue = `${e}.${iId}.${identity.epoch}`;
   const { defs, seen } = activeDefs(serve, commands);
   // Exact coverage applies to the EPHEMERAL (rail-served) subset only: every ephemeral command
   // needs a def (a rail nobody serves is a construction bug), while journal commands stay in the
@@ -687,9 +704,6 @@ export function serveEndpoint(
       throw new Error(`omitClassCommands names "${name}", which is not in this serve table`);
   }
 
-  const p = spacePrefix(space);
-  const subs: Subscription[] = [];
-  const pending = new Set<Promise<void>>();
   const needsDescribeContext = describe.public !== true;
   const steps: RouteSteps<ParsedEpRequest, EpServeContext, ActiveDef> = {
     parse: (subject) => {
@@ -738,11 +752,13 @@ export function serveEndpoint(
         await assertTargetCurrent(env, opts.resolveTarget);
       return obligations;
     },
-    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits, beforeReply }) => {
+    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits, beforeReply, prepareReply, requestBytes, publisherConnection }) => {
       const ctx: EpServeContext = {
         identity, subject: parsed, requestSubject: subject, request: env, receivedAtMonotonicMs,
+        requestBytes,
+        ...(publisherConnection && { publisherConnection }),
         ...(obligations !== undefined ? { obligations } : {}),
-        replyFits, beforeReply,
+        replyFits, beforeReply, prepareReply,
       };
       if (def.command === "describe" && needsDescribeContext) {
         const observed = parseDescribeObservation(space, subject, original);
@@ -754,33 +770,45 @@ export function serveEndpoint(
     },
     replySubject: (parsed) => deriveReplySubject(space, parsed, identity),
     ...(opts.replyGate ? { finalReply: opts.replyGate } : {}),
+    ...(opts.beginWork ? { beginWork: opts.beginWork } : {}),
   };
 
   const { requests } = opts;
+  return subscribeEndpoint(nc, space, identity, defs, omitClass, steps, requests, opts.dedicated);
+}
+
+type EndpointServeOptions = NonNullable<Parameters<typeof serveEndpoint>[5]>;
+
+function subscribeEndpoint(nc: NatsConnection, space: string, identity: EpServeIdentity, defs: ActiveDef[],
+  omitClass: Set<string>, steps: RouteSteps<ParsedEpRequest, EpServeContext, ActiveDef>,
+  requests: EndpointServeOptions["requests"], dedicatedReader: EndpointServeOptions["dedicated"]): EpServeHandle {
+  const p = spacePrefix(space);
+  const e = endpointToken(identity.endpoint);
+  const iId = assertLifecycleToken(identity.instanceId, "instanceId");
+  const incarnationQueue = `${e}.${iId}.${identity.epoch}`;
+  const subs: Subscription[] = [];
+  const pending = new Set<Promise<void>>();
   const from = requests?.nc ?? nc;
-  /** Why the broker does not name the subject's caller as the publisher, or `undefined` when it does. */
-  const notTheCaller = (msg: Pick<Msg, "subject" | "headers">, dataAccount: string): string | undefined => {
-    const stated = statedPublisher(msg.headers, dataAccount);
-    if ("refused" in stated) return stated.refused;
-    const caller = steps.parse(msg.subject)?.caller;
-    return caller !== undefined && principalKey(caller.owner, caller.actor).key === stated.principal ? undefined : "its publisher is not the caller it names";
-  };
+  const dedicated = dedicatedReader && dedicatedEndpointDefs(dedicatedReader, requests, nc, defs);
+  let acceptingDedicated = false;
   let refusal: Error | undefined;
-  for (const def of defs) {
-    const cmd = def.command;
-    const cb = (err: unknown, msg: Pick<Msg, "subject" | "data" | "headers">) => {
+  const deliver = (def: ActiveDef, reader: NatsConnection, attributed: typeof requests) =>
+    (err: unknown, msg: Pick<Msg, "subject" | "data" | "headers">) => {
       if (err) {
-        refusal ??= new EpEnvelopeError("permission-denied", `the broker refused a serve subscription for "${identity.endpoint}.${cmd}": ${(err as Error)?.message ?? String(err)}. The serve credential holds no row for it (SPEC 13.9)`);
+        refusal ??= new EpEnvelopeError("permission-denied", `the broker refused a serve subscription for "${identity.endpoint}.${def.command}": ${(err as Error)?.message ?? String(err)}.`);
         return;
       }
-      const why = requests && notTheCaller(msg, requests.dataAccount);
-      if (why !== undefined) { requests!.onRefused(cmd, why); return; }
-      requests?.onStated?.();
-      if (carriesStoredProvenance(msg)) return;
-      const run = runRequest(nc, steps, () => def, msg, from).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
+      if (reader === dedicated?.nc && (!acceptingDedicated || requestAccountBrokerFault(reader.info?.version))) return;
+      const input = attributedEndpointRequest(msg, def.command, attributed);
+      if (!input) return;
+      const finish = steps.beginWork?.();
+      const run = runRequest(nc, steps, () => def, input, reader).catch(() => { /* runRequest() reports via the reply */ }).finally(() => finish?.());
       pending.add(run);
       void run.finally(() => pending.delete(run));
     };
+  for (const def of defs) {
+    const cmd = def.command;
+    const cb = deliver(def, from, requests);
     // Both rails per command (SPEC 13.15): the legacy `ep` and the issued `ep.v1`, each with the
     // same three shapes. The parsed subject carries which one a request rode; the handler reads
     // it off `ctx.subject.rail`, never off the body.
@@ -791,21 +819,71 @@ export function serveEndpoint(
       subs.push(from.subscribe(`${p}.${rail}.inst.${e}.${iId}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
     }
   }
+  const dedicatedSubs: Subscription[] = [];
+  if (dedicated && requests) {
+    for (const def of dedicated.defs) {
+      const callback = deliver(def, dedicated.nc, requests);
+      for (const subject of requestClassCommandSubjects(space, { endpoint: identity.endpoint, command: def.command }))
+        dedicatedSubs.push(dedicated.nc.subscribe(subject, { queue: epClassQueueGroup(identity.endpoint), callback }));
+    }
+  }
 
   return {
     async bound() {
       await from.flush();
+      if (dedicated) await dedicated.nc.flush();
       if (refusal !== undefined) throw refusal;
+      acceptingDedicated = true;
     },
     async stop() {
+      acceptingDedicated = false;
       // No new deliveries. A drain settles on the server's PONG, and nats-core rejects no pending
       // flush when the connection closes, so a close mid-drain would strand stop() forever: each
       // drain is bounded by the connection's own closed() instead.
       const gone = from.closed().then(() => undefined);
       await Promise.all(subs.map((s) => Promise.race([s.drain().catch(() => undefined), gone])));
+      if (dedicated) {
+        const stopped = dedicated.nc.closed().then(() => undefined);
+        await Promise.all(dedicatedSubs.map(sub => Promise.race([sub.drain().catch(() => undefined), stopped])));
+      }
       await Promise.allSettled([...pending]); // in-flight handlers finish before "stopped"
     },
   };
+}
+
+function dedicatedEndpointDefs(dedicated: NonNullable<EndpointServeOptions["dedicated"]>, requests: EndpointServeOptions["requests"],
+  nc: NatsConnection, native: ActiveDef[]): { nc: NatsConnection; defs: ActiveDef[] } {
+  if (!requests || dedicated.nc === nc || dedicated.nc === requests.nc)
+    throw new Error("dedicated class requests require a separate attributed request reader");
+  const fault = requestAccountBrokerFault(dedicated.nc.info?.version);
+  if (fault) throw new Error(fault);
+  const used = new Set<string>();
+  const defs = dedicated.commands.map(({ command, handler }) => {
+    const original = native.find(def => def.command === command);
+    const alias = assertCommandToken(`live-${command}`);
+    if (!original || original.command === "describe" || original.targeted || original.governed ||
+        typeof handler !== "function" || used.has(alias) || native.some(def => def.command === alias))
+      throw new Error(`cannot bind the dedicated class alias for ${command}`);
+    used.add(alias);
+    return { ...original, command: alias, handler };
+  });
+  return { nc: dedicated.nc, defs };
+}
+
+function attributedEndpointRequest(
+  msg: Pick<Msg, "subject" | "data" | "headers">, command: string, requests: NonNullable<Parameters<typeof serveEndpoint>[5]>["requests"],
+): IncomingEndpointRequest | undefined {
+  if (!requests) return carriesStoredProvenance(msg) ? undefined : msg;
+  const stated = statedPublisher(msg.headers, requests.dataAccount);
+  const parsed = parseEpSubject(msg.subject);
+  if ("refused" in stated || parsed?.plane !== "request" || principalKey(parsed.caller.owner, parsed.caller.actor).key !== stated.principal) {
+    requests.onRefused(command, "refused" in stated ? stated.refused : "its publisher is not the caller it names");
+    return undefined;
+  }
+  requests.onStated?.();
+  if (carriesStoredProvenance(msg)) return undefined;
+  const publisherConnection = statedPublisherConnection(msg.headers, requests.dataAccount);
+  return publisherConnection ? { subject: msg.subject, data: msg.data, publisherConnection } : msg;
 }
 
 // ---- the principal route (SPEC 13.21) -----------------------------------------------------------

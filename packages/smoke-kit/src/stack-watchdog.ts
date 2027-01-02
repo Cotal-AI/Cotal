@@ -7,10 +7,15 @@ import type { Writable } from "node:stream";
  * filesystem settles the two readings the text cannot. The kernel appends ` (deleted)` to a removed
  * working directory, and a live directory may carry that name too, so the suffix counts only when
  * the directory has no links left. Command substitution strips trailing newlines, so a working
- * directory that reads as the root itself must also be the root's directory.
+ * directory that reads as the root itself must also be the root's directory. Node closes the pipe
+ * while it still shuts down, and a suite may work inside its own root. So the walk waits for the
+ * suite to end, for ten seconds at most. A suite that still hangs then is killed like the rest.
  */
 const WATCHDOG = `
+suite=$1; shift
 while IFS= read -r root; do set -- "$@" "$root"; done
+waited=0
+while readlink "/proc/$suite/cwd" && [ $((waited += 1)) -le 100 ]; do sleep 0.1; done
 killed=1
 while [ "$killed" ]; do
   killed=
@@ -46,7 +51,7 @@ export function watchSandboxRoot(root: string): void {
   if (root.includes("\n"))
     throw new Error(`smoke sandbox root cannot be watched, its path contains a newline: ${JSON.stringify(root)}`);
   if (watchdog === undefined) {
-    watchdog = spawn("sh", ["-c", WATCHDOG], { cwd: "/", detached: true, stdio: ["pipe", "ignore", "ignore"] });
+    watchdog = spawn("sh", ["-c", WATCHDOG, "sh", String(process.pid)], { cwd: "/", detached: true, stdio: ["pipe", "ignore", "ignore"] });
     watchdog.unref();
   }
   watchdog.stdin.write(`${root}\n`);

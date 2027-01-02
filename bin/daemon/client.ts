@@ -12,14 +12,18 @@ import { closeSync, lstatSync } from "node:fs";
 import { connect as netConnect, type Socket } from "node:net";
 import { validAccountComputerStatus } from "./account-state.js";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { connectPipe, windowsUserSid, type PipePeer } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSupportedPlatform, checkDir, checkSocket, defaultPeerPid, defaultPeerUid, type DaemonPaths, type PeerPid, type PeerUid } from "./endpoint.js";
-import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type LogoutChange, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type RegisterResult, type ReviewedLogout, type ServiceConnectionResult } from "./protocol.js";
+import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, type ConnectCheckResult, type HostingCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type LogoutChange, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type RegisterResult, type ReviewedLogout, type ServiceConnectionResult } from "./protocol.js";
 import { observeLifetimeRecord, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { runningTimer } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
 import type { FileAccessResult, FileAccessTarget } from "./logout-entry-permissions.js";
 import { DISCONNECT_REVIEW_UNREADABLE, readServiceDisconnectReview, type ReviewedServiceDisconnect, type ServiceDisconnectReview } from "./protocol.js";
+import { isAppAccountAnswer, type AppAccountAnswer, type AppAccountRequest, type AppAccountView, type HostedAccountRequest } from "./remote-agent-app-account-contract.js";
+import { isAppManagementAnswer, type AppManagementAnswer, type AppManagementRequest, type AppManagementView, type HostedAppRequest } from "./remote-agent-app-contract.js";
+import type { AppOperationCaller } from "./remote-agent-app-journal.js";
 
 export type LogoutDaemonReply<Result = LogoutResult> =
   | { readonly ok: true; readonly result: Result }
@@ -107,17 +111,28 @@ export async function updateViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUi
   } finally { sock.destroy(); }
 }
 
+export type SpaceQuery = Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & { readonly space: string };
+export type CheckReply<T> = { readonly ok: true; readonly result: T } | { readonly ok: false; readonly code: string; readonly message: string };
+
 /** Ask the daemon whether it could register with `space`. Nothing is registered either way. */
-export async function connectCheckViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & { readonly space: string }): Promise<
-  { readonly ok: true; readonly result: ConnectCheckResult } | { readonly ok: false; readonly code: string; readonly message: string }> {
+export const connectCheckViaDaemon = (opts: SpaceQuery): Promise<CheckReply<ConnectCheckResult>> => askCheck(opts, {}) as Promise<CheckReply<ConnectCheckResult>>;
+
+/** Ask the daemon whether an agent host for `space` may run here. One that started before this question existed refuses it, also when
+ *  its worker is newer, and answers the question about its own connection. That compares the same pinned account. */
+export async function hostingCheckViaDaemon(opts: SpaceQuery): Promise<CheckReply<ConnectCheckResult | HostingCheckResult>> {
+  const reply = await askCheck(opts, { hosting: true });
+  return !reply.ok && reply.code === "UNKNOWN_FIELD" ? connectCheckViaDaemon(opts) : reply;
+}
+
+async function askCheck(opts: SpaceQuery, more: { hosting?: true }): Promise<CheckReply<ConnectCheckResult | HostingCheckResult>> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {
-    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: "connect-check", space: opts.space }));
+    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: "connect-check", space: opts.space, ...more }));
     // A cold readiness check exchanges the IdP token, then reads authority metadata (30 s each).
     const reply = JSON.parse(await readLine(sock, 65_000)) as DaemonResponse;
     if (!reply.ok) return { ok: false, code: reply.error.code, message: reply.error.message };
     if ("event" in reply || !("outcome" in reply.result) || !("space" in reply.result)) return { ok: false, code: "BAD_REPLY", message: "the daemon answered the connect check with something else" };
-    return { ok: true, result: reply.result as ConnectCheckResult };
+    return { ok: true, result: reply.result as ConnectCheckResult | HostingCheckResult };
   } finally {
     sock.destroy();
   }
@@ -143,11 +158,12 @@ export interface ClientCounters {
   bytesWritten: number;
 }
 
-/** Send a bounded machine-control request after authenticating the daemon's live process. */
-export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs">, request: { op: "manager-start"; space: string } | { op: "manager-status"; space: string; afterRemoval?: true } | { op: "manager-repair-cleanup"; space: string; withdrawnOnly?: true } | { op: "managers-stop" | "managers-abort-restart" } | { op: "managers-prepare-restart"; checkWorkflowsOnly?: true; holdWorkflowsOnly?: true; checkHostedHandoff?: true } | { op: "connectors-repair"; spaces?: readonly string[] }): Promise<HostedManager | DaemonStatus> {
+/** Send a bounded machine-control request after authenticating the daemon's live process. `id` gives a start the name of the request that turned
+ *  the space on, so that request's Cancel stops it too. */
+export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs"> & { readonly id?: string }, request: { op: "manager-start"; space: string } | { op: "register"; space: string; repair: true } | { op: "manager-status"; space: string; afterRemoval?: true } | { op: "manager-repair-cleanup"; space: string; withdrawnOnly?: true } | { op: "managers-stop" | "managers-abort-restart" } | { op: "managers-prepare-restart"; checkWorkflowsOnly?: true; holdWorkflowsOnly?: true; checkHostedHandoff?: true } | { op: "connectors-repair"; spaces?: readonly string[] }): Promise<HostedManager | DaemonStatus> {
   const sock = await openVerified(opts);
   try {
-    const id = randomUUID().replaceAll("-", "");
+    const id = opts.id ?? randomUUID().replaceAll("-", "");
     sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request } as DaemonRequest));
     // A start or a connector repair may reconcile connectors for up to ten minutes.
     const reply = JSON.parse(await readLine(sock, opts.timeoutMs ?? (request.op === "manager-start" ? DAEMON_MANAGER_START_READ_TIMEOUT_MS :
@@ -174,6 +190,47 @@ export async function agentAppVersionsViaDaemon(paths: DaemonPaths, space: strin
       throw new Error("The background service did not return application versions.");
     return reply.result;
   } finally { socket.destroy(); }
+}
+
+/** How long a change is waited for before its caller hears that it goes on. */
+const APP_CHANGE_ANSWER_MS = 4_000;
+
+/** Ask the service for one app change, or read one. When everything is ready and nothing is changed yet, the service asks back, and
+ *  `mayStill` answers for the caller. A change that takes longer goes on without the answer, and a read tells how it ended. A rejection
+ *  that is a refused {@link CommandFailure} started nothing. */
+export const manageAgentAppViaDaemon = (paths: DaemonPaths, caller: AppOperationCaller, request: AppManagementRequest, mayStill: () => Promise<boolean>): Promise<AppManagementView> =>
+  askForApp(paths, "agent-app-manage", caller, request, mayStill) as Promise<AppManagementView>;
+/** The same for a sign-in or a sign-out. The answer can carry a sign-in code, so nothing of it ever stands in an error. */
+export const agentAppAccountViaDaemon = (paths: DaemonPaths, caller: AppOperationCaller, request: AppAccountRequest, mayStill: () => Promise<boolean>): Promise<AppAccountView> =>
+  askForApp(paths, "agent-app-account", caller, request, mayStill) as Promise<AppAccountView>;
+
+async function askForApp(paths: DaemonPaths, op: "agent-app-manage" | "agent-app-account", caller: AppOperationCaller, request: AppManagementRequest | AppAccountRequest, mayStill: () => Promise<boolean>): Promise<AppManagementView | AppAccountView> {
+  const { operationId } = request, isAnswer: (value: unknown, id: string) => value is AppManagementAnswer | AppAccountAnswer = op === "agent-app-manage" ? isAppManagementAnswer : isAppAccountAnswer;
+  const send = async (message: HostedAppRequest | HostedAccountRequest): Promise<AppManagementAnswer | AppAccountAnswer> => {
+    const socket = await openVerified({ paths }).catch((cause: unknown) => { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "The background service can't be reached.", { cause }); });
+    try {
+      const id = randomUUID();
+      socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op, caller, request: message } as DaemonRequest));
+      const line = await readLine(socket, 100_000);
+      let reply: DaemonResponse;
+      try { reply = JSON.parse(line) as DaemonResponse; } catch { throw new Error("The background service's answer could not be read."); }
+      // The service is being changed itself, and says so before it looks at the request.
+      if (request.op !== "read" && reply.id === id && !reply.ok && ["HANDOFF_BUSY", "DEPENDENCY_UNAVAILABLE"].includes(reply.error.code)) return { view: { operationId, phase: "refused", reason: "busy" } };
+      // A service that doesn't know the request has done nothing with it.
+      if (reply.id === id && !reply.ok && ["UNKNOWN_OP", "BAD_FIELD"].includes(reply.error.code)) throw new CommandFailure("refused", "UNSUPPORTED", reply.error.message);
+      if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || "event" in reply || !isAnswer(reply.result, operationId))
+        throw new Error("The background service did not answer for this app.");
+      return reply.result;
+    } finally { socket.destroy(); }
+  };
+  const run = async (): Promise<AppManagementView | AppAccountView> => {
+    const { view, ask } = await send(request);
+    if (ask === undefined) return view;
+    const may = await mayStill().catch(() => undefined);
+    if (!may) return { operationId, phase: "refused", reason: may === false ? "not-authorized" : "interrupted" };
+    return (await send({ op: "go", operationId, ask })).view;
+  };
+  return request.op === "read" ? run() : Promise.race([run(), delay(APP_CHANGE_ANSWER_MS, { operationId, phase: "pending" } as const, { ref: false })]);
 }
 
 /** Read the live workflow gate, or hold it for this updater while it stops consented seats. */
@@ -315,18 +372,31 @@ type QueryReply = Extract<DaemonResponse, { ok: false }> | { readonly v: DaemonR
  * reply that is not that frame yields nothing. It never sends `status`, which does refresh.
  */
 export async function cachedDaemonStatus(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">): Promise<DaemonStatus | undefined> {
-  let sock: Socket;
-  try { sock = await openVerified({ ...opts, timeoutMs: 1000 }); }
-  catch { return undefined; }
-  const id = randomUUID().replaceAll("-", "");
   try {
-    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
-    const reply = JSON.parse(await readLine(sock, 1000)) as DaemonResponse;
-    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || !("event" in reply) || reply.event !== "status") return undefined;
+    const reply = await firstWatchFrame(opts, 1000, 1000);
+    if (!reply.ok || !("event" in reply) || reply.event !== "status") return undefined;
     if (reply.result.account !== undefined && !validAccountComputerStatus(reply.result.account)) return undefined;
     return reply.result;
   } catch { return undefined; }
-  finally { sock.destroy(); }
+}
+
+/** Whether the service still answers, asked as cheaply as `cachedDaemonStatus` asks. A refusal is an answer. Rejects when none comes. */
+export async function daemonAnswers(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">, replyMs: number): Promise<void> {
+  await firstWatchFrame(opts, 5000, replyMs);
+}
+
+async function firstWatchFrame(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">, connectMs: number, replyMs: number): Promise<DaemonResponse> {
+  const sock = await openVerified({ ...opts, timeoutMs: connectMs });
+  try {
+    const id = randomUUID().replaceAll("-", "");
+    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
+    const reply = JSON.parse(await readLine(sock, replyMs)) as DaemonResponse;
+    if (reply?.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id) throw new Error("mismatched daemon reply");
+    // Only a status or a refusal says how the service is. Anything else with the right envelope is no answer.
+    const says = reply.ok === true ? "event" in reply && reply.event === "status" && typeof reply.result === "object" && reply.result !== null : reply.ok === false && typeof reply.error?.code === "string";
+    if (!says) throw new Error("the daemon answered with neither its status nor a refusal");
+    return reply;
+  } finally { sock.destroy(); }
 }
 
 /** Send one request and return the daemon's parsed reply. */

@@ -759,6 +759,7 @@ export async function prepareListing(
   seam: ListingSeam,
   args: { space: string; owner: string; actor: string; uid: string; connId: string; horizon: number; sources: readonly IssuedSourceRef[]; expiresAt?: number; beforeRelease?: () => Promise<void>; seeActivation: SeeActivation },
   mint: (listing?: ListingBinding) => Record<string, unknown>,
+  extension?: { mint: (listing: ListingBinding) => Record<string, unknown>; sources: readonly IssuedSourceRef[] },
 ): Promise<PreparedListing> {
   const { space, owner, actor, uid, horizon, seeActivation } = args;
   if (seeActivation !== "activated" && seeActivation !== "not-activated")
@@ -778,13 +779,13 @@ export async function prepareListing(
   if (missing) {
     const binding = { generation: mintGeneration(horizon), acceptedToken };
     if (bindingRequired) liveHorizon(binding.generation, nowSec());
-    const permissions = mint(binding);
+    const permissions = extension ? extension.mint(binding) : mint(binding);
     const ref: IssuedAuthorityRef = { space, owner, actor, uid, generation: binding.generation };
     return {
       permissions,
       commit: async () => {
         const prepared = await seam.store.stage({
-          version: 1, ref, sources: args.sources, permissions: importNativeSubjectPermissions(permissions),
+          version: 1, ref, sources: extension?.sources ?? args.sources, permissions: importNativeSubjectPermissions(permissions),
           ...(args.expiresAt !== undefined ? { expiresAt: args.expiresAt } : {}),
         });
         await seam.store.release(prepared, args.beforeRelease ?? (async () => {}));
@@ -797,9 +798,19 @@ export async function prepareListing(
   const ref = refSnapshot(row.ref as IssuedAuthorityRef);
   if (ref.space !== space || ref.owner !== owner || ref.actor !== actor || ref.uid !== uid) return unbound();
   if (bindingRequired && issuedHorizon(ref.generation) <= nowSec()) return unbound();
-  const permissions = mint({ generation: ref.generation, acceptedToken });
+  const binding = { generation: ref.generation, acceptedToken };
+  let permissions = extension ? extension.mint(binding) : mint(binding);
+  let sources = extension?.sources ?? args.sources;
+  const confirm = () => seam.store.confirm(ref, importNativeSubjectPermissions(permissions), sources);
   try {
-    await seam.store.confirm(ref, importNativeSubjectPermissions(permissions), args.sources);
+    try { await confirm(); }
+    catch (e) {
+      // Older accepted rows renew only the ceiling they already recorded.
+      if (!extension || !(e instanceof EpEnvelopeError) || e.code !== "failed-precondition") throw e;
+      permissions = mint(binding);
+      sources = args.sources;
+      await confirm();
+    }
   } catch (e) {
     // A different ceiling, or a generation that no longer authorizes: retired, past its horizon, or its rows gone.
     if (e instanceof EpEnvelopeError && (e.code === "failed-precondition" || e.code === "permission-denied")) return unbound(e);
@@ -809,7 +820,7 @@ export async function prepareListing(
     permissions,
     commit: bindingRequired ? async () => {
       await args.beforeRelease?.();
-      await seam.store.confirm(ref, importNativeSubjectPermissions(permissions), args.sources);
+      await confirm();
     } : args.beforeRelease ?? (async () => {}),
   };
 }

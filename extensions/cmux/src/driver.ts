@@ -99,6 +99,18 @@ export function listWorkspaces(): string[] {
   return workspaceInventory().split("\n").map((l) => l.trim()).filter(Boolean);
 }
 
+/** The UUID of a workspace that `new-workspace` may have named by a short ref. cmux counts short refs from the
+ *  start again after a restart, so one kept for later could name another tab. Undefined when cmux does not say. */
+export function workspaceUuid(workspace: string): string | undefined {
+  if (UUID.test(workspace)) return workspace;
+  try {
+    const line = workspaceInventory(true).split("\n").find((l) => l.match(WORKSPACE_REF)?.includes(workspace));
+    return line?.match(UUID)?.[0];
+  } catch {
+    return undefined;
+  }
+}
+
 export type WorkspaceState = "running" | "exited";
 
 /** Authoritative workspace state from a successful cmux inventory query. The workspace is the

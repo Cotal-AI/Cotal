@@ -27,7 +27,7 @@ import { serviceDefinitionStore } from "./service-definitions.js";
 import { observeServiceProcess, serviceInstanceStore, type ServiceInstanceSnapshot } from "./service-instances.js";
 import { prepareKernelServiceStop, prepareNativeServiceStop, startProcessService, stopProcessService } from "./service-process.js";
 import { readStackJournal, stackScopeRefusals, writeStackJournal, STACK_DEFINITION, type StackJournal, type StackJournalSnapshot, type StackRole } from "./stack-journal.js";
-import { assertControlPlaneQuiesced, assertSeatsCheckpointable, captureSeatCheckpoints, readPresenceWithoutConsumer, retainedPrincipalKeys } from "../commands/down.js";
+import { assertControlPlaneQuiesced, assertSeatsCheckpointable, captureSeatCheckpoints, heldAsleep, readPresenceWithoutConsumer, retainedPrincipalKeys } from "../commands/down.js";
 import { askManager } from "@cotal-ai/workspace/control";
 import { cliControl } from "./control.js";
 
@@ -246,13 +246,13 @@ export async function preserveControllerStack(rootInput: string, storeOverride: 
       // Recheck (a): the responder is the proved incarnation.
       if (prepared.managerInstanceId !== capability.instanceId || prepared.managerEpoch !== capability.epoch)
         throw new CommandFailure("refused", "CONFLICT", "the manager that prepared is not the incarnation the capability proof bound", { target: { root, space } });
-      const plan = prepared.data as { inventory?: unknown; failures?: unknown[]; state?: string } | undefined;
+      const plan = prepared.data as { inventory?: unknown; asleep?: unknown; failures?: unknown[]; state?: string } | undefined;
       if (!plan?.inventory || (plan.failures?.length ?? 0) !== 0 || (plan.state !== "prepared" && plan.state !== "preserved"))
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the manager returned an incomplete preservation plan", { target: { root, space } });
       const retained = retainedPrincipalKeys(plan.inventory);
       const observed = await readPresenceWithoutConsumer(space, journal0.server);
       retained.add(observed.managerId);
-      const unmanaged = observed.roster.filter((presence) => !retained.has(presence.card.id));
+      const unmanaged = observed.roster.filter((presence) => !retained.has(presence.card.id) && !heldAsleep(presence, plan));
       if (unmanaged.length) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "unmanaged endpoints are live; preservation refused before its cut", { target: { root, space, endpoints: unmanaged.map((presence) => presence.card.id) } });
       assertSeatsCheckpointable(plan.inventory);
       inventory = plan.inventory;

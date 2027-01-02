@@ -348,7 +348,8 @@ try {
     while (sampling) {
       const snapshot = await ax('dump').catch(() => undefined);
       if (snapshot && snapshot.pid !== preApplyApp.pid) {
-        const sidebar = snapshot.nodes.find(item => item.id === 'connection-status')?.text;
+        // The status button also names the computer, so only the word in it is read.
+        const sidebar = snapshot.nodes.find(item => item.id === 'status-word')?.text;
         const title = snapshot.nodes.find(item => item.id === 'connection-title')?.text;
         const description = snapshot.nodes.find(item => item.id === 'connection-description')?.text;
         const updated = snapshot.nodes.find(item => item.id === 'applied-update')?.text;
@@ -401,8 +402,10 @@ try {
   }
   const words = windowSamples.map(item => item.sidebar);
   const firstWorking = words.indexOf('Working');
-  assert.ok(words.every(word => ['Working', 'Reconnecting'].includes(word)) && words.at(-1) === 'Working' && firstWorking !== -1 && words.slice(firstWorking).every(word => word === 'Working'),
-    `The target window may show only Reconnecting, then Working during handover: ${JSON.stringify(windowSamples)}`);
+  // Before the first answer nothing was lost yet, so the window says that it is checking.
+  const checked = words.findIndex(word => word !== 'Checking');
+  assert.ok(checked !== -1 && words.slice(checked).every(word => ['Working', 'Reconnecting'].includes(word)) && words.at(-1) === 'Working' && firstWorking !== -1 && words.slice(firstWorking).every(word => word === 'Working'),
+    `The target window may show only Checking, then Reconnecting, then Working during handover: ${JSON.stringify(windowSamples)}`);
   await seat.stop(manager.instanceId); seat = undefined;
   manager = await until('target service and ready Manager', async () => {
     const reply = await call('daemon', 'status');
@@ -439,7 +442,7 @@ try {
     const nodes = (await ax('dump')).nodes;
     return { description: nodes.find(item => item.id === 'connection-description')?.text, applied: nodes.find(item => item.id === 'applied-update')?.text, installing: nodes.some(item => item.text.startsWith('Installing Cotal')) };
   };
-  // A check that answers "current" retires a failed record (main.ts), so the feed stays in its publication gap for these launches.
+  // A check that answers "current" retires a failed record (state/updates.ts), so the feed stays in its publication gap for these launches.
   mode = 'publication';
   for (const [target, expected] of [['0.164.9', 'Updated to Cotal 0.164.9.'], ['0.164.10', "Cotal 0.164.10 couldn't finish installing."], ['0.164.7', undefined]]) {
     await unfinished(target);

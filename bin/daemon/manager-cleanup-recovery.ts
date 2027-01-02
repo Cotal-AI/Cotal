@@ -8,7 +8,7 @@ import { daemonManagerRoot } from "./manager-root.js";
 import { StaleCleanupRefusal, type StaleCleanup, type StaleCleanupDeps } from "./manager-stale-cleanup.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
 
-export const CLEANUP_REPAIR = "Choose Repair for this space in the app, or run `cotal daemon repair`.";
+export const CLEANUP_REPAIR = "Choose Remove old registration on this space in the app, or run `cotal daemon repair`.";
 
 export function readStaleManagerCleanup(home: string, space: string): StaleCleanup | undefined {
   const recorded = readManagerCleanup(home, space)?.instanceId;

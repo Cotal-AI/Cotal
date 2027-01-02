@@ -130,13 +130,15 @@ A preserved resume reopens the retained session under the same proof and fails i
 
 If a resume fails that proof, the manager stops the seat it started and frees it after proving exit.
 If stopping cannot be proved, the seat stays managed and the error reports that state.
-A reopen also fails if the application no longer has the transcript, or if the agent never answered and no session was stored.
+A reopen also fails if the application cannot find the saved conversation. Hermes records its
+managed profile before the first turn, so it can also reopen an unused profile.
 The manager does not replace the missing transcript with an empty session under the old ID.
-A failed launch names the assignment file to remove for a new session.
+When a reopen fails because the saved conversation is missing, the error names the assignment file to remove for a new session.
 
 A recorded session cannot reopen under a different space, connector, or resolved `cwd`.
 The refusal names the assignment file to remove for a new session.
-A connector that cannot reopen sessions refuses the manifest at preflight; currently only `pi` supports reopening.
+A connector that cannot reopen sessions refuses the manifest at preflight. Hermes supports exact
+continuity for managed profiles on Linux and macOS.
 Changing `continuity` marks a deployed launch stale.
 A reopened session does not receive the kickoff `prompt` again.
 
@@ -169,6 +171,14 @@ Inherited persona grants must be concrete; a wildcard grant is refused.
 A nonempty manifest `capabilities` list overrides the persona's capabilities.
 Otherwise, `include` inherits the persona's capabilities; `reject` grants none.
 An empty manifest list therefore does not suppress persona capabilities under `include`.
+
+An agent for which neither the manifest nor its persona names `capabilities` gets your own [file permission](agent-files.mdx#files-by-default) when you start the team.
+With `include`, so does one whose persona has `fileAccess: starter` beside a list that is not empty, unless the manifest lists `capabilities` for it. With `reject`, that key does nothing.
+On a static mesh that is sending and opening files. On a signed-in mesh it is what your own grant, the one named `cli`, holds when you start the team, and nothing when it cannot be read. An open mesh has no file permission.
+Each time the team's Manager starts such an agent again from the saved team, on a signed-in mesh it reads your grant again. The agent gets no more than it had at first, and only what the same grant still holds. After your grant ended or was replaced, which every `cotal actor grant` for you does, it starts without files. The Manager's log says why. If `cotal up -f` started the team, start it again with `cotal down` and `cotal up -f` to hand on what you hold now.
+If `cotal team boot` started it, run `cotal down` and `cotal team boot` with the same file.
+A permission that the manifest or a persona lists is not affected, and neither is an agent that keeps running.
+Write `capabilities: []` for an agent, in the manifest or in its persona, to start it without. Agents that already run keep what they have.
 `cotal topology view -f` displays the resolved graph and inherited grants, including capabilities outside channel scopes.
 It runs without a broker and leaves connector installations unchanged, even if an installation was interrupted.
 

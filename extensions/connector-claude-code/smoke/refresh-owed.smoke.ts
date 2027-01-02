@@ -46,7 +46,8 @@ const args = process.argv.slice(2);
 const records = ${JSON.stringify(records)};
 const manifest = ${JSON.stringify(join(plugin, ".claude-plugin", "plugin.json"))};
 const current = () => existsSync(manifest) ? JSON.parse(readFileSync(manifest, "utf8")).version : "0.0.0";
-const listed = () => existsSync(records) ? Object.entries(JSON.parse(readFileSync(records, "utf8")).plugins).flatMap(([id, rows]) => rows.map(row => ({ id, enabled: true, ...row }))) : [];
+const folder = existsSync(${JSON.stringify(join(home, "loads-from-folder"))}) ? { readFromFolder: ${JSON.stringify(plugin)} } : {};
+const listed = () => existsSync(records) ? Object.entries(JSON.parse(readFileSync(records, "utf8")).plugins).flatMap(([id, rows]) => rows.map(row => ({ id, enabled: true, ...row, ...folder }))) : [];
 switch (args.slice(0, 3).join(" ")) {
   case "--version": console.log("2.0.0"); break;
   case "plugin list --json": console.log(JSON.stringify(listed())); break;
@@ -160,6 +161,48 @@ try {
     data.plugins["cotal@cotal-mesh"] = [{ scope: "user", version: "0.1.0", installPath: join(f.home, "gone"), readFromFolder: f.plugin }];
     writeFileSync(f.records, JSON.stringify(data));
     assert.equal(owed(), false);
+  });
+
+  await cell("Claude's record keeps naming the copy of its install while its listing names the folder: owed until a refresh has read that listing, then current", async () => {
+    const f = installed("folder-in-listing");
+    await claudeSetupProvider.connector!.run({ cotal });
+    const cache = join(f.home, "cache-copy");
+    cpSync(f.plugin, cache, { recursive: true });
+    for (const copy of [cache, f.plugin]) {
+      const manifest = join(copy, ".claude-plugin", "plugin.json");
+      writeFileSync(manifest, JSON.stringify({ ...JSON.parse(readFileSync(manifest, "utf8")), version: "0.1.0+000000000000" }));
+    }
+    const data = records(f.records);
+    data.plugins["cotal@cotal-mesh"] = [{ scope: "user", version: "0.1.0+000000000000", installPath: cache }];
+    writeFileSync(f.records, JSON.stringify(data));
+    writeFileSync(join(f.home, "loads-from-folder"), "");
+    assert.equal(owed(), true, "the folder and the recorded copy are both old");
+    await claudeSetupProvider.refresh!.run({ cotal });
+    assert.equal(readFileSync(f.records, "utf8"), JSON.stringify(data), "the refresh left Claude's record naming the old copy");
+    rmSync(f.claude);
+    const bytes = snapshot(f.home);
+    assert.equal(owed(), false, "Claude loads the folder, which is current");
+    assert.equal(snapshot(f.home), bytes, "the read writes nothing");
+    const manifest = join(f.plugin, ".claude-plugin", "plugin.json");
+    writeFileSync(manifest, JSON.stringify({ ...JSON.parse(readFileSync(manifest, "utf8")), version: "0.1.0+000000000000" }));
+    assert.equal(owed(), true, "control: an old folder is owed again");
+  });
+
+  await cell("a Claude that loads its own copy is asked about that copy, also after one that loaded the folder", async () => {
+    const f = installed("folder-no-more");
+    await claudeSetupProvider.connector!.run({ cotal });
+    writeFileSync(join(f.home, "loads-from-folder"), "");
+    await claudeSetupProvider.refresh!.run({ cotal });
+    rmSync(join(f.home, "loads-from-folder"));
+    await claudeSetupProvider.refresh!.run({ cotal });
+    const cache = join(f.home, "cache-copy");
+    cpSync(f.plugin, cache, { recursive: true });
+    const manifest = join(cache, ".claude-plugin", "plugin.json");
+    writeFileSync(manifest, JSON.stringify({ ...JSON.parse(readFileSync(manifest, "utf8")), version: "0.1.0+000000000000" }));
+    const data = records(f.records);
+    data.plugins["cotal@cotal-mesh"] = [{ scope: "user", version: "0.1.0+000000000000", installPath: cache }];
+    writeFileSync(f.records, JSON.stringify(data));
+    assert.equal(owed(), true);
   });
 
   await cell("an entry for a deleted project is skipped, as the refresh skips it", async () => {

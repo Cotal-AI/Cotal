@@ -10,6 +10,7 @@ import {
 } from "./lifecycle-registry.js";
 import { ensureRootCredential } from "./root-credential.js";
 import { rotateRootCredential } from "./root-rotation.js";
+import type { CredentialRelease } from "./release-policy.js";
 import {
   appendRenewalIntent,
   appendRenewalOutcome,
@@ -36,6 +37,7 @@ interface RenewalDeps {
   barrierRegistry: LifecycleRegistry;
   serialize<T>(owner: string, actor: string, run: () => Promise<T>): Promise<T>;
   repair?: Parameters<typeof ensureRootCredential>[2];
+  policy?: CredentialRelease;
 }
 
 async function rootRow(reg: LifecycleRegistry, lifecycleUid: string, credentialId: string): Promise<CredentialLedgerRow> {
@@ -78,8 +80,7 @@ async function renewalPreflight(deps: RenewalDeps, args: InteractiveRootArgs, ob
     throw new EpEnvelopeError("failed-precondition", `root renewal for "${args.owner}/${args.actor}" requires an ACTIVE head at uid ${args.lifecycleUid}; renewal writes nothing`);
   if (observed.row.state !== "active")
     throw new EpEnvelopeError("permission-denied", `the current root credential for "${args.owner}/${args.actor}" is ${observed.row.state}; renewal writes nothing`);
-  // this stock build has no production path to start tag-policy enablement. The tag-policy census
-  // in the auth smoke tree requires membership and issuance fencing before that changes.
+  // The issuer can check the policy before reissue and release, but the product opens no policy store.
   const gate = await observeGate(deps.barrierRegistry, args.lifecycleUid);
   if (gate?.row.state !== "open")
     throw new EpEnvelopeError("permission-denied", `root renewal requires an open issuance gate at ${args.lifecycleUid}; renewal writes nothing`);
@@ -138,7 +139,7 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
             await appendRenewalOutcome(deps.barrierRegistry, args, intent, "committed");
           },
         },
-      });
+      }, deps.policy);
     } catch (error) {
       if (headLost === error) return releaseChecked(deps, args, true);
       throw error;
@@ -166,7 +167,7 @@ async function releaseChecked(deps: RenewalDeps, args: InteractiveRootArgs, lock
       continue;
     }
     currentGrant(deps, args);
-    const credentialId = await ensureRootCredential(deps.mintRegistry, args, deps.repair);
+    const credentialId = await ensureRootCredential(deps.mintRegistry, args, deps.repair, deps.policy);
     if (observed?.mapping.currentCredentialId === undefined || credentialId === observed.mapping.currentCredentialId) return credentialId;
   }
   throw new EpEnvelopeError("unavailable", `the root head for "${args.owner}/${args.actor}" kept moving while renewal cleanup was checked; no root is released`);

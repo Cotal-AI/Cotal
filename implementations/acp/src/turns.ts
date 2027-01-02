@@ -136,8 +136,8 @@ export async function takeTurn(m: Mesh, seat: SeatRef, text: string, images: rea
  *  does not, so a prompt's error leaves it out. */
 const FIXED_RUN_ERROR = "run failed";
 
-/** A prompt's error for a failed run of its turn: the harness's own text and, in parentheses, its kind,
- *  from the seat's condition, with the condition in the error's data. A condition that is a wait on
+/** A prompt's error for a failed run of its turn: the condition's sentence and, in parentheses, the
+ *  harness's kind, from the seat's condition, with the condition in the error's data. A condition that is a wait on
  *  the person, an approval or an input, is no reason for the failure. With no condition, the run's own
  *  message stands in, and with neither the error still says the turn failed. */
 export function turnFailure(name: string, condition: SeatCondition | undefined, said?: string): RequestError {

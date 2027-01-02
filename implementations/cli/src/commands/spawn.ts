@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import {
+  agentEnrollmentLabel,
   assertValidRole,
   connectorServers,
   spawnEnvAllow,
@@ -14,6 +15,8 @@ import {
   mintCreds,
   newIdentity,
   DEV_OWNER,
+  EP_LAUNCH_DEPENDENCY,
+  EpEnvelopeError,
   parseShareSelection,
   assertLifecycleToken,
   mintLifecycleUid,
@@ -39,6 +42,7 @@ import {
   rejectionText,
   removeSeatStore,
   type CleanupFailure,
+  ARTIFACTS_CAPABILITY, mayFetchArtifacts, takesStarterFiles,
 } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -58,7 +62,9 @@ import {
   materializeSecretToFile,
   mergeLaunchOptions,
   parseLaunchModes,
-  resolveSkillStacks,
+  personaSkillChoice,
+  prepareSeatSkills,
+  previewSeatSkills,
   parseLaunchOptions,
   preflightOrThrow,
   provenance,
@@ -73,12 +79,12 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
-import { resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
+import { appStartRefusal, installedProviderPackage, resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
 import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
-import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
+import { checkStarterReadOverride, parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
 import { withPluginChannelProvisioner } from "../lib/provisioner.js";
-import { checkLaunch, launchModes } from "../lib/launch-modes.js";
+import { checkLaunch, checkLaunchOptions, launchModes } from "../lib/launch-modes.js";
 import { displayCmd, displayProjectTrustFailure } from "../lib/self-exec.js";
 import { completedFlagValue, completingFlagValue, hasCompletedFlagValue, positionalsForCompletion } from "../lib/completion.js";
 import { preflightOrExit, resolveTargetOrExit } from "../lib/connect.js";
@@ -87,8 +93,8 @@ import { askSpawnPlace, managerRosterHint } from "../lib/manager-choice.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { listDeclaredChannels, listDeclaredRoles, listPersonaNames } from "../lib/personas.js";
 import { personaCatalog, unreadablePersona } from "../lib/persona-files.js";
-import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, directSpawnCwd, missingConnector, missingHarnessExecutables, missingPersona, missingPersonaFailure, nonDirectoryPersonaPath, spawnPersona, spawnUsesManager, type PersonaSite } from "../lib/spawn-defaults.js";
-import { writeDefaultPersonaForLaunch } from "../lib/default-persona.js";
+import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, directSpawnCwd, harnessPrograms, missingConnector, missingPersona, missingPersonaFailure, nonDirectoryPersonaPath, spawnPersona, spawnUsesManager, type PersonaSite } from "../lib/spawn-defaults.js";
+import { seedDefaultPersona, writeDefaultPersonaForLaunch } from "../lib/default-persona.js";
 import { spawnLaunchPreview } from "./spawn-preview.js";
 import { protectedCredentialReference, readLocalRecordSource } from "../lib/protected-records.js";
 import { AgentAlreadyRunning } from "../lib/held-name.js";
@@ -107,6 +113,7 @@ import {
   handoffEnrollmentBundle,
   registerEnrollmentMesh,
   noExchangeEndpoint,
+  type RemoteAgentMaterial,
 } from "./spawn-enrollment.js";
 import { checkPromptSupport, refuseDirectSpawnName, spawnFlags, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
 import { connectorListed, launchManagedPersona, reportAlreadyRunning } from "./spawn-managed-launch.js";
@@ -308,7 +315,13 @@ function reportDirectPersonaReadFailure(path: string, code: string | undefined, 
 /** Read the persona through the project trust check, seeding only a missing product default. */
 function readDirectPersona(target: PersonaSite, path: string, ref: string, from: string | undefined, project: string, implicitDefault: boolean, handoff: boolean): { def: AgentDef; refusal?: string } {
   const { space } = target;
-  try { return loadTrustCheckedPersona(path, "launch", migrateProjectTrust); }
+  try {
+    if (implicitDefault) {
+      const updated = seedDefaultPersona(project, { existingOnly: true });
+      if (updated) provenance.wrote(updated.what, updated.path);
+    }
+    return loadTrustCheckedPersona(path, "launch", migrateProjectTrust);
+  }
   catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (!(implicitDefault && code === "ENOENT")) {
@@ -416,6 +429,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     stderrLine("✗ ", `${ENROLLMENT_URL_ENV}/${ENROLLMENT_FILE_ENV} apply only to a foreground persona spawn`, c.red);
     process.exit(1);
   }
+  if (values["no-files"] && (enrollmentUrl || handoffText !== undefined)) throw noFilesElsewhere();
   if (enrollmentUrl && !values.space) {
     stderrLine("✗ ", `${ENROLLMENT_URL_ENV}/${ENROLLMENT_FILE_ENV} require --space <s>`, c.red);
     process.exit(1);
@@ -435,12 +449,16 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       stderrLine("✗ ", "enrollment bootstrap needs --config <persona-file>; no remote persona catalog exists on this machine yet", c.red);
       process.exit(1);
     }
+    let bootstrapPersona: AgentDef;
     try {
-      loadLaunchPersonaFile(resolvePath(values.config));
+      bootstrapPersona = loadLaunchPersonaFile(resolvePath(values.config));
     } catch (e) {
       stderrLine("✗ ", `cannot load the enrollment bootstrap persona: ${(e as Error).message}`, c.red);
       process.exit(1);
     }
+    const bootstrapRead = channels["allow-subscribe"];
+    if (bootstrapPersona.channelAccess === "starter" && bootstrapRead !== undefined)
+      checkStarterReadOverride(channels.subscribe ?? bootstrapPersona.subscribe ?? [], bootstrapRead);
   }
 
   // Explicit files retain the execution host's path semantics. A manager pin is meaningful for
@@ -556,6 +574,8 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   // A missing file, preference or other catalog name is still refused.
   const implicitDefault = ref === "default" && personaFrom === undefined && values.config === undefined && handoffText === undefined && redeemedEnrollment === undefined;
   const { def, refusal: personaOptionsRefused } = readDirectPersona(target, path, ref, personaFrom, personaProject, implicitDefault, handoffText !== undefined);
+  const starterAccess = def.channelAccess === "starter", starterFiles = !values["no-files"] && takesStarterFiles(def);
+  let capabilities = values["no-files"] ? def.capabilities?.filter((c) => !mayFetchArtifacts([c])) : def.capabilities;
   if (personaOptionsRefused) {
     stderrLine("✗ ", displayProjectTrustFailure(personaOptionsRefused), c.red);
     process.exit(1);
@@ -637,33 +657,28 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     stderrLine("✗ ", `${(e as Error).message}`, c.red);
     process.exit(1);
   }
+  checkLaunchOptions(connector, { name: ref, configPath: path, launchOptions }, { space, path });
   const unavailable = connector.launchUnavailable?.({ resume: values.resume });
   if (unavailable) throw new CommandFailure("refused", "UNSUPPORTED", unavailable, { target: { space, path } });
-  const missing = missingHarnessExecutables(connector.requires ?? []);
+  const { binaries: desktopPrograms, missing, unread } = harnessPrograms(connector, installedProviderPackage(connector));
   if (missing.length) {
     const binaries = missing.join(", ");
     const guide = ["claude", "codex", "opencode", "jcode", "hermes", "pi"].includes(agentType) ? `https://docs.cotal.ai/docs/connect-${agentType}/` : "https://docs.cotal.ai/docs/connectors/";
-    const message = `${agentType} needs ${binaries} on PATH; nothing was launched`;
+    const message = `${[`${agentType} needs ${binaries} on PATH`, ...unread].join("; ")}; nothing was launched`;
     const install = `Follow ${guide} to install ${binaries}`;
+    const refusal = (text: string, remedy: string) => {
+      const failure = new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", text, { target: { space, path }, remedy });
+      // What couldn't be read is named by its folder on this computer.
+      return unread.length ? localDiagnostic(failure) : failure;
+    };
     if (agentType === "hermes") {
-      if (process.env.COTAL_HERMES_ADOPT_HOME?.trim()) {
-        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", message, {
-          target: { space, path },
-          remedy: `${install} and check the adopted Hermes profile's requirements before retrying.`,
-        });
-      }
+      if (process.env.COTAL_HERMES_ADOPT_HOME?.trim()) throw refusal(message, `${install} and check the adopted Hermes profile's requirements before retrying.`);
       if (!model) {
         const example = codeSpan(`${displayCmd()} spawn --harness hermes --model <model>`);
-        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${message}. A managed Hermes profile needs a model. Set one with --model or the agent file's model: field.`, {
-          target: { space, path },
-          remedy: `${install}. For a basic launch: ${example}`,
-        });
+        throw refusal(`${message}. A managed Hermes profile needs a model. Set one with --model or the agent file's model: field.`, `${install}. For a basic launch: ${example}`);
       }
     }
-    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", message, {
-      target: { space, path },
-      remedy: `${install}, then retry: \`${displayCmd()} spawn ${args.raw.map(shellWord).join(" ")}\``,
-    });
+    throw refusal(message, `${install}, then retry: \`${displayCmd()} spawn ${args.raw.map(shellWord).join(" ")}\``);
   }
   if (variant && !connector.supportsModelVariant) {
     throw new CommandFailure("refused", "USAGE_INVALID", `${agentType} connector does not support model variants (variant)`, {
@@ -712,14 +727,13 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   // credentials. One source, so a `--subscribe` override can't land in the creds yet be lost at
   // runtime (the connector would otherwise read only the persona file and miss the override).
   let subscribe = channels.subscribe ?? def.subscribe;
-  let allowSubscribe = spawnReadAcl(subscribe ?? [], channels["allow-subscribe"] ?? def.allowSubscribe);
-  let allowPublish = channels["allow-publish"] ?? def.allowPublish;
+  let { allowSubscribe, allowPublish } = foregroundChannelRequest(def, channels, target.mode === "user", subscribe);
   // The AG-UI event plane, refused HERE for the same reason the manager refuses it before
   // provisioning: a connector that cannot emit must stop the launch while there is still nothing to
   // roll back. The GRANT cannot be derived yet, because it is keyed on the principal and in user
   // mode the owner is resolved inside the provisioning call below.
   // Default events on only where supported. An explicit request or registration policy still refuses below.
-  const launchEvents = eventsRequired || events === true || (events !== false && !!connector.eventChannel);
+  let launchEvents = eventsRequired || events === true || (events !== false && !!connector.eventChannel);
   const eventPayloads = policy?.eventPayloads !== "withheld" && !values["no-event-payloads"] && def.eventPayloads !== false;
   if (launchEvents && !connector.eventChannel) {
     console.error(c.red(eventsRequired
@@ -729,14 +743,18 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   }
   const launchOpts: LaunchOpts = {
     ...(connector.name === "codex" ? resolvedWindowsCodex() : {}),
+    ...(Object.keys(desktopPrograms).length ? { resolvedBinaries: desktopPrograms } : {}),
     space, name, role, servers: server, configPath: path,
-    model, variant, modes, stacks: resolveSkillStacks(connector.name, def.stacks), launchOptions, subscribe, allowSubscribe, allowPublish,
+    model, variant, modes, skills: previewSeatSkills(name, personaSkillChoice(def)), launchOptions, subscribe, allowSubscribe, allowPublish,
     endpoints: copyPersonaEndpoints(def.endpoints) ?? [], prompt: values.prompt,
     resume: values.resume, events: launchEvents, eventPayloads, eventsRequired,
     mcpServers, mcpServersExclusive: shareTools !== undefined, envAllow,
     // Keep the foreground directory on the child spawn. Connector cwd marks a supervised seat.
     workspaceRoot: target.root,
   };
+  // A start in this terminal has no Manager, so it looks for itself whether the app is being signed out: now, and right before it runs.
+  const checkSignOut = () => { const refusal = appStartRefusal(connector.name); if (refusal) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", refusal, { target: { space, path } }); };
+  checkSignOut();
   await checkLaunch(connector, launchOpts, handoffText !== undefined, { space, path });
   // A REMOTE user mesh (registered with `meshes add --from`) that advertises a provisioning
   // endpoint: the mesh grants the row and pre-creates the durables inside the owner's envelope,
@@ -751,6 +769,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     console.error(c.dim(`  a user-mode agent's credentials are granted where the mesh's signer lives; ask the mesh operator to advertise one (\`cotal up --agent-provisioning-url …\`), run the agent there, or add -d to launch it through one of your managers`));
     process.exit(1);
   }
+  if (values["no-files"] && remoteProvisioningUrl) throw noFilesElsewhere({ space, path });
   // The persona's endpoint commands (SPEC 13.15). A user-auth mesh grants endpoint access through the
   // service owner's records, so a persona that names the field is refused there, `[]` included. On a
   // static mesh the operator's own spawn mints them; an open mesh mints nothing.
@@ -825,9 +844,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     userAuth = remote.userAuth;
     userCleanup = remote.cleanup;
     remoteUserAuth = true;
-    if (remote.material.subscribe) subscribe = remote.material.subscribe;
-    if (remote.material.allowSubscribe) allowSubscribe = remote.material.allowSubscribe;
-    if (remote.material.allowPublish) allowPublish = remote.material.allowPublish;
+    ({ subscribe, allowSubscribe, allowPublish } = hostedForegroundChannels(remote.material, starterAccess, { subscribe, allowSubscribe, allowPublish }));
     lifecycleUid = remote.material.lifecycleUid;
   } else if (remoteProvisioningUrl) {
     const selected = await provisionFreshForeground(requested, values.name === undefined, target.mode === "user", (candidate) =>
@@ -839,12 +856,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     userAuth = remote.userAuth;
     userCleanup = remote.cleanup;
     remoteUserAuth = true;
-    // The mesh's grant is the authority on what this agent may read and post; the launch forwards
-    // it verbatim so the session's runtime set matches the credentials it was actually issued.
-    // A local --subscribe that the mesh did not grant would be a lie told to the connector.
-    if (remote.material.subscribe) subscribe = remote.material.subscribe;
-    if (remote.material.allowSubscribe) allowSubscribe = remote.material.allowSubscribe;
-    if (remote.material.allowPublish) allowPublish = remote.material.allowPublish;
+    ({ subscribe, allowSubscribe, allowPublish } = hostedForegroundChannels(remote.material, starterAccess, { subscribe, allowSubscribe, allowPublish }));
     // Same authority rule for the incarnation uid: the mesh provisioned the durables and wrote the
     // ledger row keyed on THIS uid, and the auth callout mints the agent's dm/dlv/chathist grants
     // from the row. Launching with the locally minted uid instead leaves the agent asking for
@@ -855,27 +867,27 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     // operator's owner — never a static identity (U10). Provisioning + grant + a one-shot bearer
     // preflight all happen BEFORE launch, so the spawned agent is never the first to discover a
     // dead auth plane.
-    let eventGrant: string | undefined;
     const selected = await provisionFreshForeground(requested, values.name === undefined, true, (candidate) =>
-      provisionUserForeground(target, candidate, ref, {
+      provisionUserForeground(target, candidate, agentEnrollmentLabel(personaProject, path, candidate), {
         eventPayloads,
         subscribe,
         allowSubscribe,
         allowPublish,
+        starterAccess,
+        starterFiles,
         role,
-        capabilities: def.capabilities,
+        capabilities,
         lifecycleUid,
         liveOnly: values["live-only"] as boolean | undefined,
+        requireEvents: eventsRequired || events === true,
         ...(launchEvents ? { eventChannel: connector.eventChannel! } : {}),
       }));
     name = selected.name;
-    ({ userAuth, cleanup: userCleanup, eventChannel: eventGrant } = selected.provisioned);
-    // The launch's post-set is forwarded to the session as COTAL_ALLOW_PUBLISH, so it has to carry
-    // whatever was actually minted. Letting the two diverge is how an agent ends up holding a right
-    // its own runtime does not know it has.
-    if (eventGrant) allowPublish = [...(allowPublish ?? []), eventGrant];
+    ({ userAuth, cleanup: userCleanup, allowSubscribe, allowPublish, capabilities, events: launchEvents } = selected.provisioned);
   } else if (auth) {
     const identity = newIdentity();
+    // Whoever holds the space's signing key here is its operator, who holds every file permission.
+    if (starterFiles) capabilities = [...new Set([...(capabilities ?? []), ARTIFACTS_CAPABILITY])];
     // What the retirement needs is recorded before the first durable exists, so a throw anywhere from
     // provisioning through the creds write can still find and remove the footprint.
     id = identity.id;
@@ -910,7 +922,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
             allowSubscribe,
             allowPublish,
             role,
-            capabilities: def.capabilities,
+            capabilities,
             ...(endpointCapabilities.length ? { endpointCapabilities } : {}),
             ...(values["live-only"] ? { durableMembership: false } : {}),
             lifecycleUid,
@@ -955,7 +967,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     if (target.source === "registry" || target.source === "current")
       console.error(c.dim(`→ joining mesh ${space} (${server}) as ${name}`));
     try {
-      spec = connector.buildLaunch({
+      const launch: LaunchOpts = {
         ...launchOpts,
         name,
         id,
@@ -963,13 +975,21 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         ...(acceptedToken !== undefined ? { acceptedToken } : {}),
         userAuth,
         lifecycleUid,
+        skills: prepareSeatSkills({ workspaceRoot: target.root, lifecycleUid, agent: name, space, choice: personaSkillChoice(def) }),
         // Provisioning can replace the requested ACLs or add an event grant.
         subscribe,
         allowSubscribe,
         allowPublish,
-      });
+        // Only what the file does not say already: the session reads its own capabilities from the file.
+        ...(capabilities !== def.capabilities ? { capabilities } : {}),
+        events: launchEvents,
+      };
+      await connector.preflightLaunch?.(launch, launchCwd ?? process.cwd());
+      spec = connector.buildLaunch(launch);
     } catch (error) {
       if (error instanceof CommandFailure) throw error;
+      if (error instanceof EpEnvelopeError && error.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY))
+        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target: { space, path } });
       throw localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", rejectionText(error), { target: { space, path } }));
     }
     applyHandoffManagerInstance(spec, handoffManagerInstanceId);
@@ -1001,6 +1021,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     const childArgs = process.platform === "win32" && agentType === "hermes"
       ? ["--import", new URL(import.meta.url.endsWith(".ts") ? "../../dist/lib/hermes-windows-preload.js" : "../lib/hermes-windows-preload.js", import.meta.url).href, ...launched.args]
       : launched.args;
+    checkSignOut();
     child = spawnProcess(launched.command, childArgs, {
       stdio: "inherit",
       // P3: only the connector-declared env (OS allow-list + identity + named model key) — never
@@ -1018,6 +1039,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     await retireProvision("launch build failed");
     // The launch's private files (core launch-artifacts) go too: no child will read them.
     discardLaunchArtifacts(artifacts);
+    removeSeatStore(target.root, lifecycleUid);
     throw e;
   }
   const signals = foregroundChildSignals(child, agentType);
@@ -1051,6 +1073,34 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   } finally {
     signals.close();
   }
+}
+
+function foregroundChannelRequest(def: AgentDef, channels: ReturnType<typeof validateSpawnArguments>, userMode: boolean, subscribe?: string[]) {
+  const fromStarter = def.channelAccess === "starter";
+  const operatorDefault = fromStarter && !userMode ? [">"] : undefined;
+  const requestedRead = channels["allow-subscribe"] ?? def.allowSubscribe ?? operatorDefault;
+  if (fromStarter && userMode && requestedRead !== undefined) checkStarterReadOverride(subscribe ?? [], requestedRead);
+  return {
+    allowSubscribe: fromStarter && userMode ? requestedRead : spawnReadAcl(subscribe ?? [], requestedRead),
+    allowPublish: channels["allow-publish"] ?? def.allowPublish ?? operatorDefault,
+  };
+}
+
+/** For a marked persona, omitted host permissions never inherit from the local request. */
+function hostedForegroundChannels(material: RemoteAgentMaterial, starterAccess: boolean, local: Pick<RemoteAgentMaterial, "subscribe" | "allowSubscribe" | "allowPublish">) {
+  const subscribe = material.subscribe ?? (starterAccess ? [] : local.subscribe);
+  return {
+    subscribe,
+    allowSubscribe: material.allowSubscribe ?? (starterAccess ? subscribe : local.allowSubscribe),
+    allowPublish: material.allowPublish ?? (starterAccess ? [] : local.allowPublish),
+  };
+}
+
+/** A foreground start on a mesh that runs elsewhere sends that mesh the agent's name only, so nothing here can keep a
+ *  file permission from the agent. */
+function noFilesElsewhere(target?: { space: string; path: string }): CommandFailure {
+  return new CommandFailure("refused", "UNSUPPORTED", "--no-files has no effect on this start: the mesh runs elsewhere, and it alone decides what an agent started in this terminal may do", {
+    ...(target ? { target } : {}), remedy: "add --detach to start the agent through one of your managers, or leave --no-files out" });
 }
 
 function foregroundChildSignals(child: ReturnType<typeof spawnProcess>, agentType: string) {

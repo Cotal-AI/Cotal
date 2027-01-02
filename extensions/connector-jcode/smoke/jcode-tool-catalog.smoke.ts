@@ -79,15 +79,14 @@ try {
       client = new Client({ name: "catalog-smoke", version: "1" });
       await client.connect(new StdioClientTransport({ command: entry.command, args: entry.args, cwd: dir, env: { ...(ambient.PATH ? { PATH: ambient.PATH } : {}), HOME: join(dir, "home"), XDG_CONFIG_HOME: join(dir, "config"), ...entry.env }, stderr: "pipe" }));
       const names = (await client.listTools()).tools.map((tool) => tool.name);
-      check(`${mode}: run catalog follows the host capability gate`, names.includes("cotal_run") === (mode !== "user_no_run"), names);
-      check(`${mode}: spawn catalog follows the host capability gate`, names.includes("cotal_spawn") === (mode === "open"), names);
+      check(`${mode}: the fixed catalog lists workflow tools`, names.includes("cotal_run"), names);
+      check(`${mode}: the fixed catalog lists spawn tools`, names.includes("cotal_spawn"), names);
       const status = await client.callTool({ name: "cotal_connection_status", arguments: {} });
       check(`${mode}: baseline tool reaches the actual host`, status.content !== undefined);
-      if (mode !== "user_no_run") {
-        const reply = await client.callTool({ name: "cotal_run", arguments: { verb: "status", runId: `run-${"a".repeat(32)}` } }, undefined, { timeout: 15_000 });
-        const text = JSON.stringify(reply.content);
-        check(`${mode}: advertised run tool dispatches rather than returning unknown`, !text.includes("unknown cotal tool") && text.includes("not connected"), text);
-      }
+      const reply = await client.callTool({ name: "cotal_run", arguments: { verb: "status", runId: `run-${"a".repeat(32)}` } }, undefined, { timeout: 15_000 });
+      const text = JSON.stringify(reply.content);
+      check(`${mode}: advertised run tool reports why it cannot run`,
+        text.includes(mode === "open" ? "not connected" : "current grant does not include run"), text);
     } finally {
       await client?.close().catch(() => {});
       child.kill("SIGTERM");
@@ -98,7 +97,7 @@ try {
       live.delete(child);
     }
   }
-  assert.equal(passed, 17);
+  assert.equal(passed, 18);
   console.log(`\nJCODE TOOL CATALOG PASSED (${passed} checks)`);
 } finally {
   for (const child of live) if (child.pid !== undefined) { try { process.kill(-child.pid, "SIGKILL"); } catch { /* owned group already gone */ } }

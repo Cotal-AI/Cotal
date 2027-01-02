@@ -166,6 +166,31 @@ const unsettled = async (l: OptionLane, id: string, value: string | boolean) => 
   check("a confirmed write whose option the read-back no longer lists: internal/executed", code(w) === "internal/executed", w);
 }
 
+// ── an agent that agreed to sleep takes no write ──
+{
+  let asleep = true;
+  const sleeper = (d: OptionDispatcher) => { const l = new OptionLane({ runtime: RT, now }); l.attach(d, undefined, () => asleep); return l; };
+  const h = harness();
+  const late = code(await sleeper(h).setOption("mode", "y", budget())), never = code(await sleeper({ options: h.options! }).setOption("mode", "y", budget()));
+  check("a write after the agent agreed to sleep is unavailable; a connector that never writes still answers unimplemented",
+    late === "unavailable/not-executed" && never === "unimplemented/not-executed" && h.state.get("mode")!.value === "x", { late, never });
+
+  // Both writes wait behind a read, and the agent agrees to sleep before their turn.
+  asleep = false;
+  const g = gate(), slow = harness(), read = slow.options!;
+  slow.options = async () => { await g.p; return read(); };
+  const l = sleeper(slow);
+  let ran = false;
+  const reading = l.options(budget()), write = l.setOption("mode", "y", budget());
+  const tracked = l.runTrackedWrite("plan", "x", async () => { ran = true; }).then(() => "ok", (e: { code: string; outcome: string }) => `${e.code}/${e.outcome}`);
+  asleep = true;
+  g.open();
+  await flush();
+  const ends = [(await reading).ok, code(await write), await tracked];
+  check("a write still waiting when the agent agrees to sleep never reaches the harness and leaves no record",
+    ends.join() === "true,unavailable/not-executed,unavailable/not-executed" && !ran && slow.state.get("mode")!.value === "x" && !l.hasPendingWrite, { ends, ran });
+}
+
 // ── exported tracked native writes: admission and explicit settlement ──
 {
   const { l } = lane(harness());

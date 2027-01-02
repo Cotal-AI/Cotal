@@ -102,6 +102,7 @@
     "cotal_status",
     "cotal_channel_info",
     "cotal_channels",
+    "cotal_tags",
     "cotal_channel_mode",
     "cotal_join",
     "cotal_leave",

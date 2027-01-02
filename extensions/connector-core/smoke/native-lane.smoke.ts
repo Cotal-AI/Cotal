@@ -103,6 +103,40 @@ const firstPage = async (l: NativeLane, kind: NativeKind, limit?: number) => {
 const action = (rev: string, act: NativeActionName, resourceId: string, k: string, args: Record<string, unknown> = {}): NativeActionInput =>
   ({ runtimeId: RID, revision: rev, key: k, action: act, resourceId, args }) as NativeActionInput;
 
+// ── an agent that agreed to sleep takes no action ──
+console.log("\nasleep");
+{
+  let asleep = false;
+  const f = fake();
+  const l = new NativeLane({ now: () => performance.now(), wall: () => Date.now() });
+  l.bindRuntime(RT);
+  l.attach(f, true, undefined, () => asleep);
+  const { revision } = await firstPage(l, "sessions");
+  const rename = (n: number) => l.act(action(revision, "session-rename", id("sess1"), key(n), { title: "Late" }), budget(), caller());
+  asleep = true;
+  const late = await rename(900);
+  check("a rename after the agent agreed to sleep is unavailable, not executed, and the harness sees nothing",
+    verdict(late) === "unavailable/not-executed" && f.acted.length === 0, late);
+  const saved = await firstPage(l, "checkpoints");
+  f.next = () => Promise.resolve({ status: "preview", restorable: true, filesAffected: 1 });
+  const preview = await l.act(action(saved.revision, "checkpoint-preview", id("cp1"), key(910)), budget(), caller());
+  check("a checkpoint preview changes nothing, so it is still answered", status(preview) === "preview" && f.acted.length === 1, preview);
+  f.acted.length = 0;
+  f.next = undefined;
+  asleep = false;
+  check("control: the same key is taken once the agent goes on", status(await rename(900)) === "applied" && f.acted.length === 1 && !l.changing);
+  let settle!: (o: NativeSettlement) => void;
+  f.next = (_r, done) => { settle = done; return Promise.resolve({ status: "applying" }); };
+  await rename(901);
+  const held = l.changing;
+  settle({ status: "applied" });
+  check("the lane says a change is with the harness until it settles", held && !l.changing);
+  f.next = () => Promise.reject(new Error("no answer from the harness"));
+  const lost = await l.act(action((await firstPage(l, "checkpoints")).revision, "checkpoint-preview", id("cp1"), key(911)), budget(), caller());
+  const blocked = await rename(902);
+  check("a preview whose outcome stays unknown keeps the slot and is no change", status(lost) === "unknown" && !blocked.ok && blocked.message.startsWith("another native action is still with the harness") && !l.changing, { lost, blocked });
+}
+
 // ── 1. schemas: closed at every level ──
 console.log("\nschemas");
 {

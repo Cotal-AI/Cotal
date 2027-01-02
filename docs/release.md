@@ -128,9 +128,10 @@ workflow starts at that tag and makes a draft release for it. When a draft exist
 the notes into it and publishes it, so the Release is never public before the install check has
 passed. A release that is already public is left as it is, and when none exists the job creates
 it. Its notes open with the
-install command and a restart reminder, then `## What changed`: one sentence per change, major and
-minor changes before patches. Full summaries follow in a collapsed block, then the merged pull
-requests. The summaries cover versions since the previous Release, including versions that never
+install command and a restart reminder, then `## What changed`: one sentence per change under its
+product area, major and minor changes before patches in each. The packages that a changeset names
+decide the area (`AREAS` in `scripts/release-notes-detail.mjs`), and a new released package needs an
+entry there. Full summaries follow in a collapsed block, then the merged pull requests. The summaries cover versions since the previous Release, including versions that never
 received a Release, and are deduplicated across packages. Both layers keep whole changes within
 the remaining release-body byte budget and name any omissions.
 
@@ -160,15 +161,16 @@ in a disposable Debian LXD systemd container and `bash desktop/scripts/check-lin
 in a disposable Fedora LXD systemd container. CI does not run this step. Do not set
 `COTAL_LINUX_REPOSITORY_URL` until the signed HTTPS repository and its metadata are reachable.
 The workflow does not enforce that publication check. When the repository is configured, the `repository-publish` job
-publishes it once a tag's release is GitHub Latest; see `desktop/README.md`.
+publishes it as soon as the Linux jobs and the install check have passed. It does not wait for the macOS and Windows
+installers, so Linux computers can get a release before it is GitHub Latest; see `desktop/README.md`.
 
 The job installs the Markdown parser from the workspace lockfile. If that installation fails, a
 version has no changelog section or summaries, or the detail script fails otherwise, the job keeps
 the diagnostic, emits a warning, and creates the release without the optional summaries. These
 steps do not add a publication gate.
 
-The Discord announcement carries only the `## What changed` bullets and an upgrade command, links
-to the Release, and drops whole bullets to stay within the embed limit. It refuses a body without
+The Discord announcement carries only the `## What changed` bullets with their areas and an
+upgrade command, links to the Release, and drops whole bullets to stay within the embed limit. It refuses a body without
 that section. The request reads the webhook credential in-process, never from a command argument,
 and prints no request error that could contain the credential. Redirects are refused and failed
 requests are not retried automatically; check Discord before retrying an unknown delivery.

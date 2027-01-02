@@ -5,10 +5,14 @@ import {
   RUN_LAUNCH_DEADLINE_MS,
   isConcreteChannel,
   assertValidChannel,
-  channelInAllow,
   assertLifecycleToken,
   isPublishPermissionDenied,
   EP_UNANSWERED,
+  ARTIFACTS_CAPABILITY,
+  ARTIFACTS_READ_CAPABILITY,
+  mayFetchArtifacts,
+  patternInAllow,
+  refusesFilePermission,
   type EpAttributedReply,
   type RegistryEndpointsInput,
   type RegistryEndpointsOutput,
@@ -19,8 +23,9 @@ import {
   type PersonaEndpoint,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
-import type { LogicPort } from "./agent-port.js";
+import type { LogicPort, ManagerReply } from "./agent-port.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
+import { channelAccessNotice, outsideChannelAccess, PostRefused } from "./channel-access.js";
 
 /** Client-side floor for a spawn action's submit + follow. The manager acceptance carries the exact
  *  connector-selected readiness budget, and core extends the follow through that budget plus
@@ -39,6 +44,7 @@ export interface AgentSupervisionDeps {
   listManagerEndpoints: (...args: Parameters<MeshAgent["listManagerEndpoints"]>) => ReturnType<MeshAgent["listManagerEndpoints"]>;
   managerInvoke: (...args: Parameters<MeshAgent["managerInvoke"]>) => ReturnType<MeshAgent["managerInvoke"]>;
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
+  settledChannelAccess: () => ReturnType<MeshAgent["settledChannelAccess"]>;
   send: (...args: Parameters<MeshAgent["send"]>) => ReturnType<MeshAgent["send"]>;
 }
 
@@ -57,7 +63,7 @@ export class AgentSupervision {
 
   // ---- supervision ---------------------------------------------------------
 
-  private readonly pendingSpawns = new Map<string, Promise<ControlReply & { instanceId?: string }>>();
+  private readonly pendingSpawns = new Map<string, Promise<ManagerReply>>();
 
   /** Ask the manager to spawn a new teammate into this space (its `spawn` action).
    *  The request uses {@link SPAWN_TIMEOUT_MS} as its floor; after acceptance, core follows through
@@ -77,11 +83,12 @@ export class AgentSupervision {
    *  widens). The request also carries this agent's own read/post ACL as `callerAcl`; the manager
    *  consults it only for a persona that names no channel field, so such a helper is scoped to its
    *  spawner. The joined set is never copied: without `join`, a channel-less persona starts on none.
+   *  An agent with a file permission also sends its capabilities, for a persona that names none.
    *
    *  `opts.persona` defines the helper inline, with `name` as its name: the manager validates and
    *  bounds it as it does a catalog file. Its `model` is audited like the `opts.model` override. */
-  async spawn(name: string, role?: string, opts?: { agent?: string; model?: string; variant?: string; launchOptions?: Record<string, unknown>; cwd?: string; prompt?: string; events?: boolean; runtime?: string; instance?: string; join?: string[]; persona?: InlinePersona; once?: { deadlineMs?: number } }): Promise<ControlReply & { instanceId?: string }> {
-    await this.requireConnected();
+  async spawn(name: string, role?: string, opts?: { agent?: string; model?: string; variant?: string; launchOptions?: Record<string, unknown>; cwd?: string; prompt?: string; events?: boolean; runtime?: string; instance?: string; join?: string[]; persona?: InlinePersona; once?: { deadlineMs?: number } }): Promise<ManagerReply> {
+    const access = await this.deps.settledChannelAccess();
     const raw = opts?.model;
     if (raw !== undefined && !raw.trim())
       return { ok: false, error: "model: must not be empty" };
@@ -95,8 +102,8 @@ export class AgentSupervision {
       if (!isConcreteChannel(ch)) return { ok: false, error: `join: "${ch}" must be a concrete channel (no wildcard)` };
       const route = hasPluginRoot(ch) ? this.port.read.channelRoutingMode() : "legacy";
       if (route === undefined) return { ok: false, error: ROUTING_UNKNOWN };
-      if (!channelInAllow(this.config.allowSubscribe, ch, route === "isolated"))
-        return { ok: false, error: `join: "${ch}" is not within your read ACL (allowSubscribe) [${this.config.allowSubscribe.join(", ")}]; a spawn can only hand on channels you may read yourself` };
+      if (!access.canRead(ch, route === "isolated"))
+        return { ok: false, error: `join: #${ch}: ${outsideChannelAccess("read", access)}; a spawn can only hand on channels you may read yourself.${channelAccessNotice(access)}` };
     }
     let instance: string | undefined;
     try {
@@ -107,26 +114,41 @@ export class AgentSupervision {
     }
     if (this.config.userAuth && instance !== undefined && this.config.managerInstanceId !== undefined && instance !== this.config.managerInstanceId)
       return { ok: false, error: `The requested manager instance differs from this credential's instance authority. This seat can only start helpers on its ${this.config.turnRelay === false ? "" : "launching "}Manager (${this.config.managerInstanceId}). For another computer, select it in Cotal Cloud or use the CLI on the target computer.` };
-    const args = { name, role, agent: opts?.agent, model: requested || undefined, variant: opts?.variant, launchOptions: opts?.launchOptions, cwd: opts?.cwd, prompt: opts?.prompt, events: opts?.events, runtime: opts?.runtime, join: opts?.join, persona: opts?.persona, callerAcl: { allowSubscribe: this.config.allowSubscribe, allowPublish: this.config.allowPublish }, once: opts?.once };
-    // P2 item 2 (2b): spawn is an ACTION — follow the acceptance to the terminal so cotal_spawn
-    // stays synchronous (the MCP reply carries the live outcome, not the pre-launch acceptance).
+    const isolated = this.port.read.channelRoutingMode() === "isolated";
+    const live = this.port.call.ownLiveRights();
+    // A family this agent may use only partly is not handed on.
+    const callerAcl = {
+      allowSubscribe: access.read.filter(channel => access.canRead(channel, isolated) &&
+        (!live || live === "unavailable" || patternInAllow(live.allowSubscribe, channel, isolated))),
+      allowPublish: access.post.filter(channel => access.canPost(channel, isolated) &&
+        (!live || live === "unavailable" || patternInAllow(live.allowPublish, channel, isolated))),
+    };
+    const args = { name, role, agent: opts?.agent, model: requested || undefined, variant: opts?.variant, launchOptions: opts?.launchOptions, cwd: opts?.cwd, prompt: opts?.prompt, events: opts?.events, runtime: opts?.runtime, join: opts?.join, persona: opts?.persona, callerAcl, once: opts?.once };
+    // Follow readiness when the caller has the progress rail. Otherwise retain the acceptance.
     const key = canonicalJson(JSON.parse(JSON.stringify({ ...args, instance, caller: this.port.read.principal(), lifecycleUid: this.config.lifecycleUid })));
     const previous = this.pendingSpawns.get(key);
     if (previous) {
       const pending = await previous;
-      const allocation = pending.data as { name?: string; uid?: string } | undefined;
+      const allocation = pending.data as { name?: string; uid?: string; owner?: string; actor?: string } | undefined;
       // Only an exact-incarnation join or confirmed absence releases this retry claim. A failed
       // read is not evidence that the previous launch vanished.
       if (allocation?.name && allocation.uid) {
-        const inspected = await this.managerInvoke("ps", undefined, pending.instanceId ? { instanceId: pending.instanceId } : {});
-        const rows = Array.isArray(inspected.data) ? inspected.data as Array<{ name?: string; lifecycleUid?: string; presenceIdentityVerified?: boolean; status?: string }> : undefined;
-        const row = rows?.find(r => r.name === allocation.name);
-        if (inspected.ok && rows && (!row || typeof row.lifecycleUid === "string" && row.lifecycleUid !== allocation.uid || row.lifecycleUid === allocation.uid && (row.presenceIdentityVerified === true || row.status === "exited"))) {
+        if (pending.details?.some(detail => detail.kind === "live-spawn-accepted")) {
+          const roster = await this.port.read.readRoster().catch(() => undefined);
+          if (!roster?.some(row => row.card.id === `${allocation.owner}.${allocation.actor}` && row.lifecycleUid === allocation.uid && row.status !== "offline"))
+            return pending;
           if (this.pendingSpawns.get(key) === previous) this.pendingSpawns.delete(key);
-        } else return pending;
+        } else {
+          const inspected = await this.managerInvoke("ps", undefined, pending.instanceId ? { instanceId: pending.instanceId } : {});
+          const rows = Array.isArray(inspected.data) ? inspected.data as Array<{ name?: string; lifecycleUid?: string; presenceIdentityVerified?: boolean; status?: string }> : undefined;
+          const row = rows?.find(r => r.name === allocation.name);
+          if (inspected.ok && rows && (!row || typeof row.lifecycleUid === "string" && row.lifecycleUid !== allocation.uid || row.lifecycleUid === allocation.uid && (row.presenceIdentityVerified === true || row.status === "exited"))) {
+            if (this.pendingSpawns.get(key) === previous) this.pendingSpawns.delete(key);
+          } else return pending;
+        }
       } else return pending;
     }
-    const invoking = this.managerInvoke("spawn", args, { deadlineMs: SPAWN_TIMEOUT_MS, follow: true, ...(instance !== undefined ? { instanceId: instance } : {}) });
+    const invoking = this.invokeSpawn(args, { deadlineMs: SPAWN_TIMEOUT_MS, follow: true, ...(instance !== undefined ? { instanceId: instance } : {}) });
     this.pendingSpawns.set(key, invoking);
     const reply = await invoking;
     if (reply.ok || reply.code !== "uncertain" && reply.outcome !== "unknown") {
@@ -135,6 +157,7 @@ export class AgentSupervision {
     // There is no allocated name to inspect before acceptance. Preserve the submission's goal
     // rather than auditing the requested persona alias and discarding the unknown result.
     if ((reply.data as { submissionUnknown?: boolean } | undefined)?.submissionUnknown || !reply.ok && reply.outcome === "unknown") return reply;
+    if (!reply.ok && reply.outcome === "not-executed" && this.config.mediatedManagerIngress) return reply;
     // The record is forwarded as written and the manager records its model as written, so the
     // inline model is audited as sent.
     const pinned = requested || opts?.persona?.model;
@@ -181,6 +204,27 @@ export class AgentSupervision {
       ...reply,
       data: { ...(reply.data as Record<string, unknown> | undefined), model: recorded.model },
     };
+  }
+
+  /** Send the spawn, with this agent's own capabilities when it has a file permission. They date from its launch.
+   *  A host refuses a helper more than its spawner holds now, before anything starts. When that refusal names the
+   *  file permission, the same spawn goes again with only opening files, and then without a report. A manager of an earlier release
+   *  does not take the report, which is refused here with nothing sent. No other refusal is asked again. A helper
+   *  that started, or may still be starting, with less than this agent's permission carries a notice that says so. */
+  private async invokeSpawn(args: Record<string, unknown>, opts: Parameters<MeshAgent["managerInvoke"]>[2]): ReturnType<MeshAgent["managerInvoke"]> {
+    const own = this.config.capabilities;
+    const reports = !mayFetchArtifacts(own) ? [] : own!.includes(ARTIFACTS_CAPABILITY) ? [own, [ARTIFACTS_READ_CAPABILITY]] : [own];
+    let why: string | undefined;
+    const noticed = (reply: ManagerReply, lost: string, left: string): ManagerReply =>
+      why === undefined || !(reply.ok || reply.code === "uncertain" || reply.outcome === "unknown") ? reply : { ...reply, fileNotice: `${lost} was not handed on: ${why}. ${left}` };
+    for (const callerCapabilities of reports) {
+      const reply = await this.managerInvoke("spawn", { ...args, callerCapabilities }, opts);
+      if (reply.unsentArg === "callerCapabilities") { why = "this manager runs an older Cotal that does not hand it on"; break; }
+      if (reply.ok || reply.code !== "permission-denied" || reply.outcome !== "not-executed" || !refusesFilePermission(reply.error))
+        return noticed(reply, "Your permission to send files", "Unless its persona lists capabilities, it can only open files.");
+      why = `the mesh refused it (${reply.error})`;
+    }
+    return noticed(await this.managerInvoke("spawn", args, opts), "Your file permission", "It can send or open files only if its persona lists that.");
   }
 
   /** The manager's recorded model pin for a managed seat (`inspect.model`). Absence is a real
@@ -345,6 +389,7 @@ export class AgentSupervision {
     allowPublish?: string[];
     capabilities?: string[];
     endpoints?: PersonaEndpoint[];
+    tags?: string[];
     announce?: string;
   }): Promise<ControlReply & { definitionOutcome?: "unknown"; announceError?: string; announceOutcome?: "denied" | "unknown" }> {
     await this.requireConnected();
@@ -388,6 +433,7 @@ export class AgentSupervision {
       allowPublish: def.allowPublish,
       capabilities: def.capabilities,
       endpoints: def.endpoints,
+      ...(def.tags !== undefined ? { tags: def.tags } : {}),
     };
     const reply = await this.managerInvoke("define-persona", args, pin);
     // A command deadline observes no reply, not a refused write. A paused manager can still
@@ -407,8 +453,8 @@ export class AgentSupervision {
         def.announce,
       );
     } catch (e) {
-      // WHY the outcome is classified rather than flattened to a string: only a denial ON THE
-      // PUBLISH proves the message did not go out. A chat publish rides JetStream request/PubAck,
+      // WHY the outcome is classified rather than flattened to a string: only a refusal before the
+      // post, or a denial ON THE PUBLISH, proves the message did not go out. A chat publish rides JetStream request/PubAck,
       // so a timeout, a reconnect — or a permission denial on the PubAck INBOX SUBSCRIPTION — all
       // leave the stream possibly holding the message while we never saw the ack. Reporting any of
       // those as "it did not go out, post it yourself" is how a caller posts the announcement a
@@ -422,7 +468,7 @@ export class AgentSupervision {
       return {
         ...reply,
         announceError: (e as Error)?.message ?? String(e),
-        announceOutcome: isPublishPermissionDenied(e) ? "denied" : "unknown",
+        announceOutcome: e instanceof PostRefused || isPublishPermissionDenied(e) ? "denied" : "unknown",
       };
     }
     return reply;

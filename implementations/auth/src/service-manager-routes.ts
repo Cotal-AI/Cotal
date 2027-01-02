@@ -1,4 +1,4 @@
-import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, lifecycleBlockedFrom, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
 import { type IncomingMessage, type ServerResponse } from "node:http";
 import { AttestedWriteRefusal, NARROWER_KEYS, PROPOSED_KEYS, nothingWritten, type Narrower } from "./managed-attested-write.js";
 import { validateRetainedManagedAgent } from "./continuity.js";
@@ -6,12 +6,22 @@ import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
 import { findInteractiveActor, ledgerAuthorizeGrant } from "./ledger.js";
 import { ManagerAuthorityDenied } from "./manager-authority-denial.js";
-import { settleRetainedAgentValidation } from "./retained-agent-settlement.js";
+import { IssuanceFenced, releasedToPerson } from "./release-policy.js";
+import { checkRetainedRootExpiry, retainedRootExpiry, settleRetainedAgentValidation } from "./retained-agent-settlement.js";
+import { LOCAL_RETAINED_STATUS_PATH } from "./retained-manager-validation.js";
+import { liveManagerRequest } from "./live-manager-admission.js";
 import { readJsonBody, REFUSAL_STATUS, refuseCapability, refuseExchange, RequestBodyError, send, sendRequestError } from "./service-http.js";
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 import type { HandlerCtx, ManagedLifecycleActivationRequest, ManagedLifecycleActivationResult } from "./service.js";
 
-type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "space" | "dir" | "secrets" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "readRetainedLifecycleHead" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
+type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "releasePolicy" | "space" | "dir" | "secrets" | "liveRights" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "readRetainedLifecycleHead" | "readRetainedRootExpiresAt" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerCapability" | "authorizeManagerSkills" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
+
+const ENDING_KINDS: ReadonlySet<unknown> = new Set(["manager-run-cancel", "manager-run-revoke", "manager-managed-agent-prepare-retirement"]);
+
+/** A request that only ends something hands nobody a credential, so it waits for no access change and
+ *  for no readable policy. It still needs the person's grant. */
+const onlyEnds = (request: { kind?: unknown; operation?: unknown }): boolean => ENDING_KINDS.has(request.kind)
+  || (request.kind === "manager-service-maintenance" && request.operation === "evict-family-principal");
 
 /** Dispatch one already-authenticated manager-authority body through the fixed host validator. */
 export async function dispatchManagerAuthorityRequest(
@@ -21,9 +31,20 @@ export async function dispatchManagerAuthorityRequest(
 ): Promise<unknown> {
   if (body.request === null || typeof body.request !== "object" || Array.isArray(body.request))
     throw new Error("manager-service authority request must be an object");
-  const request = body.request as { kind?: unknown; actor?: unknown };
-  if (typeof request.actor !== "string") throw new Error("manager-service authority request requires an actor");
+  const { kind, actor } = body.request as { kind?: unknown; actor?: unknown };
+  if (typeof actor !== "string") throw new Error("manager-service authority request requires an actor");
+  return releasedToPerson(onlyEnds(body.request) ? undefined : ctx.releasePolicy, owner, () => dispatchForPerson(ctx, owner, { kind, actor }, body));
+}
+
+async function dispatchForPerson(ctx: ManagerAuthorityDispatchCtx, owner: string, request: { kind?: unknown; actor: string }, body: { request: unknown }): Promise<unknown> {
   const row = ledgerAuthorizeGrant(ctx.dir)(owner, request.actor);
+  /** The end of a person's Managers begins by taking this grant away. While it still stands after the
+   *  work, the gate and the key rows written meanwhile lie before that end, which finds them. */
+  const stillGranted = <T>(answer: T): T => {
+    if (ledgerAuthorizeGrant(ctx.dir)(owner, request.actor).lifecycleUid !== row.lifecycleUid)
+      throw new EpEnvelopeError("permission-denied", `the grant of ${owner}/${request.actor} was replaced while this request ran; send it again`);
+    return answer;
+  };
   // #1972: this service owns the ledger and the space's provisioning authority, so it is the host
   // that enrolls a remote manager's managed agent and prepares its terminal release.
   if (request.kind === "manager-managed-agent-enrollment")
@@ -42,12 +63,21 @@ export async function dispatchManagerAuthorityRequest(
       scope: row.scope ?? [],
       request: body.request as RemoteRetainedAgentValidationRequest,
     });
-    return settleRetainedAgentValidation({ store: ctx.secrets, dir: ctx.dir, space: ctx.space, readLifecycleHead: ctx.readRetainedLifecycleHead, log: line => console.error(line) }, retained, owner);
+    return settleRetainedAgentValidation({
+      store: ctx.secrets, dir: ctx.dir, space: ctx.space, readLifecycleHead: ctx.readRetainedLifecycleHead,
+      readRootExpiry: ctx.readRetainedRootExpiresAt, log: line => console.error(line),
+    }, retained, owner);
   }
   if (request.kind === "manager-goal-index-scan")
     return ctx.scanManagerGoalIndex({ owner, scope: row.scope ?? [], request: body.request as import("@cotal-ai/core").RemoteManagerGoalIndexScanRequest });
   if (request.kind === "manager-admin-authorization")
     return ctx.authorizeManagerAdmin({ owner, scope: row.scope ?? [], request: body.request as RemoteManagerAdminAuthorizationRequest });
+  if (request.kind === "manager-capability-authorization") {
+    if (!ctx.authorizeManagerCapability) throw new EpEnvelopeError("unavailable", "this host has no Manager capability authority", undefined, "not-executed");
+    return ctx.authorizeManagerCapability({ owner, scope: row.scope ?? [], request: body.request });
+  }
+  if (request.kind === "manager-skills-authorization")
+    return ctx.authorizeManagerSkills({ owner, scope: row.scope ?? [], request: body.request });
   if (request.kind === "manager-participation-authorization")
     return ctx.authorizeManagerParticipation
       ? ctx.authorizeManagerParticipation({ owner, scope: row.scope ?? [], request: body.request as import("@cotal-ai/core").RemoteManagerParticipationAuthorizationRequest })
@@ -67,10 +97,16 @@ export async function dispatchManagerAuthorityRequest(
     return ctx.revokeManagerRun({ owner, scope: row.scope ?? [], request: body.request });
   }
   if (request.kind === "manager-run-attempt")
-    return ctx.issueManagerRunAttempt({ owner, scope: row.scope ?? [], request: body.request });
+    return stillGranted(await ctx.issueManagerRunAttempt({ owner, scope: row.scope ?? [], request: body.request }));
   if (request.kind === "manager-service-maintenance")
     return ctx.maintainRemoteManager({ owner, scope: row.scope ?? [], request: body.request as RemoteManagerMaintenanceRequest });
-  return ctx.managerServiceAuthority({ owner, scope: row.scope ?? [], request: body.request as RemoteManagerAuthorityRequest });
+  const lifecycle = body.request as RemoteManagerAuthorityRequest;
+  if (ctx.liveRights && lifecycle.operation === "activate" &&
+      (!ctx.authorizeManagerCapability || lifecycle.managerCapabilityAuthorizationVersion !== 1))
+    throw new EpEnvelopeError("unavailable", "This space uses live restrictions. The Manager must bind a current-grant reader before it can serve native commands.", undefined, "not-executed");
+  const answer = stillGranted(await ctx.managerServiceAuthority({ owner, scope: row.scope ?? [], request: lifecycle }));
+  return ctx.authorizeManagerCapability && (lifecycle.operation === "prepare" || lifecycle.managerCapabilityAuthorizationVersion === 1)
+    ? { ...answer, managerCapabilityAuthorizationVersion: 1 } : answer;
 }
 
 const INTERACTIVE_RETIRE_KEYS = new Set(["owner", "actor", "lifecycleUid"]);
@@ -157,21 +193,40 @@ export async function handleManagedLifecycleRetirement(
 const MANAGED_ACTIVATE_KEYS = new Set(["accountPublicKey", "owner", "actor", "lifecycleUid"]);
 
 /** Local sleep validation uses the same auth store and the authority's already-open registry. */
-export async function handleLocalRetainedExpiry(req: IncomingMessage, res: ServerResponse, ctx: HandlerCtx): Promise<void> {
+export async function handleLocalRetainedExpiry(req: IncomingMessage, res: ServerResponse, ctx: Pick<HandlerCtx, "space" | "dir" | "secrets" | "cap" | "badCaps" | "readRetainedRootExpiresAt">): Promise<void> {
   if (req.method !== "POST") return send(res, 405, { error: "POST only" });
   if (req.headers.origin !== undefined) return send(res, 403, { error: "browser-origin requests are not served here" });
   if (!/^application\/json\b/.test(req.headers["content-type"] ?? "")) return send(res, 415, { error: "content-type must be application/json" });
   if (req.headers.authorization !== `Bearer ${ctx.cap}`) return refuseCapability(res, ctx, "missing/invalid exchange capability");
   const body = await readJsonBody(req);
-  if (body === null || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 5)
-    return send(res, 400, { error: "expected a retained agent proof" });
-  const { space, owner, actor, actorToken, sentinelCreds } = body as Record<string, unknown>;
-  if (space !== ctx.space || typeof owner !== "string" || typeof actor !== "string" || typeof actorToken !== "string" || typeof sentinelCreds !== "string")
-    return send(res, 400, { error: "expected a retained agent proof for this space" });
-  if (!ctx.readRetainedRootExpiresAt) return send(res, 501, { error: "local retained expiry is unavailable" });
-  const retained = await validateRetainedManagedAgent({ store: ctx.secrets, dir: ctx.dir, space, owner, actor, actorToken, sentinelCreds });
-  const rootExpiresAt = await ctx.readRetainedRootExpiresAt(retained);
-  return send(res, 200, { lifecycleUid: retained.lifecycleUid, rootExpiresAt });
+  const before = { outcome: "not-executed" } as const;
+  const malformed = () => send(res, 400, { error: "expected a retained agent proof for this space with a valid Manager instance id", code: "bad-request", ...before });
+  // An older Manager sends five fields and is refused here. The old route also rejects the new six-field body.
+  if (body === null || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 6)
+    return malformed();
+  const { space, owner, actor, actorToken, sentinelCreds, instanceId: rawInstance } = body as Record<string, unknown>;
+  if (space !== ctx.space || typeof owner !== "string" || typeof actor !== "string" || typeof actorToken !== "string" || typeof sentinelCreds !== "string" || typeof rawInstance !== "string")
+    return malformed();
+  let instanceId: string;
+  try { instanceId = assertLifecycleToken(rawInstance, "Manager instance id"); }
+  catch { return malformed(); }
+  const statusOnly = req.url === LOCAL_RETAINED_STATUS_PATH;
+  if (!statusOnly && !ctx.readRetainedRootExpiresAt)
+    return send(res, 501, { error: "local retained expiry is unavailable", code: "unimplemented", ...before });
+  try {
+    const { lifecycleUid } = await validateRetainedManagedAgent({ store: ctx.secrets, dir: ctx.dir, space, owner, actor, actorToken, sentinelCreds });
+    const target = { owner, actor, lifecycleUid };
+    if (statusOnly) {
+      await checkRetainedRootExpiry(target, ctx.readRetainedRootExpiresAt);
+      return send(res, 200, { lifecycleUid });
+    }
+    const rootExpiresAt = await retainedRootExpiry(ctx.dir, { target, actorToken, instanceId }, "local-manager", ctx.readRetainedRootExpiresAt);
+    return send(res, 200, { lifecycleUid, rootExpiresAt });
+  } catch (e) {
+    if (e instanceof EpEnvelopeError && e.outcome === "not-executed")
+      return send(res, e.code === "expired" ? 403 : (REFUSAL_STATUS[e.code] ?? 500), { error: e.message, code: e.code, ...before });
+    throw e;
+  }
 }
 
 /** The separate host process's exact activation door. The capability selects this running auth
@@ -339,45 +394,51 @@ export async function handleVerifyManagedAgentEnrollment(
     // caller. An ungranted actor throws the ledger's own operator-exact sentence.
     const row = ledgerAuthorizeGrant(ctx.dir)(owner, request.actor);
     const scope = row.scope ?? [];
-    if (runtimeKind) {
-      // The plane re-reads the same ledger row itself: the runtime decision never takes a scope.
-      const decision = await ctx.verifyManagedAgentRuntime({
+    // The commit asks the policy itself before it writes. Its answer hands out nothing, and a refusal
+    // after the write would say that nothing was written.
+    if (commit !== undefined)
+      return await commitEnrollment(res, ctx, { owner, scope, request: raw.request as import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest, commit });
+    return send(res, 200, await releasedToPerson(onlyEnds(request) ? undefined : ctx.releasePolicy, owner, async () => {
+      if (runtimeKind) {
+        // The plane re-reads the same ledger row itself: the runtime decision never takes a scope.
+        const decision = await ctx.verifyManagedAgentRuntime({
+          owner,
+          request: raw.request as import("@cotal-ai/core").RemoteManagedAgentRuntimeRequest,
+        });
+        return { authorized: true, ...decision };
+      }
+      if (request.kind === "manager-managed-agent-enrollment") {
+        const enrollment = raw.request as import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest;
+        const { request: verified, parent, attested, receiver } = await ctx.verifyManagedAgentEnrollment({ owner, scope, request: enrollment });
+        return {
+          authorized: true,
+          owner,
+          actor: verified.target.actor,
+          instanceId: verified.instanceId,
+          serveEpoch: verified.serveEpoch,
+          parent,
+          attested,
+          ...(receiver && { receiver }),
+        };
+      }
+      const verified = await ctx.verifyManagedAgentPrepareRetirement({
         owner,
-        request: raw.request as import("@cotal-ai/core").RemoteManagedAgentRuntimeRequest,
+        scope,
+        request: raw.request as import("@cotal-ai/core").RemoteManagedAgentPrepareRetirementRequest,
       });
-      return send(res, 200, { authorized: true, ...decision });
-    }
-    if (request.kind === "manager-managed-agent-enrollment") {
-      const enrollment = raw.request as import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest;
-      if (commit !== undefined) return await commitEnrollment(res, ctx, { owner, scope, request: enrollment, commit });
-      const { request: verified, parent, attested } = await ctx.verifyManagedAgentEnrollment({ owner, scope, request: enrollment });
-      return send(res, 200, {
+      return {
         authorized: true,
         owner,
         actor: verified.target.actor,
         instanceId: verified.instanceId,
         serveEpoch: verified.serveEpoch,
-        parent,
-        attested,
-      });
-    }
-    const verified = await ctx.verifyManagedAgentPrepareRetirement({
-      owner,
-      scope,
-      request: raw.request as import("@cotal-ai/core").RemoteManagedAgentPrepareRetirementRequest,
-    });
-    return send(res, 200, {
-      authorized: true,
-      owner,
-      actor: verified.target.actor,
-      instanceId: verified.instanceId,
-      serveEpoch: verified.serveEpoch,
-    });
+      };
+    }));
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
     console.error(`auth-service: refused managed agent enrollment verification: ${reason}`);
     if (commit !== undefined) return sendCommitRefusal(res, e);
-    const status = e instanceof EpEnvelopeError ? (VERIFY_ENROLLMENT_STATUS[e.code] ?? 403) : 403;
+    const status = e instanceof IssuanceFenced ? 503 : e instanceof EpEnvelopeError ? (VERIFY_ENROLLMENT_STATUS[e.code] ?? 403) : 403;
     return send(res, status, { error: reason });
   }
 }
@@ -393,6 +454,7 @@ async function commitEnrollment(res: ServerResponse, ctx: HandlerCtx,
     return send(res, 200, {
       authorized: true, committed: true, wrote: written.wrote, owner: a.owner, actor: t.actor, lifecycleUid: row.lifecycleUid,
       instanceId: a.request.instanceId, serveEpoch: a.request.serveEpoch, parent: row.parent, final: written.final,
+      ...(row.channelProfile === undefined ? {} : { channelProfile: row.channelProfile }),
     });
   } catch (e) { return sendCommitRefusal(res, e); }
 }
@@ -463,10 +525,38 @@ export async function handleManagerServiceAuthority(req: IncomingMessage, res: S
     return send(res, 200, await dispatchManagerAuthorityRequest(ctx, owner, { request: body.request }));
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
-    if ((body.request as { kind?: unknown } | null)?.kind === "manager-run-attempt" && e instanceof EpEnvelopeError && e.code === "unavailable")
-      return send(res, 503, { error: reason });
+    const request = body.request as { kind?: unknown; operation?: unknown; run?: { subject?: unknown }; spawn?: { served?: unknown } } | null;
+    const kind = request?.kind;
+    if (request?.kind === "manager-service-authority" && request.operation === "transferReader" && e instanceof EpEnvelopeError) {
+      if (e.code === "unavailable") return send(res, 503, { error: reason, code: e.code, outcome: "not-executed" });
+      if (e.code === "failed-precondition" && e.outcome === "not-executed")
+        return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused manager-service authority: ${reason}`, 409,
+          { error: reason, code: e.code, outcome: e.outcome });
+    }
+    const liveSubject = kind === "manager-run-admission" ? request?.run?.subject
+      : kind === "manager-managed-agent-enrollment" ? request?.spawn?.served : undefined;
+    if (typeof liveSubject === "string" && liveManagerRequest(ctx.space, liveSubject) &&
+        e instanceof EpEnvelopeError && e.outcome === "not-executed")
+      return send(res, REFUSAL_STATUS[e.code] ?? 503, { error: e.message, code: e.code, outcome: e.outcome });
+    if (kind === "manager-capability-authorization" && e instanceof EpEnvelopeError && e.outcome === "not-executed") {
+      if (e.code === "unavailable") return send(res, 503, { error: e.message, code: e.code, outcome: e.outcome });
+      if (e.code === "permission-denied") return send(res, 403, { error: e.message, code: e.code, outcome: e.outcome });
+    }
+    if (e instanceof IssuanceFenced)
+      return send(res, 503, { error: reason, code: "unavailable", outcome: e.outcome, retryAfterSeconds: e.retryAfterSeconds }, { "retry-after": String(e.retryAfterSeconds) });
+    if (e instanceof EpEnvelopeError && e.code === "unavailable") {
+      if (kind === "manager-run-attempt" || (kind === "manager-service-authority" && request?.operation === "renewRunDriver"))
+        return send(res, 503, { error: reason });
+      if (kind === "manager-retained-agent-validation")
+        return send(res, 503, { error: reason, code: e.code, outcome: "not-executed" });
+    }
+    const expired = kind === "manager-retained-agent-validation" &&
+      e instanceof EpEnvelopeError && e.code === "expired" && e.outcome === "not-executed";
+    const conflict = e instanceof EpEnvelopeError && e.code === "conflict";
     // A conflict, such as a name another lifecycle holds or a stale serve epoch, answers 409.
-    return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused manager-service authority: ${reason}`, e instanceof EpEnvelopeError && e.code === "conflict" ? 409 : 403,
-      { error: reason, ...(e instanceof ManagerAuthorityDenied ? { refusal: e.refusal } : {}) });
+    return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused manager-service authority: ${reason}`, conflict ? 409 : 403,
+      { error: reason, ...(expired ? { code: "expired", outcome: "not-executed" } : {}),
+        ...(conflict && lifecycleBlockedFrom(e)?.blockedOp === "retirement" ? { code: "AGENT_LIFECYCLE_RETIRING" } : {}),
+        ...(e instanceof ManagerAuthorityDenied ? { refusal: e.refusal } : {}) });
   }
 }

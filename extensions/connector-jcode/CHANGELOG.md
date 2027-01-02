@@ -1,5 +1,196 @@
 # @cotal-ai/connector-jcode
 
+## 0.255.1
+
+No changes in this release.
+
+## 0.255.0
+
+No changes in this release.
+
+## 0.254.0
+
+### Patch Changes
+
+- 12795d2: Codex, OpenCode, Pi, Hermes and Jcode agents now report work that goes on after a turn, as Claude Code agents did. `cotal sleep` refuses while a background command or subagent runs, and `--now` still puts the agent to sleep and ends that work. Codex, OpenCode, Pi and Hermes agents with nothing in the background no longer keep a Manager of the background service on its old version.
+
+## 0.253.0
+
+### Patch Changes
+
+- 4f0596b: Jcode 0.85.0 is now the earliest version the docs name. An earlier version doesn't tell Cotal when a turn typed in its terminal has ended, so the agent stays "working" and messages can wait until the next typed turn. The connector says this when it starts such a version.
+
+## 0.252.0
+
+### Patch Changes
+
+- b411d65: A Jcode agent whose turn the model provider refused is tried again once per planned retry. The queue's own timer often started a turn just before the planned one. The two then came within a quarter of a second, and the eight tries were used up early.
+- 93e3652: In Agent apps you can now update pi and Jcode, and remove them if Cotal installed them. Remove is there for pi on every system and for Jcode on Linux. Your sign-in, settings and chats stay.
+- 418dda3: A Jcode agent with its terminal open can go to sleep. Until now `cotal sleep` refused it with "the Jcode terminal view is open", also when the agent was idle. The connector now closes the terminal, checks that no turn runs, and opens the terminal again after the wake or when the sleep is refused. An unread post that never starts a turn, for example on a quiet channel, no longer holds the sleep either.
+
+## 0.251.0
+
+No changes in this release.
+
+## 0.250.2
+
+No changes in this release.
+
+## 0.250.1
+
+### Patch Changes
+
+- 3a380c2: A workflow step whose Jcode agent's turn failed, such as one the model provider refused, now ends as `blocked` with the reason. It reported nothing until the step's deadline. The same holds for the one task of a `once` helper, and for a turn that ends because the connection to Jcode is lost. A turn that the agent's own terminal started still ends as done when it fails.
+- 3a380c2: A Jcode agent with a terminal stays online when its Jcode server dies. The connector reconnected to the session, but the terminal then took the session over from it, and the agent went offline about two seconds later. The terminal is now stopped and started again with the server.
+- 3a380c2: A Jcode agent that loses its connection to Jcode a second time during a turn no longer counts that turn as finished. Its messages stay for the agent's next start, and a workflow step it carried ends as `blocked`. They were marked as answered, and the step ended as `done`.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+
+## 0.250.0
+
+### Patch Changes
+
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 4c3a89f: A Jcode turn that fails before any output now shows in the Session as a failed run. When the model provider refused the sign-in, for example, the Session showed nothing for that turn, and only the agent's presence said that it had failed. The run carries the fixed words "run failed" and nothing of the provider's answer. Text that Jcode streams while it has no session journal, as after a failed turn, now shows at once and no longer waits for the saved reply.
+- d294e2b: A Jcode agent no longer loses or repeats a message at the edge of a turn. A message handed into a terminal turn that failed while the agent's next prompt was being prepared stays owed. The queue's own timer hands nothing over once its turn has ended. A role request is taken only while the session is free, and one that arrives in that moment is shown at once.
+
+## 0.249.2
+
+No changes in this release.
+
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+
+## 0.248.0
+
+### Patch Changes
+
+- f5e1a97: Starts Jcode agents that get a first task also when the model takes its time. Before, such a start was refused with "session not ready" although the agent had already joined.
+
+## 0.247.0
+
+No changes in this release.
+
+## 0.246.0
+
+No changes in this release.
+
+## 0.245.0
+
+### Patch Changes
+
+- 74f55da: The condition of a failed turn no longer holds the model provider's own text. It has a fixed sentence, which names the cause when the agent's application reports one, such as "The model provider refused the sign-in (401).". ACP clients show the sentence, and the roster shows the short code, such as `auth`. For a Codex error that is not tried again, an HTTP status from 400 to 599 now decides the code.
+
+## 0.244.0
+
+### Patch Changes
+
+- 4de45ad: A Codex agent no longer gets the same message a second time after a turn that failed or whose app-server died. Codex keeps the words of such a turn in its thread, so the next turn tells the agent to go on where it stopped. A message is sent again in full only when the thread does not hold it.
+- 59c2606: A message that an agent has looked at with a `cotal_inbox` peek no longer comes afterwards with the words "an earlier handoff in this session was not confirmed". The broker repeats what waits every minute, and the connector took the peek for a delivery that had failed. This showed most in Codex, where messages wait while a person's own turn runs. The message now says that `cotal_inbox` has shown it already, in every connector but Hermes, which names no delivery count.
+
+## 0.243.1
+
+No changes in this release.
+
+## 0.243.0
+
+No changes in this release.
+
+## 0.242.0
+
+### Patch Changes
+
+- 3ef65fb: A direct message that an agent read with `cotal_inbox` and `peek` and then answered by its id is not given to it again. Until now it came once more when the running turn was over, marked as an earlier handoff that was not confirmed, and the agent could do the work twice. A message that was only peeked at, or answered without `replyTo`, still comes.
+
+## 0.241.0
+
+### Patch Changes
+
+- 929af5a: You can stop and take over a retained agent after its capabilities or channel permissions change. A new process starts with the lifecycle's current grant. Seats on a shared host that pins launch permissions still require a matching grant to start again.
+- 44c5cd0: A failed turn does not give a Jcode agent its messages again. When the model provider refused or failed a turn, every new try sent the whole message once more, so an agent could hold six copies within half a minute and start the same work again. Now the next try tells the agent to go on, and a message of a failed turn is sent again only when Jcode does not have it. A message could also go to Jcode twice at the same moment, once in the prompt and once beside it. That is closed too.
+
+## 0.240.0
+
+### Patch Changes
+
+- 64ce5bd: A computer that can't reach the npm registry can connect its first space. The connectors that come with Cotal are installed without the registry. Saved Claude chats, the history of structured Claude agents and forks of Claude sessions need one more package. Cotal says when it couldn't get that, and `cotal ext seed --repair` tries again.
+- 911ca2f: A Jcode agent works on a workflow turn that it gets right after another one. When Jcode started a turn of its own in between, for example its reminder of open todos, the new workflow turn could be reported as done before Jcode had begun with it. It now waits until Jcode's own turn has ended.
+
+## 0.239.1
+
+No changes in this release.
+
+## 0.239.0
+
+### Patch Changes
+
+- 013ec99: Managed Jcode agents on Linux and macOS can sleep and wake in the same conversation. Crash recovery and wake attach the seat's recorded Jcode session and refuse if it cannot be verified. Ordinary sleep requires the Jcode terminal view to be closed by running the seat headless.
+
+## 0.238.0
+
+No changes in this release.
+
+## 0.237.0
+
+No changes in this release.
+
+## 0.236.1
+
+No changes in this release.
+
+## 0.236.0
+
+No changes in this release.
+
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+
+### Patch Changes
+
+- ea3c496: On Windows, Cotal no longer offers to install agent apps that your spaces can't use there. **Agent apps** now says that Cotal can't run Jcode agents on Windows, and that Hermes agents run only in a terminal there. A Manager on Windows lists both as unavailable with that reason, also when they are installed, so nobody picks one for a new agent and sees it fail.
+
+## 0.234.0
+
+### Patch Changes
+
+- fd4f16e: Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.
+
+## 0.233.0
+
+No changes in this release.
+
+## 0.232.1
+
+No changes in this release.
+
+## 0.232.0
+
+### Minor Changes
+
+- 3e6e932: `cotal_connection_status` reports `eventChannelIssue` when the session's event publisher has failed and has not finished recovering: when the failure was first seen, and the latest reason, cut at 300 characters. Before, the status said `ready` with no sign of it. The field is not a health check, so activity can still go unpublished without it. A structured Claude Code seat does not report it.
+
+## 0.231.0
+
+No changes in this release.
+
+## 0.230.0
+
+### Patch Changes
+
+- f89106e: A message to a busy Jcode agent no longer waits for a retry that earlier failed attempts had put up to a minute ahead. Each new message is tried again within about a second.
+- 5a54b0d: `cotal status` is about a quarter of a second faster once the connectors are installed. The CLI and the Manager load a connector's entry without the tool code that only a running agent uses.
+
 ## 0.229.1
 
 No changes in this release.

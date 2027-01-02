@@ -7,7 +7,7 @@ import { CUT_DETAIL_KINDS, CUT_REFUSALS, parseCutAgentRequest, type CutAgentRequ
 // failure they prevent, and a malformed body carries the reason of the field it refused.
 
 /** The part of a tag head these checks read. A `RegistrationHead` has this shape, and nothing else of it is read. */
-export type CutHead = { readonly cut?: { readonly started?: true; readonly forbidWrite?: true } };
+export type CutHead = { readonly cut?: { readonly start?: { readonly changeId: string; readonly done?: true }; readonly forbidWrite?: true } };
 
 /** The request, or the refusal reply. A refusal stores nothing. */
 export type CutAgentChecked = { readonly ok: true; readonly request: CutAgentRequest } | { readonly ok: false; readonly reply: CutRefusalReply };
@@ -26,17 +26,10 @@ function replyOf(refused: CutRefusal): CutRefusalReply {
   return { v: 1, ok: false, error: { code: refused.code, message: `Nothing was stored: ${refused.reason}`, outcome: "not-executed", details } };
 }
 
-/**
- * The refusal the space state calls for, or undefined when cut writes are enabled. The head cannot tell the membership
- * ends of enablement's first step from a later person's end, so no end record is read: the forbid-write marker, which
- * the proposed enablement order sets after that step, stands for them, and one person's later end does not refuse every cut.
- * A head with a started mark and no marker answers 15.3, which holds while the first step runs and after it, until
- * the marker is set.
- */
 function stateRefusal(head: CutHead): CutRefusal | undefined {
   const cut = head.cut;
-  if (cut?.forbidWrite === true) return undefined;
-  return cut?.started === true ? refusal("markerUnset", MARKER_UNSET) : refusal("notEnabled", NOT_ENABLED);
+  if (cut?.forbidWrite && cut.start?.done) return undefined;
+  return cut?.start ? refusal("markerUnset", MARKER_UNSET) : refusal("notEnabled", NOT_ENABLED);
 }
 
 /**

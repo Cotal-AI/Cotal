@@ -79,7 +79,9 @@ export function pluginUpdateNotice(event: unknown, reply: string): string {
   const parts = loaded.split(".").map(Number);
   const difference = current.split(".").map((part, i) => Number(part) - parts[i]!).find(Boolean);
   if (difference === undefined || difference <= 0) return reply;
-  const result = JSON.parse(reply || "{}") as { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };
+  const result = JSON.parse(reply || "{}") as { decision?: unknown; systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };
+  // No turn starts for a refused prompt, so the notice waits for the next one.
+  if (result.decision === "block") return reply;
   const notice = `This conversation is running Cotal plugin ${loaded}. Restart this conversation to load the installed version ${current}.`;
   const systemMessage = [result.systemMessage, notice].filter(Boolean).join("\n");
   const extra = result.hookSpecificOutput;

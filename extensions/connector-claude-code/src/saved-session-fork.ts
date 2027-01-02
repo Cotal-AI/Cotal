@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { LOCAL_FORK_SNAPSHOT_MAX_BYTES, type LaunchOpts } from "@cotal-ai/core";
+import { LOCAL_FORK_FILE_MAX_BYTES, LOCAL_FORK_SNAPSHOT_MAX_BYTES, RECEIVED_SESSION_STORE, type LaunchOpts, type LocalForkSnapshotFile, type SavedSessionSource } from "@cotal-ai/core";
 import { isClaudePickerForkRef } from "./retained-picker-fork.js";
-import { claudeLocalStore, exactClaudeTranscript, isClaudeSessionId, readClaudeForkSnapshot } from "./saved-session-record.js";
+import { exactClaudeTranscript, isClaudeSessionId } from "./saved-session-record.js";
 import { claudeSeatMode } from "./structured-launch.js";
 
 /** A live seat's store, as the Manager names it for a fork of that seat. */
 const LIVE_STORE = /^live:[\x21-\x7e]{1,200}$/;
+
+/** Whether a source is a session file that another computer sent, checked and held open by the Manager. */
+export const isReceivedClaudeSession = (source: SavedSessionSource): boolean =>
+  source.store.startsWith(RECEIVED_SESSION_STORE) && source.snapshotFile !== undefined && source.recordedCwd !== undefined;
 
 /** A live seat's transcript, as the Manager captured it from that seat at the approved revision. */
 function approvedLiveSnapshot(snapshot: Uint8Array, revision: string, cwd: string, sessionId: string): string | undefined {
@@ -17,6 +21,18 @@ function approvedLiveSnapshot(snapshot: Uint8Array, revision: string, cwd: strin
   try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return undefined; }
   return exactClaudeTranscript(text, cwd, sessionId) ? text : undefined;
 }
+
+/** Use the Manager-pinned descriptor throughout the native fork. */
+function approvedFile(file: LocalForkSnapshotFile, revision: string, cwd: string, recordedCwd: string | undefined): ApprovedFile {
+  const received = recordedCwd !== undefined;
+  if (!Number.isSafeInteger(file.size) || file.size < 1 || (!received && file.size > LOCAL_FORK_FILE_MAX_BYTES) || realpathSync(cwd) !== cwd)
+    throw new Error(received ? "The received Claude session does not match this launch; move the session again."
+      : "The approved live Claude session does not match this launch; open the source session again.");
+  return { fd: file.fd, size: file.size, revision, ...(received && { recordedCwd }) };
+}
+
+/** An open file that a launch forks. The messages of a received one name `recordedCwd`, a folder of the other computer. */
+export interface ApprovedFile { fd: number; size: number; revision: string; recordedCwd?: string }
 
 /** Saved-session handles locate a particular record in the interactive launch store. A native flag
  * can change the record, cwd, persistence or seat mode. Handle launches use the normal typed
@@ -33,27 +49,24 @@ export function assertClaudeSavedSessionFork(opts: LaunchOpts): void {
     throw new Error("A Claude saved-session handle cannot be combined with raw native launch options.");
 }
 
-/** Validate the same store and directory from the actual child environment. Read the selected
- * revision only at final launch; preflight never copies the transcript or creates an artifact. */
-export function captureClaudeSavedSessionFork(opts: LaunchOpts, env: NodeJS.ProcessEnv): string | undefined {
+/** Local saved bytes are read at publication; only a live handoff or a received session carries bytes here. */
+export function captureClaudeSavedSessionFork(opts: LaunchOpts): string | ApprovedFile | undefined {
   if (opts.resumeFromHandle !== true) return undefined;
   const { cwd, resume, resumeSource } = opts;
-  if (!cwd || !isClaudeSessionId(resume) || !resumeSource || resumeSource.cwd !== cwd || (resumeSource.snapshot !== undefined && !LIVE_STORE.test(resumeSource.store)))
+  if (!cwd || !isClaudeSessionId(resume) || !resumeSource || resumeSource.cwd !== cwd ||
+      (resumeSource.recordedCwd !== undefined && !isReceivedClaudeSession(resumeSource)) ||
+      (resumeSource.snapshot !== undefined && resumeSource.snapshotFile !== undefined) ||
+      ((resumeSource.snapshot !== undefined || resumeSource.snapshotFile !== undefined) && !LIVE_STORE.test(resumeSource.store) && !isReceivedClaudeSession(resumeSource)))
     throw new Error("A Claude saved-session handle has no approved local source; list the saved sessions again.");
   if (opts.validateOnly) return undefined;
+  if (resumeSource.snapshotFile !== undefined)
+    return approvedFile(resumeSource.snapshotFile, resumeSource.revision, cwd, resumeSource.recordedCwd);
   if (resumeSource.snapshot !== undefined) {
-    const text = realpathSync(cwd) === cwd ? approvedLiveSnapshot(resumeSource.snapshot, resumeSource.revision, cwd, resume) : undefined;
+    let text: string | undefined;
+    try { if (realpathSync(cwd) === cwd) text = approvedLiveSnapshot(resumeSource.snapshot, resumeSource.revision, cwd, resume); }
+    catch { /* use the same refusal for an unavailable working directory */ }
     if (text === undefined) throw new Error("The approved live Claude session does not match this launch; open the source session again.");
     return text;
   }
-  try {
-    const store = claudeLocalStore(cwd, env);
-    if (store?.identity === resumeSource.store && realpathSync(cwd) === cwd) {
-      const text = readClaudeForkSnapshot(store, cwd, resume, resumeSource.revision);
-      if (text !== undefined && claudeLocalStore(cwd, env)?.identity === resumeSource.store) return text;
-    }
-  } catch {
-    // Never return private profile paths or transcript parse diagnostics.
-  }
-  throw new Error("The approved Claude saved session changed or could not be copied; list the saved sessions again.");
+  return undefined;
 }

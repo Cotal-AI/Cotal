@@ -71,7 +71,7 @@ cotal up -f cotal.yaml
 cotal ps --space studio
 ```
 
-`up -f` can return before the agents join. If a launch fails, read the manager log named in the startup output. Once they join, [watch their activity](watch-a-mesh.mdx).
+`up -f` can return before the agents join. If an agent is missing, run `cotal team show <id>` with the ID from the startup output. It names each agent that the manager did not start, with the reason. Once they join, [watch their activity](watch-a-mesh.mdx).
 
 If the broker address is in use, set `broker: { servers: 'nats://127.0.0.1:14222' }` in the manifest with a free local port. If `up -f` refuses because the root already has a recorded stack, use `cotal up` from that root to start the recorded stack. For a fresh team, prepare a separate root and space. See [manifest startup and refusals](cli-startup-reference.mdx#manifest-deploys).
 

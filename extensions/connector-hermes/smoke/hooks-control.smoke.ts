@@ -46,6 +46,11 @@
  *       that is not exactly 1, a version without a key, null material fields, and a material file
  *       beside any direct material variable
  *
+ *   H13 a failed model request relays its chat's session, Hermes's reason, the HTTP status and whether
+ *       Hermes sends it again, and nothing else of the event; an answered one relays only after a failed
+ *       one in the same chat
+ *   H14 a turn's hooks name their chat's session, and those of Hermes's own review of a chat relay nothing
+ *
  * H3 is the one that turns this from a happy-path test into a cell. The defect's whole character was
  * that it produced no output; an assertion that only checks the good path would have gone green
  * against the broken code the moment someone re-exported the variable by accident.
@@ -131,8 +136,8 @@ function listener(
 /** Fire ONE real hook through the real `hooks.py`, with exactly the env given (never the ambient
  *  one, which on a developer or agent box carries a live identity of its own). Asynchronous, because
  *  the listener answering the exchange runs in this process and a synchronous spawn would block it. */
-async function fireHook(env: Record<string, string>): Promise<{ status: number | null; stderr: string }> {
-  const child = spawn(PY, ["-c", "import cotal.hooks as h; h.relay('SessionStart')"], {
+async function fireHook(env: Record<string, string>, code = "h.relay('SessionStart')"): Promise<{ status: number | null; stderr: string }> {
+  const child = spawn(PY, ["-c", `import cotal.hooks as h; ${code}`], {
     env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", PYTHONPATH: PLUGIN_DIR, ...env },
     stdio: ["ignore", "ignore", "pipe"],
   });
@@ -174,10 +179,11 @@ async function relayTo(
   env: Record<string, string>,
   version: unknown = 1,
   challenge?: (nc: string, ns: string) => string,
+  code?: string,
 ): Promise<{ heard: Heard; run: { status: number | null; stderr: string } }> {
   const sock = join(work, name);
   const l = listener(sock, key, version, challenge);
-  const run = await fireHook({ COTAL_CONTROL_SOCKET: sock, ...env });
+  const run = await fireHook({ COTAL_CONTROL_SOCKET: sock, ...env }, code);
   await settle();
   l.close();
   return { heard: l.heard, run };
@@ -235,6 +241,35 @@ for (const [label, env] of [
   check("H6: and the hook says the socket did not prove itself", /did not prove it holds/.test(standIn.run.stderr), standIn.run.stderr);
   const v2 = await relayTo("h6b.sock", TOKEN, { COTAL_LAUNCH_MATERIAL: m }, 2);
   check("H6: a server answering with version 2 gets no request", v2.heard.conns === 1 && v2.heard.requests.length === 0, v2.heard);
+}
+
+const answered = (session: string): string => `h.api_request_answered(session_id='${session}')`;
+
+// H13 - what a failed and an answered model request relay.
+{
+  const m = material("h13.json", { controlKey: TOKEN, controlVersion: 1 });
+  const failedOnce = (tried: number, retryable: string): string =>
+    `h.api_request_error(platform='cotal', session_id='s1', reason='rate_limit', status_code=429, retryable=${retryable}, retry_count=${tried}, max_retries=3, ` +
+    "error={'type': 'APIStatusError', 'message': 'event-canary'}, request={'messages': ['event-canary']}, base_url='http://event-canary')";
+  const { heard } = await relayTo("h13.sock", TOKEN, { COTAL_LAUNCH_MATERIAL: m }, 1, undefined,
+    [answered("s1"), failedOnce(0, "True"), failedOnce(2, "True"), answered("s2"), failedOnce(0, "False"), answered("s1"), answered("s1")].join("; "));
+  const events = heard.requests.map((r) => JSON.stringify((JSON.parse(r.body) as { event?: unknown }).event));
+  const refused = (retry: boolean) => JSON.stringify({ hook_event_name: "api_request_error", session: "s1", reason: "rate_limit", status: 429, retry });
+  check("H13: a failed request relays its reason, its status and whether Hermes sends it again, and one answer after it in the same chat",
+    JSON.stringify(events) === JSON.stringify([refused(true), refused(false), refused(false), JSON.stringify({ hook_event_name: "api_request_answered", session: "s1" })]), events);
+  check("H13: nothing else of the event crosses the socket", heard.raw.length > 0 && !heard.raw.includes("event-canary"), heard.raw);
+}
+
+// H14 - whose turn a hook tells of. Hermes marks its own review in `tools.skill_provenance`, which the stand-in module here plays.
+{
+  const m = material("h14.json", { controlKey: TOKEN, controlVersion: 1 });
+  const turn = ["h.pre_llm_call(session_id='s1')", "h.pre_tool_call(tool_name='terminal')", "h.api_request_error(session_id='s1', reason='auth', status_code=401)", answered("s1"), "h.post_llm_call(session_id='s1')", "h.on_session_end(session_id='s1')"];
+  const reviewing = (yes: boolean): string => `p.is_background_review = lambda: ${yes ? "True" : "False"}`;
+  const { heard } = await relayTo("h14.sock", TOKEN, { COTAL_LAUNCH_MATERIAL: m }, 1, undefined,
+    ["import sys, types", "p = types.ModuleType('tools.skill_provenance')", "sys.modules['tools'] = types.ModuleType('tools')", "sys.modules['tools.skill_provenance'] = p", reviewing(true), ...turn, reviewing(false), ...turn].join("; "));
+  const events = heard.requests.map((r) => (JSON.parse(r.body) as { event?: { hook_event_name?: string; session?: string } }).event);
+  check("H14: a turn's hooks name their chat, and Hermes's own review of that chat relays nothing",
+    JSON.stringify(events.map((e) => `${e?.hook_event_name}/${e?.session}`)) === JSON.stringify(["pre_llm_call/s1", "pre_tool_call/undefined", "api_request_error/s1", "api_request_answered/s1", "post_llm_call/s1", "on_session_end/s1"]), events);
 }
 
 // H7 - a socket in a directory other users can enter is not dialed.

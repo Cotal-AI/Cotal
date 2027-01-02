@@ -15,7 +15,7 @@ process.umask(0o022);
 const repo = join(import.meta.dirname, "../..");
 const { engines, scripts } = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8"));
 const postinstallScript = scripts.postinstall.replace(/^node /, "");
-const scratch = mkdtempSync(join(tmpdir(), "execution-generation-"));
+const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "execution-generation-")));
 const root = join(scratch, "prefix/lib/node_modules/cotal-ai"), source = join(scratch, "source/cotal-ai");
 let checks = 0;
 const check = (label: string, run: () => void): void => { run(); checks++; console.log(`✓ ${label}`); };
@@ -610,6 +610,99 @@ try {
     const extra = join(generation.root, "extra"); writeFileSync(extra, "added");
     assert.throws(() => selectExecutionProgram(root), /inventory differs/); rmSync(extra);
   });
+  {
+    // `agent-bearer` verifies what it loads. This generation has a module and a package that the command loads, and a module that it doesn't.
+    const home = join(scratch, "bearer/lib/node_modules/cotal-ai"), from = join(scratch, "bearer-source/cotal-ai"), swap = join(scratch, "swap.mjs"), old = join(scratch, "no-hooks.mjs");
+    packageAt(home, "0.1.0", "initial generation");
+    packageAt(from, "0.2.0", "");
+    const files: Record<string, string> = {
+      "dist/cotal-program.js": `import { createRequire } from "node:module"; import { used } from "./used.js"; import imported from "imported"; const require = createRequire(import.meta.url);
+let addon = "none"; try { addon = require("../build/planted.node"); } catch (error) { addon = error.code; }
+console.log(process.argv[2], used, imported.name, require("pkg").name, require("../data.json").name, addon);`,
+      "dist/used.js": 'export const used = "used";', "dist/unused.js": 'export const unused = "unused";',
+      "node_modules/imported/package.json": '{"name":"imported","main":"index.js"}', "node_modules/imported/index.js": 'exports.name = "imported";',
+      "node_modules/pkg/package.json": '{"name":"pkg","main":"index.js"}', "node_modules/pkg/index.js": 'exports.name = "pkg";', "node_modules/pkg/other.js": 'exports.name = "other";',
+      "data.json": '{"name":"data"}', "native/addon.node": "addon", "docs.bin": "docs",
+    };
+    for (const [name, text] of Object.entries(files)) { mkdirSync(join(from, name, ".."), { recursive: true }); writeFileSync(join(from, name), text); }
+    symlinkSync("pkg", join(from, "node_modules/alias"));
+    const kept = retainExecutionGeneration(home, from);
+    writeExecutionDescriptor(home, describeExecutionGeneration(home, kept));
+    const start = (command: string, ...node: string[]) => {
+      const result = spawnSync(process.execPath, [...node, join(home, "dist/cotal.js"), command], { env: process.env, cwd: scratch, encoding: "utf8", timeout: 10_000 });
+      return { status: result.status, out: result.stdout.trim(), err: result.stderr.trim() };
+    };
+    const bearer = (...node: string[]) => start("agent-bearer", ...node);
+    const runs = { status: 0, out: "agent-bearer used imported pkg data MODULE_NOT_FOUND", err: "" };
+    const refuses = (name: string) => ({ status: 1, out: "", err: `retained execution inventory differs: ${name}; reinstall with npm install -g cotal-ai@latest` });
+    const changed = (name: string, text: string, then: () => void): void => {
+      const path = join(kept.root, name), before = existsSync(path) ? readFileSync(path) : undefined;
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, text);
+      try { then(); } finally { if (before) writeFileSync(path, before); else rmSync(path); }
+    };
+    check("agent-bearer runs from an unchanged generation", () => assert.deepEqual(bearer(), runs));
+    check("agent-bearer refuses a changed module that it loads", () => {
+      changed("dist/used.js", 'console.log("changed"); export const used = "changed";', () => assert.deepEqual(bearer(), refuses("dist/used.js")));
+      for (const name of ["node_modules/imported/index.js", "node_modules/pkg/index.js"]) changed(name, 'console.log("changed"); exports.name = "changed";', () => assert.deepEqual(bearer(), refuses(name)));
+      changed("dist/cotal-program.js", 'console.log("changed");', () => assert.deepEqual(bearer(), refuses("dist/cotal-program.js")));
+    });
+    check("a changed module that agent-bearer never loads stops every other command", () => changed("dist/unused.js", "changed", () => {
+      assert.deepEqual(bearer(), runs);
+      const other = start("status");
+      assert.deepEqual({ status: other.status, out: other.out }, { status: 1, out: "" });
+      assert.match(other.err, /inventory differs/);
+    }));
+    check("agent-bearer refuses every changed file that is no module", () => {
+      for (const name of ["data.json", "native/addon.node", "docs.bin"]) changed(name, "changed", () => assert.deepEqual(bearer(), refuses(name)));
+      changed("node_modules/pkg/package.json", '{"name":"pkg","main":"other.js"}', () => assert.deepEqual(bearer(), refuses("node_modules/pkg/package.json")));
+      const alias = join(kept.root, "node_modules/alias");
+      rmSync(alias); symlinkSync("../dist", alias);
+      try { assert.deepEqual(bearer(), refuses("node_modules/alias")); } finally { rmSync(alias); symlinkSync("pkg", alias); }
+    });
+    check("agent-bearer refuses an added and a missing file", () => {
+      for (const name of ["build/planted.node", "dist/package.json", "dist/added.js"]) changed(name, "added", () => assert.deepEqual(bearer(), refuses(name)));
+      for (const name of ["dist/unused.js", "docs.bin"]) {
+        renameSync(join(kept.root, name), join(scratch, "aside"));
+        try { assert.deepEqual(bearer(), refuses(name)); } finally { renameSync(join(scratch, "aside"), join(kept.root, name)); }
+      }
+      const path = join(kept.root, "dist/unused.js"); rmSync(path); symlinkSync("used.js", path);
+      try { assert.deepEqual(bearer(), refuses("dist/unused.js")); } finally { rmSync(path); writeFileSync(path, files["dist/unused.js"]!); }
+    });
+    check("agent-bearer refuses a module that other accounts can write", () => {
+      const path = join(kept.root, "dist/used.js"); chmodSync(path, 0o666);
+      try { const result = bearer(); assert.equal(result.status, 1); assert.equal(result.out, ""); assert.match(result.err, /unprotected execution entry/); } finally { chmodSync(path, 0o644); }
+    });
+    check("agent-bearer runs the bytes that were verified, when a file changes right after", () => {
+      const swapped = ["dist/used.js", "node_modules/imported/index.js", "node_modules/pkg/index.js"];
+      writeFileSync(swap, `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync, swapped = new Set();
+fs.readFileSync = (path, ...rest) => { const bytes = read(path, ...rest);
+  const name = ${JSON.stringify(swapped)}.find(name => String(path).endsWith(name));
+  if (name && !swapped.has(name)) { swapped.add(name); fs.writeFileSync(path, name === "dist/used.js" ? 'export const used = "swapped";' : 'exports.name = "swapped";'); console.error("swapped", name); }
+  return bytes; };
+syncBuiltinESMExports();`);
+      try { assert.deepEqual(bearer("--import", pathToFileURL(swap).href), { ...runs, err: swapped.map(name => `swapped ${name}`).join("\n") }); }
+      finally { for (const name of swapped) writeFileSync(join(kept.root, name), files[name]!); }
+    });
+    check("agent-bearer passes over a damaged earlier version for the selected one", () => {
+      const later = join(scratch, "bearer-later/cotal-ai"); packageAt(later, "0.3.0", "selected version");
+      const selected = retainExecutionGeneration(home, later), left = join(executionStore(home), `.left-${selected.id}.json`);
+      const { id, version, inventorySha256 } = kept;
+      writeExecutionDescriptor(home, { ...describeExecutionGeneration(home, selected), previous: { id, version, inventorySha256 } });
+      writeFileSync(left, JSON.stringify({ v: 1, generation: selected.id }));
+      try {
+        assert.deepEqual(bearer(), runs);
+        changed("dist/used.js", 'export const used = "changed";', () => assert.deepEqual(bearer(), { status: 0, out: "selected version", err: "" }));
+      } finally { rmSync(left); writeExecutionDescriptor(home, describeExecutionGeneration(home, kept)); }
+    });
+    check("agent-bearer verifies every file under a Node that can't verify what it loads", () => {
+      writeFileSync(old, 'import module, { syncBuiltinESMExports } from "node:module"; module.registerHooks = undefined; syncBuiltinESMExports();');
+      const node = ["--import", pathToFileURL(old).href];
+      assert.deepEqual(bearer(...node), runs);
+      changed("dist/unused.js", "changed", () => { const result = bearer(...node); assert.equal(result.status, 1); assert.equal(result.out, ""); assert.match(result.err, /inventory differs/); });
+    });
+  }
   check("malformed descriptor refuses rather than inferring a fresh install", () => {
     writeFileSync(executionDescriptorPath(root), "{"); const result = run(); assert.equal(result.status, 1); assert.equal(result.stdout, "");
     writeExecutionDescriptor(root, descriptor);
@@ -686,6 +779,37 @@ try {
     chmodSync(record, 0o600); chmodSync(inventory, 0o600); chmodSync(container, 0o700); chmodSync(store, 0o700);
     assert.equal(selectExecutionProgram(shared).root, kept.root);
     assert.deepEqual(modes(store, container, inventory, record), ["755", "755", "644", "644"]);
+  });
+  check("two kept releases stay separate files, whether or not the filesystem cloned one from the other", () => {
+    const pair = join(scratch, "pair/lib/node_modules/cotal-ai");
+    packageAt(pair, "0.1.0", "pair initial"); chmodSync(pair, 0o700);
+    const retain = (version: string, files: Record<string, [text: string, mode: number]>) => {
+      const release = join(scratch, `pair-${version}/cotal-ai`), dependency = join(release, "node_modules/dependency");
+      packageAt(release, version, `release ${version}`); mkdirSync(dependency, { recursive: true });
+      for (const [name, [text, mode]] of Object.entries(files)) { writeFileSync(join(dependency, name), text); chmodSync(join(dependency, name), mode); }
+      return retainExecutionGeneration(pair, release);
+    };
+    const file = (kept: ReturnType<typeof retain>, name: string) => join(kept.root, "node_modules/dependency", name);
+    const state = (kept: ReturnType<typeof retain>) => readdirSync(join(kept.root, "node_modules/dependency")).map(name => {
+      const info = lstatSync(file(kept, name));
+      return [name, readFileSync(file(kept, name), "utf8"), (info.mode & 0o777).toString(8), info.nlink];
+    });
+    const select = (kept: ReturnType<typeof retain>) => {
+      writeExecutionDescriptor(pair, describeExecutionGeneration(pair, kept));
+      assert.equal(selectExecutionProgram(pair).root, kept.root);
+    };
+    const first = retain("0.2.0", { same: ["same", 0o600], changed: ["old bytes", 0o644], tool: ["tool", 0o644], dropped: ["dropped", 0o644] });
+    select(first);
+    const before = state(first);
+    chmodSync(pair, 0o755);
+    const second = retain("0.3.0", { same: ["same", 0o600], changed: ["new bytes", 0o644], tool: ["tool", 0o755], added: ["added", 0o644] });
+    assert.deepEqual(state(second), [["added", "added", "644", 1], ["changed", "new bytes", "644", 1], ["same", "same", "644", 1], ["tool", "tool", "755", 1]]);
+    assert.deepEqual(state(first), before, "keeping the next release changes nothing in the selected one");
+    select(first); select(second);
+    for (const name of ["same", "changed", "tool"]) { writeFileSync(file(second, name), "written"); chmodSync(file(second, name), 0o700); }
+    assert.throws(() => selectExecutionProgram(pair), /inventory differs/);
+    assert.deepEqual(state(first), before, "a write to the newer release does not reach the older one");
+    select(first);
   });
   check("an account that cannot read another account's store runs the package its package manager installed", () => {
     if (typeof process.getuid !== "function" || process.getuid() === 0) return;

@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { NO_FILE_WATCHER } from "./file-watchers.js";
 import { claimSharedStore, type StoreScope } from "./shared-store.js";
 import { SEAT_DB_ENV, SEAT_USERNAME_ENV } from "./seat-own-env.js";
 
@@ -70,7 +71,7 @@ export async function withPrivateServe<T>(o: PrivateServe, read: (serve: ServeRe
   const controller = new AbortController();
   const server = spawn(o.bin, ["serve", "--hostname", "127.0.0.1", "--port", o.port], {
     cwd: o.cwd,
-    env: { ...o.env, [SEAT_USERNAME_ENV]: "opencode", OPENCODE_SERVER_PASSWORD: password, [SEAT_DB_ENV]: join(data, "opencode.db") },
+    env: { ...o.env, ...(!retained && NO_FILE_WATCHER), [SEAT_USERNAME_ENV]: "opencode", OPENCODE_SERVER_PASSWORD: password, [SEAT_DB_ENV]: join(data, "opencode.db") },
     stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
     // Its own process group, so the stop below reaches what the server started too.
     detached: process.platform !== "win32",

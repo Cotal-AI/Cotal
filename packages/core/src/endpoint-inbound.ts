@@ -29,9 +29,9 @@ const consumerKey = (stream: string, durable: string): string => `${stream}/${du
 /** Read what the bind of `consumer` returned and record it for `nc`, the connection that bound it. A
  *  bind that finishes after the endpoint moved on to another connection records nothing. The record
  *  answers for an older connection's copies only once that bind completes (`conn.bound`). */
-export async function recordBound(conn: ConnectionState, nc: NatsConnection | undefined, consumer: Consumer): Promise<BoundConsumer> {
+export async function recordBound(conn: ConnectionState, nc: NatsConnection | undefined, consumer: Consumer, current: () => boolean = () => true): Promise<BoundConsumer> {
   const { stream_name: stream, name: durable, created } = await consumer.info(true);
-  if (nc && conn.nc === nc) conn.boundConsumers.set(consumerKey(stream, durable), { created, nc });
+  if (nc && conn.nc === nc && current()) conn.boundConsumers.set(consumerKey(stream, durable), { created, nc });
   return { stream, durable, created };
 }
 

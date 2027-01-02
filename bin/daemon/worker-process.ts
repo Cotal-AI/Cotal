@@ -6,7 +6,7 @@ import { createDiskFullState } from "./disk-state.js";
 import { reconcileHostedConnectors } from "./generation.js";
 import { createDaemonWorker } from "./worker.js";
 import { workerCalls, workerChannel } from "./worker-channel.js";
-import { DAEMON_WORKER_PROTOCOLS, MANAGER_START_ADMISSION_PROTOCOL, REQUEST_DISCONNECT_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerConnection, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
+import { DAEMON_WORKER_PROTOCOLS, MANAGER_START_ADMISSION_PROTOCOL, REQUEST_DISCONNECT_PROTOCOL, endsWithItsRequest, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerConnection, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import type { DaemonResponse, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { ServiceConnections } from "./service.js";
@@ -46,7 +46,7 @@ export function workerRequestDisconnects() {
   const pending = new Map<number, () => void>();
   return {
     open({ id, version, request }: Request): WorkerConnection["disconnect"] {
-      if (request.op !== "agent-app-sign-in" || version < REQUEST_DISCONNECT_PROTOCOL) return;
+      if (!endsWithItsRequest(request) || version < REQUEST_DISCONNECT_PROTOCOL) return;
       const controller = new AbortController();
       const { signal } = controller;
       pending.set(id, () => controller.abort());
@@ -80,6 +80,7 @@ export function dispatchRequest(worker: Pick<Worker, "handle">, message: Request
   worker.handle(request, {
     write,
     disconnect: disconnects?.open(message),
+    peerLifetime: message.peerLifetime,
     replyTask: task => { work.push(task); },
     loginStarted: attempt => { login = true; send({ kind: "login-started", version, id, attempt }); },
     loginFinished: attempt => { login = false; send({ kind: "login-finished", version, id, attempt }); },
@@ -186,14 +187,14 @@ function workerControl(worker: Worker, version: string, startUpdates: () => void
       case "hold-admission": return worker.holdServiceAdmission(String(args[0]), () => false);
       case "prepare-restart": return worker.prepareGenerationRestart(String(args[0]));
       case "abort-restart": return worker.abortGenerationRestart(String(args[0]));
-      case "close": await pauseUpdates(); await worker.close(() => args[0] === true); return;
+      case "close": await pauseUpdates(); await worker.close(() => args[0] === true, undefined, typeof args[1] === "boolean" ? args[1] : undefined); return;
       default: throw new Error(`Unknown daemon owner call ${method}`);
     }
   };
 }
 
 export async function serveWorkerProcess(opts: ServeOptions, home: string, ticket: WorkerLaunchTicket, lifecycle: {
-  start: (worker: Worker, activate: (version: string) => Promise<void>, observeDiskFull: ObserveWrite, verifyOwner: () => Promise<boolean>) => void;
+  start: (worker: Worker, activate: (version: string) => Promise<void>, observeDiskFull: ObserveWrite, askOwner: () => Promise<"owned" | "not-owned" | "unknown">) => void;
   pause: () => Promise<void>;
   holdRetainStop?: () => () => void;
 }): Promise<void> {
@@ -216,23 +217,29 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
     const writes = new Set<Promise<void>>();
     const send = (frame: WorkerToOwner) => { channel.send(frame); };
     const timer = setTimeout(() => socket.destroy(new Error("Daemon owner handshake timed out")), 10_000);
-    const notify = () => { if (worker && chosen && token) send({ kind: "status", version: chosen, status: worker.status() }); };
+    // Timers and file watches call this. A status that can't be built now isn't sent, and a request for it gets the reason.
+    const notify = () => {
+      if (!worker || !chosen || !token) return;
+      let status: ReturnType<Worker["status"]>;
+      try { status = worker.status(); } catch { return; }
+      send({ kind: "status", version: chosen, status });
+    };
     const setup = async (message: Extract<OwnerToWorker, { kind: "welcome" }>) => {
       if (!offered || message.version !== chosen || calls) throw new Error("Invalid daemon owner protocol selection");
       clearTimeout(timer);
       calls = workerCalls(channel.send, message.version);
       admissions = managerStartAdmissions(channel.send, message.version);
       const call = calls.call;
-      const verifyOwner = async () => await call("owned", []) === true;
+      const askOwner = async () => { const answer = await call("owned", []); return answer === true ? "owned" : answer === "unknown" ? "unknown" : "not-owned"; };
       proxy = serviceProxy(home, (method, args) => call(method, [token, ...args]), message.services);
       const diskFull = createDiskFullState(notify);
       const counters = { requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0,
         cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0 } as ServerCounters;
-      worker = await createDaemonWorker(offered, { opts: { ...opts, stopAllowed: verifyOwner }, machineHome: home,
+      worker = await createDaemonWorker(offered, { opts: { ...opts, stopAllowed: async () => ({ state: await askOwner() }) }, machineHome: home,
         services: proxy.services, diskFull, counters, notifyStatusWatchers: notify, deferWithdrawals: true,
         control: async (space, launch, frame) => await call("manager", [token, space, launch, frame]) as Record<string, unknown>,
       });
-      invoke = workerControl(worker, ticket.version, () => { lifecycle.start(worker!, async version => { await call("replace", [token, version]); }, diskFull.observe, verifyOwner); }, lifecycle.pause, value => { token = value; }, writes, lifecycle.holdRetainStop);
+      invoke = workerControl(worker, ticket.version, () => { lifecycle.start(worker!, async version => { await call("replace", [token, version]); }, diskFull.observe, askOwner); }, lifecycle.pause, value => { token = value; }, writes, lifecycle.holdRetainStop);
       await call("initialized", []);
     };
     const channel = workerChannel(socket, raw => {

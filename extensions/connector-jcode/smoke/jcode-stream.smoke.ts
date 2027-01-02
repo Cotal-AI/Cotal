@@ -14,7 +14,7 @@ import { join } from "node:path";
 import type { JcodeClient } from "@1jehuang/jcode-sdk";
 import type { Part } from "@cotal-ai/core";
 import {
-  AGUI_EVENT_TYPE, AguiEmitter, DELTA_JOURNAL_INTERVAL_MS, DeltaMergedSource, EventWal, streamSeed,
+  AGUI_EVENT_TYPE, AguiEmitter, AguiEmitterHolder, DELTA_JOURNAL_INTERVAL_MS, DeltaMergedSource, EventWal, streamSeed,
   type AguiEvent, type EmitterEndpoint, type Merged,
 } from "@cotal-ai/connector-core";
 import { memorySubjectFrontier } from "@cotal-ai/smoke-kit";
@@ -89,7 +89,23 @@ function seat(capturePayloads = false) {
     return runId;
   };
   const snapshot = () => writeFileSync(join(dir, "sessions", `${SID}.json`), JSON.stringify({ id: SID, messages: [] }));
-  return { dir, journalPath, deltaPath, harness, stream, say, save, published, payload, boot, endTurn, snapshot };
+  /** The holder the host keeps the plane in, with the failures it reports, and the host's turn end through it. */
+  const hold = async () => {
+    const problems: string[] = [];
+    const holder = new AguiEmitterHolder<Merged<PositionedJcodeJournalRecord>>(boot, {
+      onError: (e) => problems.push(e.message), sourceEnd: () => merged.end(), onRunClosed: (runId) => mapper!.forgetOpenRun(runId),
+    });
+    holder.adopt(journalPath);
+    await holder.settled();
+    const end = async (error?: Error) => {
+      stream.turnEnded();
+      holder.flush(journalPath);
+      void holder.closeRun(Date.now(), error && { message: error.message, code: error.name });
+      await holder.settled();
+    };
+    return { problems, end };
+  };
+  return { dir, journalPath, deltaPath, harness, stream, say, save, published, payload, boot, endTurn, snapshot, hold };
 }
 
 type Ev = AguiEvent & { messageId?: string; delta?: string };
@@ -215,6 +231,44 @@ try {
     check("the next turn streams in a run of its own", streamIds(s.published).length === 2 && of(s.published).filter((e) => e.type === AGUI_EVENT_TYPE.RUN_STARTED).length === 2);
   }
 
+  for (const journal of ["in place", "folded before the failure", "folded after the failure"]) {
+    console.log(`a turn that fails before any output, with the journal ${journal}`);
+    const s = seat();
+    const plane = await s.hold();
+    const fold = () => { s.snapshot(); rmSync(s.journalPath); };
+    if (journal === "folded before the failure") fold();
+    const refusal = "status 401: Incorrect API key provided: made-up-key";
+    s.say("turn_stopped", { reason: "failure", message: refusal });
+    if (journal === "folded after the failure") fold();
+    await plane.end(new Error(refusal));
+    const first = s.published.map((e) => e.type);
+    check("it is a run that ends as failed", JSON.stringify(first) === JSON.stringify([AGUI_EVENT_TYPE.RUN_STARTED, AGUI_EVENT_TYPE.RUN_ERROR]), first);
+    check("which carries none of the provider's words", !/401|API key|made-up-key/.test(JSON.stringify(s.published)), s.published);
+    s.save(reply({ type: "text", text: "Next." }));
+    await plane.end();
+    const next = s.published.slice(2).map((e) => e.type);
+    check("the next turn is a run of its own that finishes", s.published.length > 2 && next[0] === AGUI_EVENT_TYPE.RUN_STARTED &&
+      next.at(-1) === AGUI_EVENT_TYPE.RUN_FINISHED && next.filter((t) => t === AGUI_EVENT_TYPE.RUN_STARTED).length === 1 && of(s.published).some((e) => e.delta === "Next."), next);
+    check("and the event plane reports no failure of its own", plane.problems.length === 0, plane.problems);
+  }
+
+  console.log("what opens no run for a failed turn");
+  {
+    const s = seat();
+    const plane = await s.hold();
+    s.save(reply({ type: "tool_use", id: "call-1", name: "bash", input: {} }), { role: "user", content: [{ type: "tool_result", tool_use_id: "call-1", content: "ok" }] });
+    s.say("turn_stopped", { reason: "failure" });
+    await plane.end(new Error("refused"));
+    const types = s.published.map((e) => e.type);
+    check("a turn that fails after output ends the run its output opened",
+      types.filter((t) => t === AGUI_EVENT_TYPE.RUN_STARTED).length === 1 && types.filter((t) => t === AGUI_EVENT_TYPE.RUN_ERROR).length === 1 && types.at(-1) === AGUI_EVENT_TYPE.RUN_ERROR, types);
+    const quiet = s.published.length;
+    s.say("turn_stopped", { reason: "failure", session_id: "another_session" });
+    s.say("turn_stopped", { reason: "interrupted" });
+    await plane.end();
+    check("another session's failure and a stop for another reason open none", s.published.length === quiet, s.published.slice(quiet).map((e) => e.type));
+  }
+
   console.log("a fold");
   {
     const s = seat();
@@ -235,15 +289,13 @@ try {
     s.say("text_delta", { text: "After" });
     await lineWritten();
     await em.pump();
-    check("a delta streamed while no journal exists waits for the next file", streamIds(s.published).length === 1);
-    s.save({ role: "user", content: [{ type: "text", text: "next prompt" }] });
-    await em.pump();
     const after = streamIds(s.published)[1];
-    check("it then streams after the fold, in a new run", after !== undefined && textOf(s.published, after) === "After" &&
+    check("a delta streamed while no journal exists streams after the fold, in a new run", after !== undefined && textOf(s.published, after) === "After" &&
       of(s.published).findIndex((e) => e.messageId === after) > of(s.published).findLastIndex((e) => e.type === AGUI_EVENT_TYPE.RUN_STARTED));
+    s.save({ role: "user", content: [{ type: "text", text: "next prompt" }] });
     s.save(reply({ type: "text", text: "After all." }));
     await em.pump();
-    check("and its saved reply closes it", typesOf(s.published, after!).at(-1) === AGUI_EVENT_TYPE.TEXT_MESSAGE_END && textOf(s.published, after!) === "After all.");
+    check("and the reply saved in the next journal closes it", typesOf(s.published, after!).at(-1) === AGUI_EVENT_TYPE.TEXT_MESSAGE_END && textOf(s.published, after!) === "After all.");
     check("the run closes", (await s.endTurn(em)) === "run-2");
   }
 

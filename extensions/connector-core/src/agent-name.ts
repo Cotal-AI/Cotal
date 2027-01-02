@@ -8,9 +8,12 @@ import {
   AGENT_CONTRACTS, AGENT_LABEL_META_KEY, AGENT_NAME_REFUSED_DETAIL, EpEnvelopeError, assertValidLabel, assertValidName,
   type AgentNameRefusal, type CotalEndpoint, type EpErrorCode, type EpPrincipalCommandDef, type SetLabelIO, type SetNameIO,
 } from "@cotal-ai/core";
+import { AGENT_ASLEEP } from "./agent-asleep.js";
 
 export interface NameLane {
   readonly handlers: readonly EpPrincipalCommandDef[];
+  /** A `set-name` or `set-label` has not answered yet. */
+  readonly busy: boolean;
   /** Refuse every later `set-name` and `set-label` as `unavailable`. */
   close(): void;
 }
@@ -22,9 +25,12 @@ const refused = (code: EpErrorCode, message: string, reason?: AgentNameRefusal) 
  *  free and the change it allows are one step for this agent. Two agents can still take one name at
  *  once: the check reads presence, which is advisory (SPEC §6). `onNamed` runs once a `set-name` or
  *  `set-label` will succeed and before the card changes, so a label the agent is about to take from
- *  its first message never covers the owner's choice. */
-export function createNameLane(ep: CotalEndpoint, warn: (msg: string) => void, onNamed?: () => void): NameLane {
+ *  its first message never covers the owner's choice. While `asleep` answers true, a change
+ *  is refused, since the card is not published then. The name the agent has already answers `ok` and
+ *  leaves the agent's own naming alone. */
+export function createNameLane(ep: CotalEndpoint, warn: (msg: string) => void, onNamed?: () => void, asleep?: () => boolean): NameLane {
   let closed = false;
+  let pending = 0;
   let tail: Promise<unknown> = Promise.resolve();
 
   async function takenBy(name: string): Promise<string | undefined> {
@@ -46,12 +52,17 @@ export function createNameLane(ep: CotalEndpoint, warn: (msg: string) => void, o
       throw refused("bad-request", (e as Error).message, "name-invalid");
     }
     if (closed) throw refused("unavailable", "this agent is stopping");
+    const same = ep.card.name === name && ep.card.meta?.[AGENT_LABEL_META_KEY] === undefined;
+    if (asleep?.()) {
+      if (same) return { name };
+      throw refused("unavailable", AGENT_ASLEEP);
+    }
     if (ep.card.name !== name) {
       const holder = await takenBy(name);
       if (holder !== undefined) throw refused("already-exists", `the live agent ${holder} is named ${JSON.stringify(name)}`, "name-taken");
     }
     onNamed?.();
-    if (ep.card.name === name && ep.card.meta?.[AGENT_LABEL_META_KEY] === undefined) return { name };
+    if (same) return { name };
     try {
       // A label the agent took from its first message is shown in place of the name, so it goes too.
       await ep.setCardName(name, { [AGENT_LABEL_META_KEY]: undefined });
@@ -69,6 +80,7 @@ export function createNameLane(ep: CotalEndpoint, warn: (msg: string) => void, o
       throw refused("bad-request", (e as Error).message);
     }
     if (closed) throw refused("unavailable", "this agent is stopping");
+    if (asleep?.()) throw refused("unavailable", AGENT_ASLEEP);
     onNamed?.();
     try {
       await ep.setCardMeta({ [AGENT_LABEL_META_KEY]: label });
@@ -80,7 +92,8 @@ export function createNameLane(ep: CotalEndpoint, warn: (msg: string) => void, o
   }
 
   const inTurn = <T>(run: () => Promise<T>): Promise<T> => {
-    const next = tail.then(run);
+    pending++;
+    const next = tail.then(run).finally(() => { pending--; });
     tail = next.catch(() => {});
     return next;
   };
@@ -89,6 +102,7 @@ export function createNameLane(ep: CotalEndpoint, warn: (msg: string) => void, o
       { command: "set-name", contract: AGENT_CONTRACTS["set-name"], handler: (ctx) => inTurn(() => setName((ctx.request.args as unknown as SetNameIO).name)) },
       { command: "set-label", contract: AGENT_CONTRACTS["set-label"], handler: (ctx) => inTurn(() => setLabel((ctx.request.args as unknown as SetLabelIO).label)) },
     ],
+    get busy() { return pending > 0; },
     close() {
       closed = true;
     },

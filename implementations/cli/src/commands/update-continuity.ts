@@ -145,7 +145,7 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       }
     }
   } catch (e) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, updateStopReason("the running Manager check", e), e);
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, updateStopReason("the running Manager check", e), e, "the running Manager check");
     failUpdate(rt, "running manager continuity check", c.red(`✗ running manager continuity check: ${refusal(e)}`));
     if (isMeshRegistryError(e)) {
       const { outcome, code } = registryFailure(e);
@@ -162,7 +162,7 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
 
   try { await rt.preflightReplacement?.(); }
   catch (error) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, "installed daemon preflight refused", error);
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, "installed daemon preflight refused", error, "installed daemon preflight");
     failUpdate(rt, "installed daemon preflight", c.red(`✗ installed daemon preflight: ${refusal(error)}`));
     return false;
   }
@@ -478,11 +478,7 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
   if (typeof flags.creds !== "string" && isForeignStackManager(target, status.data as { instanceId?: unknown; lifecycleUid?: unknown } | undefined, options.installedEntry)) return "none";
   const seats = await askManager(cliControl, target.space, target.server, "ps", undefined, target.auth, "owner", undefined, pin);
   if (!seats.ok) throw new Error(seats.error ?? "manager seat inventory request failed");
-  if (options.retainGraph) {
-    const custody = (status.data as { custody?: unknown } | undefined)?.custody;
-    if (custody === undefined || custody === "legacy") console.log(`Standalone Manager ${on ?? "(instance unavailable)"} in ${JSON.stringify(target.space)} keeps its loaded execution generation; no restart or seat stop is requested. New launches remain subject to the extension generation check.`);
-    return "none";
-  }
+  if (options.retainGraph) return "none";
   const report = await legacyManagerReport(
     (status.data ?? {}) as { custody?: unknown },
     Array.isArray(seats.data)

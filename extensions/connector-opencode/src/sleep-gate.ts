@@ -14,13 +14,17 @@
  *  4. The seat-local in-flight checks (turn, batch, submission, command, ask, boot prompt, a session
  *     steer OpenCode has not answered, a native hook still inside its await) refuse at once, before
  *     the latch rises, and leave the seat live.
- *  5. The attached TUI is detached, then the native server is asked whether the session is idle.
+ *  5. The server is asked for background commands and subagents of this session. They end with the seat.
+ *  6. The attached TUI is detached, then the native server is asked whether the session is idle.
  *     Local state alone can return success after a prompt was admitted and before the busy event.
- *  6. Every local check is read again. A refusal reattaches the TUI and leaves the gate down.
- *  7. The session state is PERSISTED BEFORE the gate rises, so a failed write answers `{ok:false}`
+ *  7. Every local check is read again. A refusal reattaches the TUI and leaves the gate down.
+ *  8. The session state is PERSISTED BEFORE the gate rises, so a failed write answers `{ok:false}`
  *     with the gate down.
  */
-import { startControlServer, type MeshAgent, type QuiesceReply, type UnquiesceReply } from "@cotal-ai/connector-core";
+import {
+  askBackgroundWork, backgroundWorkRefusal, startControlServer,
+  type BackgroundWork, type MeshAgent, type QuiesceReply, type SleepCheckReply, type UnquiesceReply,
+} from "@cotal-ai/connector-core";
 import type { ControlEndpoint } from "@cotal-ai/core";
 import { persistSessionState } from "./session-continuation.js";
 import { callTuiControl, type TuiControlOp } from "./tui-control.js";
@@ -35,6 +39,8 @@ export interface QuiesceSeatState {
   nativeHook(): boolean;
   /** The server's own view, after the TUI is gone. False means the server did not confirm idle. */
   confirmIdle(sessionId: string): Promise<boolean>;
+  /** Commands and subagents that the session left running outside its turn. */
+  background(sessionId: string): Promise<BackgroundWork>;
   /** Ask the launcher to take the TUI off, or put it back. Absent on a headless launch. */
   tui?: { call(op: TuiControlOp, sessionId: string): Promise<void> };
   /** Held true from the first idle check until the gate is up or the refusal is answered. */
@@ -96,6 +102,20 @@ export function quiesceSeat(
   return running;
 }
 
+/** What {@link quiesceSeat} would answer now. The gate, the TUI and the state file stay as they are. */
+async function checkSeatSleep(agent: MeshAgent, stopping: () => boolean, seat: QuiesceSeatState): Promise<SleepCheckReply> {
+  const first = localRefusal(agent, stopping(), seat);
+  if (first && !first.ok) return first;
+  const id = seat.sessionId()!;
+  const background = await askBackgroundWork(() => seat.background(id));
+  const reason = backgroundWorkRefusal(background);
+  if (reason) return { ok: false, reason };
+  if (!await seat.confirmIdle(id).catch(() => false)) return { ok: false, reason: "OpenCode did not confirm an idle session" };
+  const last = localRefusal(agent, stopping(), seat);
+  if (last && !last.ok) return last;
+  return { ok: true, sessionId: id, background: background === "none" ? "none" : "unknown" };
+}
+
 async function finishQuiesce(
   agent: MeshAgent,
   stopping: () => boolean,
@@ -109,6 +129,8 @@ async function finishQuiesce(
   let detached = false;
   if (seat.quiescing) seat.quiescing.value = true;
   try {
+    const background = backgroundWorkRefusal(await askBackgroundWork(() => seat.background(id)));
+    if (background) return { ok: false, reason: background };
     if (seat.tui) {
       await seat.tui.call("detach", id);
       // Live read: teardown may have begun while the detach was awaited. A stale false would let
@@ -206,6 +228,7 @@ export function startSleepControl(
     onShutdown: opts.shutdown,
     onSession: () => opts.stopping() ? undefined : opts.seat.sessionId(),
     ...(opts.forkSource && { onForkSource: opts.forkSource }),
+    onSleepCheck: (asked) => asked ? checkSeatSleep(agent, opts.stopping, opts.seat) : undefined,
     onQuiesce: () => quiesceSeat(agent, opts.stopping, opts.seat, opts.statePath, quiescing),
     onUnquiesce: () => unquiesceSeat(agent, opts.stopping, opts.seat, opts.wake, opts.statePath),
   });

@@ -8,8 +8,9 @@ import { isDeepStrictEqual } from "node:util";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { assertOutputValid, clearChannel, DISPLAY_LABEL_CONTRACTS, isReachable, isStreamNotFound, mintLifecycleUid, type DisplayLabelEdit, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
+import { assertOutputValid, buildClusterArtifacts, clearChannel, clearDisplayLabels, DISPLAY_LABEL_CONTRACTS, isReachable, isStreamNotFound, mintLifecycleUid, openDisplayLabelBucket, type DisplayLabelEdit, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
 import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { authClusterDocument } from "../src/auth-service-contract.js";
 import { pickFreePort } from "./_free-port.js";
 import type { DisplayLabelAccess, DisplayLabelAuthority, DisplayLabelBoundary,
   openDisplayLabels } from "../src/display-labels.js";
@@ -28,7 +29,9 @@ const target = (channel: string) => ({ kind: "channel", channel });
 const add = (tag: string) => ({ kind: "add" as const, tag });
 const remove = (tag: string) => ({ kind: "remove" as const, tag });
 const set = (tag: string) => ({ kind: "set" as const, tag });
+const claim = (tag: string) => ({ kind: "claim" as const, tag });
 const result = (kind: string, version: number, labels: string[]) => ({ kind, version, labels });
+const taken = (version: number, held: string[]) => ({ kind: "taken", version, held });
 const refused = (reason: string) => ({ kind: "refused", reason });
 const row = (channel: string, version: number, labels: string[], op: DisplayLabelEdit, caller = b, space = SPACE) =>
   ({ kind: KIND, v: 1, space, channel, version, labels, audit: { operation: op.kind, tag: op.tag, principal: { kind: "endpoint-caller", ...caller } } });
@@ -146,29 +149,37 @@ async function race({ cell, hook, open }: Fixture, labels: Store, first: EpCalle
 
 async function purgeFences({ nc, open }: Fixture, labels: Store, servers: string) {
   const otherSpace = await open("other-space");
-  for (const [channel, initialVersion] of [["purge-labeled", 1], ["purge-never-labeled", 0]] as const) {
-    const t = target(channel);
-    if (initialVersion) assert.deepEqual(await labels.execute(a, t, add("old")), result("stored", 1, ["old"]));
-    assert.deepEqual(await otherSpace.execute(b, t, add("separate")), result("stored", 1, ["separate"]));
-    const gap = hold();
-    const original = nc.request;
-    nc.request = async (subject, data, opts) => {
-      if (subject === `$KV.${BUCKET}.channel.${channel}`) await gap.pause();
-      return original.call(nc, subject, data, opts);
-    };
-    const pending = labels.execute(a, t, add("stale"));
-    try {
-      await gap.expect(pending);
-      await clearChannel({ servers, space: SPACE, channel });
-    } finally { nc.request = original; gap.release(); }
-    const old = await pending;
-    const after = await labels.read(channel);
-    suite.check(`${channel}: purge fences an already admitted broker write`, old.kind === "conflict" &&
-      typeof after !== "string" && after.version === initialVersion + 1 && after.generation === initialVersion + 1 && after.labels.length === 0, { old, after });
-    const separate = await otherSpace.read(channel);
-    suite.check(`${channel}: purge leaves the same name in another space alone`,
-      typeof separate !== "string" && separate.version === 1 && isDeepStrictEqual(separate.labels, ["separate"]), separate);
-  }
+  const purger = await connect({ servers, reconnect: false });
+  const purges = [
+    ["purge-labeled", 1, (channel: string) => clearChannel({ servers, space: SPACE, channel })],
+    // The label step of the Auth service's purge. A purge without that service writes no row for this name.
+    ["purge-never-labeled", 0, async (channel: string) => clearDisplayLabels(await openDisplayLabelBucket(purger, SPACE, true), SPACE, channel, false)],
+  ] as const;
+  try {
+    for (const [channel, initialVersion, purge] of purges) {
+      const t = target(channel);
+      if (initialVersion) assert.deepEqual(await labels.execute(a, t, add("old")), result("stored", 1, ["old"]));
+      assert.deepEqual(await otherSpace.execute(b, t, add("separate")), result("stored", 1, ["separate"]));
+      const gap = hold();
+      const original = nc.request;
+      nc.request = async (subject, data, opts) => {
+        if (subject === `$KV.${BUCKET}.channel.${channel}`) await gap.pause();
+        return original.call(nc, subject, data, opts);
+      };
+      const pending = labels.execute(a, t, add("stale"));
+      try {
+        await gap.expect(pending);
+        await purge(channel);
+      } finally { nc.request = original; gap.release(); }
+      const old = await pending;
+      const after = await labels.read(channel);
+      suite.check(`${channel}: purge fences an already admitted broker write`, old.kind === "conflict" &&
+        typeof after !== "string" && after.version === initialVersion + 1 && after.generation === initialVersion + 1 && after.labels.length === 0, { old, after });
+      const separate = await otherSpace.read(channel);
+      suite.check(`${channel}: purge leaves the same name in another space alone`,
+        typeof separate !== "string" && separate.version === 1 && isDeepStrictEqual(separate.labels, ["separate"]), separate);
+    }
+  } finally { await purger.close(); }
 }
 
 function purgeReplyShape() {
@@ -202,6 +213,81 @@ async function setRace({ cell, hook }: Fixture, labels: Store) {
   await cell("retried set replaces old value in one audit", await pending, result("stored", 3, ["flag", "state:new"]), c,
     [old, winner, row(c, 3, ["flag", "state:new"], set("state:new"), a)]);
   hook(undefined);
+}
+
+async function claims({ access, cell, hook }: Fixture, labels: Store) {
+  const t = target("claims"), c = t.channel, audit: unknown[] = [];
+  const steps: readonly [string, EpCaller, DisplayLabelEdit, string[] | { kind: string }][] = [
+    ["seed a bare tag with the category's name", a, add("owner"), ["owner"]],
+    ["a claim of a free category is stored beside the bare tag", a, claim("owner:ana"), ["owner", "owner:ana"]],
+    ["the same claim again changes nothing", a, claim("owner:ana"), result("unchanged", 2, ["owner", "owner:ana"])],
+    ["the same tag from another caller is no refusal", b, claim("owner:ana"), result("unchanged", 2, ["owner", "owner:ana"])],
+    ["a claim of a taken category names the tag that holds it", b, claim("owner:ben"), taken(2, ["owner:ana"])],
+    ["a claim of another category is stored", b, claim("status:ready"), ["owner", "owner:ana", "status:ready"]],
+    ["an add beside the claim is stored", b, add("owner:cy"), ["owner", "owner:ana", "owner:cy", "status:ready"]],
+    ["a taken claim names every tag of the category", b, claim("owner:ben"), taken(4, ["owner:ana", "owner:cy"])],
+    ["a claim whose own tag is one of several changes nothing", a, claim("owner:ana"), result("unchanged", 4, ["owner", "owner:ana", "owner:cy", "status:ready"])],
+    ["the first value is removed", b, remove("owner:ana"), ["owner", "owner:cy", "status:ready"]],
+    ["the last value is removed", b, remove("owner:cy"), ["owner", "status:ready"]],
+    ["a claim is stored after the category is free again", b, claim("owner:ben"), ["owner", "owner:ben", "status:ready"]],
+    ["a claim refuses a bare tag", a, claim("urgent"), refused("category-value-required")],
+  ];
+  for (const [name, caller, op, expected] of steps) {
+    // A stored claim is recorded as an add.
+    if (Array.isArray(expected)) audit.push(row(c, audit.length + 1, expected, op.kind === "claim" ? add(op.tag) : op, caller));
+    await cell(name, await labels.execute(caller, t, op), Array.isArray(expected) ? result("stored", audit.length, expected) : expected, c, audit);
+  }
+  hook(r => { if (r.phase === "release") access.set(a.uid, { ...ready, tags: false }); });
+  await cell("a caller who lost the right does not learn who holds the category", await labels.execute(a, t, claim("owner:ana")), refused("tags-required"), c, audit);
+  hook(undefined);
+  access.set(a.uid, ready);
+}
+
+/** Alpha's claim waits just before its write while backend changes the same category. */
+async function claimRaces({ cell, hook }: Fixture, labels: Store) {
+  const stored = (version: number, held: string[]) => result("stored", version, held);
+  const races: readonly [string, string[], readonly [DisplayLabelEdit, string[]][], object, number][] = [
+    ["another claim", [], [[claim("owner:ben"), ["owner:ben"]]], taken(1, ["owner:ben"]), 1],
+    ["a replacement", ["area:docs"], [[set("owner:ben"), ["area:docs", "owner:ben"]]], taken(2, ["owner:ben"]), 1],
+    ["a value that came and was removed", [], [[add("owner:ben"), ["owner:ben"]], [remove("owner:ben"), []]], stored(3, ["owner:ana"]), 2],
+  ];
+  for (const [index, [name, seed, edits, expected, writes]] of races.entries()) {
+    const t = target(`claim-race-${index}`), c = t.channel, gap = hold(), audit: unknown[] = [];
+    for (const tag of seed) {
+      assert.deepEqual(await labels.execute(b, t, add(tag)), stored(audit.length + 1, seed));
+      audit.push(row(c, audit.length + 1, seed, add(tag)));
+    }
+    let attempts = 0;
+    hook(r => { if (r.phase === "commit" && r.caller.uid === a.uid && ++attempts === 1) return gap.pause(); });
+    const pending = labels.execute(a, t, claim("owner:ana"));
+    await gap.expect(pending);
+    try {
+      for (const [op, after] of edits) {
+        assert.deepEqual(await labels.execute(b, t, op), stored(audit.length + 1, after));
+        audit.push(row(c, audit.length + 1, after, op.kind === "claim" ? add(op.tag) : op));
+      }
+    } finally { gap.release(); }
+    if (writes === 2) audit.push(row(c, audit.length + 1, ["owner:ana"], add("owner:ana"), a));
+    await cell(`a claim against ${name} at the same moment`, [await pending, attempts], [expected, writes], c, audit);
+    hook(undefined);
+  }
+  const t = target("claim-removed"), c = t.channel, first = row(c, 1, ["owner:ana"], add("owner:ana"), a), second = row(c, 2, [], remove("owner:ana"));
+  assert.deepEqual(await labels.execute(a, t, claim("owner:ana")), stored(1, ["owner:ana"]));
+  let removed: unknown;
+  hook(async r => { if (r.phase === "release" && r.caller.uid === a.uid && !removed) removed = await labels.execute(b, t, remove("owner:ana")); });
+  await cell("a repeated claim answers for the version it read when the tag is removed at the same moment", [await labels.execute(a, t, claim("owner:ana")), removed],
+    [result("unchanged", 1, ["owner:ana"]), stored(2, [])], c, [first, second]);
+  hook(undefined);
+}
+
+/** The digest that `@cotal-ai/auth` 0.251.0 serves as revision 5. */
+const RELEASED_REVISION_5 = "sha256:ce02617d92786ab3a8ff6d18d8a66b269f0dfdca93748bc04cb0a4de50b9da9b";
+
+function releasedRevision() {
+  const document = authClusterDocument();
+  const { closureDigest } = buildClusterArtifacts({ ...document, revision: 5, commands: document.commands.filter(command => command.name !== "label-claim") });
+  suite.check("revision 6 is the released revision 5 and `label-claim`, with nothing else changed", document.revision === 6 &&
+    document.commands.length === 8 && closureDigest === RELEASED_REVISION_5, { revision: document.revision, closureDigest });
 }
 
 async function exhausted({ cell, hook }: Fixture, labels: Store) {
@@ -378,6 +464,8 @@ try {
   await race(fx, labels, a, b);
   await race(fx, labels, b, a);
   await setRace(fx, labels);
+  await claims(fx, labels);
+  await claimRaces(fx, labels);
   await exhausted(fx, labels);
   await revoke(fx, labels);
   await admission(fx, labels);
@@ -387,13 +475,14 @@ try {
   await unknown(fx, labels);
   await purgeFences(fx, labels, servers);
   purgeReplyShape();
+  releasedRevision();
 } catch (error) {
   suite.check("display label smoke", false, error);
 } finally {
   await nc?.close();
   await killAndAwaitExit(broker);
   cleanup();
-  const expected = 137;
+  const expected = 156;
   const count = suite.passed() + suite.failed();
   if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
   suite.finish();

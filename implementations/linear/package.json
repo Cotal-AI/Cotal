@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/linear",
   "description": "Cotal Linear integration: serves the official Linear MCP server as a registered Cotal endpoint and adds the `linear` operator command.",
-  "version": "0.229.1",
+  "version": "0.255.1",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -25,7 +25,7 @@
     "prepublishOnly": "pnpm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@nats-io/kv": "3.5.0",
     "@nats-io/transport-node": "3.5.0"
   },
@@ -40,7 +40,8 @@
     "@cotal-ai/workspace": "workspace:*"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "publishConfig": {
     "access": "public"

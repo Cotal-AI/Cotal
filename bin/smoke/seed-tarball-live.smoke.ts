@@ -65,8 +65,10 @@ else process.exit(spawnSync(${JSON.stringify(npm)}, process.argv.slice(2), { std
   check("the version check and first-use connector seed use the running Node with PATH's npm",
     calls.includes(`view ${process.execPath}`) && calls.includes(`install ${process.execPath}`), calls);
   const builtins = ["claude", "opencode", "codex", "hermes", "jcode", "pi", "web"];
-  check("the first command that needs seeding installs all seven built-ins without printing their store paths",
-    result.status === 0 && builtins.every(name => output.includes(`built-in ${name} reconciled`)) &&
+  const recorded = JSON.parse(run("ext", "list", "--json").stdout) as { result?: { items?: { version: string; seeded: boolean }[] } };
+  check("the first command that needs seeding installs all seven built-ins in one npm run without printing their store paths",
+    result.status === 0 && builtins.every(name => output.includes(`Reconciling built-in ${name}@${version}`)) &&
+    calls.filter((call) => call.startsWith("install ")).length === 1 && recorded.result?.items?.filter((entry) => entry.seeded && entry.version === version).length === builtins.length &&
     !/operator-global seed store payload|[/\\]seed[/\\]store[/\\]/.test(output), output);
 
   const disabled = runWith({ COTAL_SKIP_CONNECTOR_SEED: "1", XDG_CONFIG_HOME: join(env.HOME!, "config-seed-disabled") }, "update", "--self");
@@ -292,9 +294,12 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
     builtIns.length === 7 && extensionsNow() === selected && snapshot() === before && readFileSync(stampPath(), "utf8") === stamp &&
     !/reinstalling every built-in|Reconciling built-in/.test(update.stderr), update.stderr);
 
-  const lock = JSON.parse(readFileSync(join(extensionsNow(), "package-lock.json"), "utf8"));
-  const retained = Object.keys(lock.packages).find(key => key.endsWith("node_modules/semver") && existsSync(join(extensionsNow(), key)));
-  if (!retained) throw new Error("the packed fixture needs a registry dependency of a built-in connector");
+  const retained = "node_modules/claude-agent-sdk-files";
+  if (!existsSync(join(extensionsNow(), retained))) throw new Error("the packed fixture needs a registry dependency of a built-in connector");
+  // A built-in of an earlier release needs its registry package, and that one is gone from the disk.
+  const lockFile = join(extensionsNow(), "package-lock.json"), lock = JSON.parse(readFileSync(lockFile, "utf8"));
+  lock.packages["node_modules/@cotal-ai/connector-claude-code"].dependencies = { "claude-agent-sdk-files": "*" };
+  writeFileSync(lockFile, JSON.stringify(lock));
   rmSync(join(extensionsNow(), retained), { recursive: true });
   const plain = refuseWithoutChanges();
   check("packed empty-cache removal with a missing retained dependency refuses before npm with one retry command",
@@ -302,7 +307,7 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
   const beforeMixed = snapshot();
   const mixed = run(["update"], offline);
   check("a failed built-in and operator repair leaves the selected copy unchanged with no new cursor",
-    mixed.status === 1 && /reinstalling every built-in.*semver/.test(mixed.stderr) &&
+    mixed.status === 1 && /reinstalling every built-in.*claude-agent-sdk-files/.test(mixed.stderr) &&
     mixed.stderr.includes("ENOTCACHED") && extensionsNow() === selected && snapshot() === beforeMixed &&
     !existsSync(join(selected, retained)) && !existsSync(cursorPath()) && readFileSync(stampPath(), "utf8") === stamp,
     mixed.stdout + mixed.stderr);
@@ -856,14 +861,11 @@ try {
   const packedPkg = execFileSync("tar", ["xzf", cotalTgz, "-O", "package/package.json"], { env: cleanEnv, encoding: "utf8" });
   check("cotal-ai tarball has concrete dep versions (workspace: replaced)", !packedPkg.includes("workspace:"));
 
-  // The skill stacks ship once, in workspace, which both launchers use from the binary's runtime
-  // dependency closure. A `files` entry
-  // that drops the dot-directory would leave the Claude Code plugin path broken in a release that
-  // otherwise looks complete, so the packed tarball is read rather than the working tree.
+  // The launchers read these packages from the installed workspace dependency.
   const workspaceTgz = join(tgz, tarballs.find((f) => /^cotal-ai-workspace-\d/.test(f)) ?? "");
   const workspaceListing = execFileSync("tar", ["tzf", workspaceTgz], { env: cleanEnv, encoding: "utf8" });
-  check("workspace tarball ships the coding stack's Claude Code plugin manifest",
-    workspaceListing.includes("package/stacks/coding/.claude-plugin/plugin.json"), workspaceTgz);
+  check("workspace tarball ships the package manifests",
+    ["stacks/coding", "skill-packages/general-skills", "skill-packages/coding-skills"].every((folder) => workspaceListing.includes(`package/${folder}/plugin.json`)), workspaceTgz);
   const stackSkills = workspaceListing.split("\n").filter((line) => /^package\/stacks\/coding\/skills\/cstack-[a-z-]+\/SKILL\.md$/.test(line));
   check("workspace tarball ships all 17 coding stack skills", stackSkills.length === 17, stackSkills.length);
 
@@ -1050,7 +1052,7 @@ try {
   const reader = spawnSync(process.execPath, [join(prefixNow(), "node_modules", "@cotal-ai", "connector-claude-code", "dist", "saved-session-reader.mjs"), realpathSync(readerDir), "1"],
     { cwd: readerDir, env: { ...seedEnv, CLAUDE_CONFIG_DIR: readerDir }, encoding: "utf8" });
   check("the installed Claude connector lists saved sessions without that program", reader.status === 0 && reader.stdout === "[]", reader.stdout + reader.stderr);
-  const dependency = "node_modules/semver";
+  const dependency = "node_modules/claude-agent-sdk-files";
   if (!lock.packages[dependency]?.version) throw new Error(`the first seed's lock records no ${dependency}`);
   const updateEnv = seedEnv;
   mkdirSync(updateEnv.HOME, { recursive: true });

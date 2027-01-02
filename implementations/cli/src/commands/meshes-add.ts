@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { join, resolve } from "node:path";
-import { mkSecretDir, probeConnect, token, writeSecretFileAtomic, type SpaceAuth } from "@cotal-ai/core";
+import { mkSecretDir, probeConnect, slowConnectWithin, token, writeSecretFileAtomic, type SpaceAuth } from "@cotal-ai/core";
 import {
   assertPinnedFetchUrl,
   authDir,
@@ -475,7 +475,7 @@ async function unreachableAt(server: string, what: string, { recheck }: Registra
  *  not answer in time, `unresolved` when the host name does not resolve. */
 function portAnswer(host: string, port: number): Promise<"accepted" | "silent" | "unresolved"> {
   return new Promise((done) => {
-    const socket = netConnect({ host, port });
+    const socket = netConnect({ host, port, ...slowConnectWithin(SCHEME_PROBE_TIMEOUT_MS) });
     const finish = (answer: "accepted" | "silent" | "unresolved") => { socket.destroy(); done(answer); };
     socket.setTimeout(SCHEME_PROBE_TIMEOUT_MS, () => finish("silent"));
     socket.once("connect", () => finish("accepted"));

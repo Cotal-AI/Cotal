@@ -9,6 +9,7 @@ import {
   unansweredRequest,
   undeclaredArg,
   undeclaredArgInstance,
+  refusedUnsent,
   type CotalEndpoint,
   type ControlReply,
   type GoalResultFact,
@@ -25,6 +26,7 @@ import {
   replyRefusedBeforeEffect,
   resolveService,
   standaloneConnectOpts,
+  unansweredDial,
   type EpAttributedReply,
   type EpCaller,
   type EpVerbTarget,
@@ -32,6 +34,7 @@ import {
   type ResolvedService,
 } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
+import type { ManagerReply } from "./agent-port.js";
 import type { AgentConfig } from "./config.js";
 import { CONNECTOR_VERSION } from "./version.generated.js";
 import { invokeWithStaticManagerRoute, staticSelfManagerInstance } from "./static-manager-route.js";
@@ -213,14 +216,19 @@ export class AgentManagerCalls {
     command: string,
     args: Record<string, unknown> | undefined,
     opts: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; instanceId?: string } = {},
-  ): Promise<ControlReply & { instanceId?: string; outcome?: "executed" | "not-executed" | "unknown" }> {
+  ): Promise<ManagerReply> {
     const clean = args === undefined ? undefined : Object.fromEntries(Object.entries(args).filter(([, v]) => v !== undefined));
     let r: EpAttributedReply;
     let dropBearer: (() => void) | undefined;
     try {
       const input = clean && Object.keys(clean).length ? clean : undefined;
       const user = this.config.userAuth;
-      if (user) {
+      if (this.config.mediatedManagerIngress && (command === "spawn" || command === "run-start")) {
+        r = await this.ep.invokeLiveManager(command, input ?? {}, {
+          deadlineMs: opts.deadlineMs, managerInstanceId: opts.instanceId ?? this.config.managerInstanceId,
+        });
+        if (command === "spawn" && r.reply.ok) return acceptedLiveSpawn(r);
+      } else if (user) {
         const managerInstanceId = opts.instanceId ?? this.config.managerInstanceId;
         const credential = this.managerCredential(managerInstanceId);
         if (!credential)
@@ -279,7 +287,7 @@ export class AgentManagerCalls {
       dropBearer?.();
       if (e instanceof EpEnvelopeError) {
         const submitted = command === "spawn" && e.outcome === "unknown"
-          ? e.details?.find(d => d.kind === EP_UNANSWERED && d.endpoint === BASELINE_LIFECYCLE_ENDPOINT && d.command === command && typeof d.requestId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(d.requestId))
+          ? e.details?.find(d => d.kind === EP_UNANSWERED && d.endpoint === BASELINE_LIFECYCLE_ENDPOINT && (d.command === command || d.command === "live-spawn") && typeof d.requestId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(d.requestId))
           : undefined;
         if (submitted) return {
           ...controlReplyFromThrown(e, `${e.code}: ${e.message}`),
@@ -288,7 +296,7 @@ export class AgentManagerCalls {
         };
         const undeclared = undeclaredArg(e);
         if (undeclared !== undefined && command !== "status")
-          return { ...controlReplyFromThrown(e, await this.undeclaredArgMessage(command, e, undeclared)), ...(e.outcome ? { outcome: e.outcome } : {}) };
+          return { ...controlReplyFromThrown(e, await this.undeclaredArgMessage(command, e, undeclared)), ...(e.outcome ? { outcome: e.outcome } : {}), ...(refusedUnsent(e) ? { unsentArg: undeclared } : {}) };
         const unknownDefinition = command === "define-persona" && e.outcome !== "not-executed" &&
           e.code === "deadline-exceeded" && e.details?.some(d => d.kind === EP_UNANSWERED && d.command === command);
         const unknownYield = command === "turn-yield" && e.code === "deadline-exceeded" && e.outcome === "unknown" &&
@@ -328,6 +336,12 @@ export class AgentManagerCalls {
     if (order < 0) return `${head}. The manager runs Cotal ${manager}, so this connector is the older side: run \`cotal update --self\` here and start a new session`;
     return `${head}. The manager also reports Cotal ${manager}, so one side is another build of that version: reinstall that side`;
   }
+}
+
+/** Dedicated start grants submission, but does not grant subscriptions to follow a spawn goal. */
+function acceptedLiveSpawn(result: EpAttributedReply): ControlReply & { instanceId?: string } {
+  return { ok: false, code: "uncertain", outcome: "unknown", data: result.reply.data,
+    details: [{ kind: "live-spawn-accepted" }], instanceId: result.responder?.instanceId };
 }
 
 /** Credentials whose manager-call view the broker refused an accepted row for. Successful legacy
@@ -442,8 +456,10 @@ export async function invokeUserManager(
       return resolve(signal, remaining());
     }
   };
-  const connect = async (signal = opts.signal, deadline = Date.now() + (opts.deadlineMs ?? 10_000)) => {
+  const connect = async (signal = opts.signal, deadline = opts.deadlineMs === undefined ? undefined : Date.now() + opts.deadlineMs) => {
     const token = await bearer(signal);
+    // The credential may take longer than a connection has. Only a deadline that the caller names covers both.
+    const until = deadline ?? Date.now() + 10_000;
     let credentialId: string | undefined;
     try {
       ({ caller, instanceId, credentialId } = managerCallerBinding(token, {
@@ -454,7 +470,7 @@ export async function invokeUserManager(
     }
     const connectOpts = standaloneConnectOpts({ bearer: token, sentinelCreds: user.sentinelCreds, tls: config.tls });
     signal?.throwIfAborted();
-    const left = deadline - Date.now();
+    const left = until - Date.now();
     if (left <= 0) throw new EpEnvelopeError("deadline-exceeded",
       "the deadline passed before the manager was connected; the manager request WAS NOT RUN", undefined, "not-executed");
     try {
@@ -468,7 +484,8 @@ export async function invokeUserManager(
       signal?.throwIfAborted();
       if (error instanceof EpEnvelopeError) throw error;
       throw new EpEnvelopeError(isAuthRejection(error) ? "permission-denied" : "unavailable",
-        error instanceof Error ? error.message : String(error), undefined, "not-executed");
+        unansweredDial(error) === "timeout" ? "the message server did not answer in time; the manager request WAS NOT RUN"
+          : error instanceof Error ? error.message : String(error), undefined, "not-executed");
     }
     // An in-flight dial has no connection handle to close yet. A late result never publishes, and
     // it is closed here because a follow that stopped or reached its deadline has already returned.

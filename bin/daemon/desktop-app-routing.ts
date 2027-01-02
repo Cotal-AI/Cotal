@@ -1,17 +1,18 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
-import { agentApps, agentAppRequest, SIGN_IN_CANCELLED, SIGN_IN_TIMED_OUT, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
+import { agentApps, agentAppRequest, SIGN_IN_CANCELLED, SIGN_IN_TIMED_OUT, type AgentApp, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
 import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, queryDaemon, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
 import { installationOwner, installedDaemon, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { encode, type AgentAppApproval, type CancelResult, type DaemonResponse } from "./protocol.js";
 import { isCodexDeviceApproval } from "./agent-app-sign-in-elsewhere.js";
-import { APP_CHANGE_RUNNING, AppChangeRunning, appChangeRunning, withAppChange, withServiceChange } from "./agent-app-admission.js";
-import { cancelled, isCancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
+import { APP_CHANGE_RUNNING, AppChangeRunning, appChangeRunning, withAppChange, withAppRequest, withServiceChange } from "./agent-app-admission.js";
+import { cancelled, unlessStopped } from "./cancelled.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
-import { runningAgentCount } from "./agent-app-maintenance.js";
+import { compareVersions } from "./installation-version.js";
 
 type Target = Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { readonly home?: string; readonly version: string };
 type BlockedManagement = Exclude<AppManagement, "service" | "local">;
@@ -41,6 +42,9 @@ function nativeRefusal(error: unknown): BlockedManagement {
   return process.platform === "linux" && isCommandFailure(error) && error.code === "DEPENDENCY_UNAVAILABLE"
     ? "no-user-services" : "unrecorded-service";
 }
+
+/** The system's own service list did not answer. Only on Linux is that a login session without user services. */
+const unread: BlockedManagement = process.platform === "linux" ? "no-user-services" : "unrecorded-service";
 
 /** A lost socket alone is never permission to run the operation in this process. */
 async function route(target: Target): Promise<Route> {
@@ -74,22 +78,32 @@ async function route(target: Target): Promise<Route> {
     if (!(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") return { management: "unrecorded-service" };
   }
   try {
+    // The app asks for this list when it opens, also on a computer that Cotal was never set up on, and looking leaves nothing behind
+    // there. Without the service's folder there is no lock to hold and no record to read, so only the system itself can name a service.
+    if (process.platform !== "win32" && !existsSync(paths.state)) {
+      const presence = nativeDaemonPresence(paths, home, true);
+      // A service that somebody starts by hand makes the folder and takes its lock before it answers, and the system does not name it.
+      return { management: presence !== "absent" ? presence === "unavailable" ? unread : "unrecorded-service" : existsSync(paths.state) ? "checking" : "local" };
+    }
     ensureStateDir(paths);
-    const held = excludeLifetime(paths.lock);
-    try {
-      // An existing unrecorded job or unverifiable native observation cannot enable mutations.
-      const identity = installedDaemon(paths, home);
-      if (!identity) {
-        const presence = nativeDaemonPresence(paths, home);
-        if (presence !== "absent") return { management: presence === "unavailable" ? "no-user-services" : "unrecorded-service" };
-      } else {
-        if (!identity.same) return { management: "other-copy", serviceOwner: installationOwner(identity.installedEntry) };
-        const activity = installedDaemonActivity(paths, home);
-        if (activity !== "stopped") return { management: activity === "transition" ? "checking"
-          : activity === "unavailable" ? "no-user-services" : "unrecorded-service" };
-      }
-      return { management: "local" };
-    } finally { held.release(); }
+    // The service's lock is tried and let go again. Asking the system takes a second or two on Windows, and a service that starts
+    // meanwhile gives up when its lock is taken. One that did start holds the lock by the second try.
+    const noneHoldsIt = () => excludeLifetime(paths.lock).release();
+    noneHoldsIt();
+    // An existing unrecorded job or unverifiable native observation cannot enable mutations.
+    const identity = installedDaemon(paths, home);
+    if (!identity) {
+      const presence = nativeDaemonPresence(paths, home);
+      if (presence !== "absent") return { management: presence === "unavailable" ? unread : "unrecorded-service" };
+    } else {
+      if (!identity.same) return { management: "other-copy", serviceOwner: installationOwner(identity.installedEntry) };
+      const activity = installedDaemonActivity(paths, home);
+      noneHoldsIt();
+      if (activity !== "stopped") return { management: activity === "transition" ? "checking"
+        : activity === "unavailable" ? unread : "unrecorded-service" };
+    }
+    noneHoldsIt();
+    return { management: "local" };
   } catch (error) {
     return { management: error instanceof EndpointRefusal && error.code === "LOCK_HELD" ? "checking" : nativeRefusal(error) };
   }
@@ -105,6 +119,7 @@ function replyFailure(code: string, message?: string, outcome?: string, appMutat
   if (code === "UNSUPPORTED") return new CommandFailure("refused", "UNSUPPORTED", message ?? "This agent app operation is not supported on this computer.");
   if (code === "DEPENDENCY_UNAVAILABLE") return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", message ?? "Cotal could not verify this agent app. Nothing was changed.");
   if (code === "OPERATION_UNKNOWN" || outcome === "unknown") return new CommandFailure("unknown", "OPERATION_UNKNOWN", message ?? "The agent app changed, but Cotal could not confirm its current state. Check again before trying another change.");
+  if (appMutation && code === "OPERATION_FAILED" && message) return new CommandFailure("failed", "OPERATION_FAILED", message);
   return new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
 }
 
@@ -128,14 +143,15 @@ function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, p
     };
     const stopNamed = () => { if (change) void stopChange(target, service, change).catch(() => {}); };
     const stop = () => {
-      if (req.op === "agent-apps") return finish(cancelled());
-      waiting = setTimeout(() => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal stopped waiting, and can’t tell whether this finished. Check again to see where it stands.")), STOP_ANSWER_MS);
+      if (req.op === "agent-apps" || looks) return finish(cancelled());
+      waiting = setTimeout(() => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal stopped waiting, and can’t tell whether this finished. Check where it stands before you try again.")), STOP_ANSWER_MS);
       stopNamed();
     };
     const lost = () => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service did not confirm the result. Choose Check again before trying again."));
     const timeout = setTimeout(lost, req.op === "agent-apps" ? 90_000 : 1050_000);
     let pending = "";
     const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
+    const looks = req.op === "agent-app-sign-out" && "check" in req;
     let approved = false;
     socket.setEncoding("utf8").on("data", (chunk: string) => {
       pending += chunk;
@@ -149,6 +165,8 @@ function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, p
         if (frame.ok === false) {
           if (!frame.error || typeof frame.error.code !== "string") return lost();
           if (frame.error.code === "LIFECYCLE_BLOCKED" && frame.error.detail?.cause === APP_CHANGE_RUNNING) return finish(new AppChangeRunning());
+          if (req.op === "agent-app-sign-out" && frame.error.detail?.cause === "SIGN_OUT_INCOMPLETE")
+            return finish(new CommandFailure("refused", "LIFECYCLE_BLOCKED", frame.error.message ?? "Cotal couldn't confirm the affected agents. Choose Check again.", { native: { code: "SIGN_OUT_INCOMPLETE", detail: { recovery: "check-again" } } }));
           if (frame.error.code === "USAGE_INVALID" && frame.error.detail?.cause === "CANCELLED")
             return finish(cancelled(req.op === "agent-app-sign-in" ? SIGN_IN_CANCELLED : frame.error.message));
           if (req.op === "agent-app-sign-in" && frame.error.code === "OPERATION_FAILED" && frame.error.detail?.cause === "TIMED_OUT")
@@ -194,9 +212,17 @@ function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, p
 
 type Progress = (line: string, attempt?: string, approval?: AgentAppApproval) => void;
 
-function publicResult(result: ServiceAppResult): AgentAppResult {
-  if ("apps" in result) return { apps: result.apps, management: result.management };
-  return { app: result.app, ...(result.pathAdded ? { pathAdded: result.pathAdded } : {}) };
+/** A service of another version removes by its own list, which may name more than this version says goes. */
+const otherVersion = (target: Target, service: ServiceRoute): boolean => service.protocolVersion !== target.version;
+
+function publicResult(result: ServiceAppResult, other = false): AgentAppResult {
+  const shown = (app: AgentApp): AgentApp => {
+    if (!other) return app;
+    const { remove: _remove, removeAfterUpdate: _afterUpdate, ...kept } = app;
+    return kept;
+  };
+  if ("apps" in result) return { apps: result.apps.map(shown), management: result.management };
+  return { app: shown(result.app), ...(result.pathAdded ? { pathAdded: result.pathAdded } : {}), ...(result.otherCopy ? { otherCopy: true } : {}), ...(result.signOut ? { signOut: result.signOut } : {}) };
 }
 
 function assertGeneration(target: Target, generation: Generation): void {
@@ -239,65 +265,75 @@ async function pickup(target: Target, inventory: Awaited<ReturnType<typeof servi
   return { state: "pending", reason: "unconfirmed" };
 }
 
+/** What this process finds, for a service that can't give the list, and why it can't. */
+const listHere = async (management: AppManagement, serviceOwner?: ServiceOwner, signal?: AbortSignal): Promise<AgentAppResult> =>
+  ({ apps: await unlessStopped(agentApps(), signal), management, ...(serviceOwner ? { serviceOwner } : {}) });
+
 async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "agent-apps" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
   const current = await route(target);
-  if (current.management !== "service") return { apps: await unlessStopped(agentApps(), signal), management: current.management, ...(current.serviceOwner ? { serviceOwner: current.serviceOwner } : {}) };
-  const result = await exchange(target, current, req, progress, signal);
-  if (!req.refresh) return publicResult(result);
-  if (result.serviceRefreshNeeded !== true) return { ...publicResult(result), serviceRefresh: { state: "refreshed" } };
-  // Take the lock only if a verified daemon actually reports a pickup is needed, and never make a check wait for another change.
-  let picked: Pick<AgentAppResult, "serviceRefresh">;
-  try { picked = await withServiceChange(target.paths, () => pickUpApps(target, progress, current.generation, signal), { signal, waitMs: 0 }); }
-  catch (error) {
-    if (isCancelled(error)) throw error;
-    if (error instanceof AppOwnerRefusal && error.serviceOwner) throw error;
-    picked = { serviceRefresh: { state: "pending", reason: "unconfirmed" } };
-  }
-  return { ...publicResult(result), serviceRefresh: picked.serviceRefresh ?? { state: "refreshed" } };
+  if (current.management !== "service") return listHere(current.management, current.serviceOwner, signal);
+  const shown = publicResult(await exchange(target, current, { op: "agent-apps" }, progress, signal), otherVersion(target, current));
+  return req.refresh ? { ...shown, serviceRefresh: await hostsLook(target) } : shown;
 }
 
-/** Let the service find new apps, under the service-change lock. The service has to restart for that, which would end another
- *  app change it runs, so while one runs this only says that the pickup is still to do: the last change to finish does it.
- *  It can be stopped until the restart begins, and never halfway through that. */
-async function pickUpApps(target: Target, progress: Progress, expected?: Generation, signal?: AbortSignal): Promise<Pick<AgentAppResult, "serviceRefresh">> {
-  const inventory = await serviceInventory(target, true, expected, signal);
+/** The first release whose agent hosts read the account's search path themselves, at every start and every look. */
+const HOSTS_LOOK_SINCE = "0.207.0";
+
+/** What a window of an earlier version waits for after an install or its Check again. The service restarted for that, and nothing restarts any
+ *  more: the word is true as long as every agent host that runs finds new apps itself. One from before that can go on with its agents after
+ *  an update. */
+async function hostsLook(target: Target): Promise<NonNullable<AgentAppResult["serviceRefresh"]>> {
+  const status = await queryDaemon({ ...target, timeoutMs: 3000 }).catch(() => undefined);
+  if (!status?.ok) return { state: "pending", reason: "unconfirmed" };
+  const { version, managers } = status.result;
+  // One without a version of its own is started from the service's own files.
+  const look = managers?.every(({ pid, managerVersion = version }) => pid === undefined || (compareVersions(managerVersion, HOSTS_LOOK_SINCE) ?? -1) >= 0);
+  return look ? { state: "refreshed" } : { state: "pending", reason: "unconfirmed" };
+}
+
+/** Restart the service where its own search path lacks a new app. No agent needs that, and only Repair asks for it. */
+export async function pickUpAgentApps(target: Target, progress: Progress): Promise<AgentAppResult> {
+  const current = await route(target);
+  if (current.management !== "service") return listHere(current.management, current.serviceOwner);
+  try {
+    const result = await exchange(target, current, { op: "agent-apps", refresh: true }, progress), shown = publicResult(result, otherVersion(target, current));
+    if (result.serviceRefreshNeeded !== true) return { ...shown, serviceRefresh: { state: "refreshed" } };
+    // Take the lock only if a verified daemon actually reports a pickup is needed, and never wait for another change.
+    let picked: Pick<AgentAppResult, "serviceRefresh">;
+    try { picked = await withServiceChange(target.paths, () => pickUpApps(target, progress, current.generation), { waitMs: 0 }); }
+    catch (error) {
+      if (error instanceof AppOwnerRefusal && error.serviceOwner) throw error;
+      picked = { serviceRefresh: { state: "pending", reason: "unconfirmed" } };
+    }
+    return { ...shown, serviceRefresh: picked.serviceRefresh ?? { state: "refreshed" } };
+  } catch (error) {
+    if (error instanceof AppOwnerRefusal) return listHere(error.management, error.serviceOwner);
+    throw error;
+  }
+}
+
+/** The pickup itself, under the service-change lock. The restart would end another app change that the service runs, so while one runs this
+ *  only says that the pickup is still to do. */
+async function pickUpApps(target: Target, progress: Progress, expected: Generation): Promise<Pick<AgentAppResult, "serviceRefresh">> {
+  const inventory = await serviceInventory(target, true, expected);
   if (inventory.result.serviceRefreshNeeded !== true) return {};
   if (appChangeRunning(target.paths)) return { serviceRefresh: { state: "pending", reason: "apps-changing" } };
-  stopIfCancelled(signal);
   const serviceRefresh = await pickup(target, inventory, progress);
   return serviceRefresh ? { serviceRefresh } : {};
 }
 
-/** Install in this process, whatever state the service is in. Only the pickup afterwards needs the service, and stopping that
- *  leaves the app installed and the pickup still to do. */
+/** Install in this process, whatever state the service is in: agent hosts find the app themselves. Another copy that runs the service is
+ *  named, since its spaces may look elsewhere. */
 async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "agent-app-install" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
-  const result = await changeHere(target, req, progress, signal);
-  try {
-    return { ...result, ...await withServiceChange(target.paths, async () => {
-      const current = await route(target);
-      if (current.management === "local") return {};
-      if (current.management !== "service") throw new AppOwnerRefusal(current.management, current.serviceOwner);
-      current.socket.destroy();
-      return pickUpApps(target, progress, undefined, signal);
-    }, { signal }) };
-  } catch (error) {
-    return { ...result, serviceRefresh: { state: "pending", reason: "unconfirmed" },
-      ...(error instanceof AppOwnerRefusal && error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };
-  }
+  const result = await changeHere(target, req, progress, signal), current = await route(target);
+  if (current.management === "service") current.socket.destroy();
+  else if (current.serviceOwner) return { ...result, serviceOwner: current.serviceOwner };
+  return result;
 }
 
 /** Change one app in this process. */
 async function changeHere(target: Target, req: Exclude<AgentAppRequest, { op: "agent-apps" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
-  return await withAppChange(target.paths, req.name, async () => publicResult(await agentAppRequest(req, "local", progress, {
-    paths: target.paths, signal,
-    runningAgents: async () => {
-      const reply = await queryDaemon({ paths: target.paths, peerUid: target.peerUid, peerPid: target.peerPid, timeoutMs: 20_000 })
-        .catch((error: unknown) => error instanceof EndpointRefusal && error.code === "NOT_RUNNING" ? "stopped" as const : undefined);
-      if (reply === "stopped") return 0;
-      const inventory = reply?.ok ? reply.result.agents : undefined;
-      return inventory ? runningAgentCount(inventory, req.name) : undefined;
-    },
-  })), signal);
+  return await withAppChange(target.paths, req.name, async () => publicResult(await agentAppRequest(req, "local", progress, { paths: target.paths, signal })), signal);
 }
 
 /** `signal` stops the request. The answer is a refusal with native code CANCELLED once its installer or sign-in has ended, the
@@ -306,22 +342,35 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
   if (req.op === "agent-apps") {
     try { return await listApps(target, req, progress, signal); }
     catch (error) {
-      if (error instanceof AppOwnerRefusal) return { apps: await unlessStopped(agentApps(), signal), management: error.management, ...(error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };
+      if (error instanceof AppOwnerRefusal) return listHere(error.management, error.serviceOwner, signal);
       throw error;
     }
   }
   if (req.op === "agent-app-install") return installApp(target, req, progress, signal);
+  // A look at a sign-out changes nothing, so it waits for no change and holds none up.
+  if (req.op === "agent-app-sign-out" && "check" in req) return changeApp(target, req, progress, signal);
+  return withAppRequest(target.paths, req.name, () => changeApp(target, req, progress, signal), signal);
+}
+
+async function changeApp(target: Target, req: Exclude<AgentAppRequest, { op: "agent-apps" | "agent-app-install" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
   const selected = await route(target);
   // A verified service runs the change and takes the app's lock itself. Its request is never sent again after a lost reply.
   // A service that did not take the request changed nothing, and in every other state of the service there is none to ask.
   if (selected.management === "service") {
     try {
+      if (req.op === "agent-app-remove" && otherVersion(target, selected))
+        throw new AppOwnerRefusal((compareVersions(selected.protocolVersion, target.version) ?? 0) < 0 ? "older-service" : "version-conflict");
       if (req.op === "agent-app-update" || req.op === "agent-app-remove") assertGeneration(target, selected.generation);
       else await serviceInventory(target, false, selected.generation, signal);
-      return publicResult(await exchange(target, selected, req, progress, signal));
+      return publicResult(await exchange(target, selected, req, progress, signal), otherVersion(target, selected));
     } catch (error) {
-      if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
+      if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-out" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
     } finally { selected.socket.destroy(); }
+  }
+  // Agents can go on without the service, and only the service can say which ones use the app.
+  if (req.op === "agent-app-sign-out" || req.op === "agent-app-remove") {
+    if (selected.management !== "service" && selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Start the background service so Cotal can check the affected agents.");
   }
   return changeHere(target, req, progress, signal);
 }

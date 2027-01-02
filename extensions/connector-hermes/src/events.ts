@@ -113,6 +113,7 @@ export function startHermesEvents(agent: MeshAgent, config: AgentConfig, journal
       },
     },
   );
+  agent.eventHolder = holder;
   holder.adopt(journal);
   holder.flush(journal);
   return {

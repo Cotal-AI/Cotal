@@ -1141,8 +1141,9 @@ export class ChannelRegistryRemovalFailed extends Error {
   readonly channel: string;
   readonly purged: number;
   constructor(channel: string, purged: number, cause: unknown, readonly labelsCleared?: LabelClearingRan) {
-    super(labelsCleared ? `${LABELS_CLEARED_BEFORE} History: ${purged} retained messages purged. Channel metadata removal was not confirmed.`
-      : `purged ${purged} message(s) from #${channel}, but its registry entry was not removed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    super(labelsCleared ? `${LABELS_CLEARED_BEFORE} History: ${purged} retained messages purged. Channel metadata removal was not confirmed: ${reason}`
+      : `purged ${purged} message(s) from #${channel}, but its registry entry was not removed: ${reason}`, { cause });
     this.channel = channel;
     this.purged = purged;
   }
@@ -1289,7 +1290,8 @@ export async function clearChannel(opts: {
     if (labels === "lost")
       throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, undefined,
         "History and any saved channel metadata were removed. The display labels could not be read because the broker reports lost messages in the label store, and they were not cleared.", undefined, "lost");
-    const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
+    // Without an Auth service, no label edits can be admitted during the purge.
+    const existingOnly = purged === 0 && !removed && (opts.absentFromDiscovery === true || !servicePurge);
     if (checkChat && (labels === "writable" || (labels === "cleared" && !existingOnly && servicePurge))) {
       await confirmChatRoute().catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
     }
@@ -1305,8 +1307,8 @@ export async function clearChannel(opts: {
     if (labels === "absent") return { channel: opts.channel, purged, removed, displayLabels: "not-present" };
     const displayLabels = await (async () => {
       const store = await openDisplayLabelBucket(labelConn, opts.space, false);
-      await clearDisplayLabels(store, opts.space, opts.channel, existingOnly);
-      return existingOnly ? "checked" as const : "cleared" as const;
+      const wrote = await clearDisplayLabels(store, opts.space, opts.channel, existingOnly);
+      return wrote ? "cleared" as const : "checked" as const;
     })().catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
     return { channel: opts.channel, purged, removed, displayLabels };
   } finally {

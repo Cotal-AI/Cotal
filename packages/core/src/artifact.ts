@@ -83,6 +83,9 @@ export interface ArtifactPart {
   digest: string;
   /** Size in bytes. A publisher's claim: never preallocate from it. */
   size: number;
+  /** The share the recipient opens the file with (SPEC §13.23), in a message to one agent or an endpoint's answer to
+   *  its caller. Absent on a channel. */
+  ref?: string;
 }
 
 /**
@@ -100,5 +103,6 @@ export function isArtifactPart(value: unknown): value is ArtifactPart {
     typeof p.name === "string" && p.name.length > 0 &&
     typeof p.mediaType === "string" && p.mediaType.length > 0 &&
     typeof p.digest === "string" && isContractDigest(p.digest) &&
-    typeof p.size === "number" && Number.isSafeInteger(p.size) && p.size >= 0;
+    typeof p.size === "number" && Number.isSafeInteger(p.size) && p.size >= 0 &&
+    (p.ref === undefined || (typeof p.ref === "string" && /^[0-9a-f]{32}$/.test(p.ref)));
 }

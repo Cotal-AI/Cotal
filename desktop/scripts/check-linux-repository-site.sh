@@ -148,7 +148,14 @@ fixture 1.0.0 first "$root/first"
 install_first
 [[ $(installed) == 1.0.0 ]] || no 'control: the first version is not installed'
 
+# What the address serves, as the workflow asks before it signs anything.
+parts=("rpm/$arch")
+[[ $kind == rpm ]] || parts=(apt "${parts[@]}")
+serves() { bash "$scripts/publish-linux-repository.sh" served "$pinned" "${parts[@]}"; }
+
 # The first publication, on a site that holds nothing yet.
+[[ $(serves) == '' ]] || no 'an address with no repository names a version'
+COTAL_LINUX_REPOSITORY_REFRESH=true refused 'serves no repository, but one has been published there' serves
 release 1.0.1
 unsigned_sum=$(sha256sum "$(unsigned 1.0.1)" | cut -d' ' -f1)
 prepare 1.0.1 first-run
@@ -191,6 +198,41 @@ upgrade
 [[ $(installed) == 1.0.2 ]] || no "$kind did not install 1.0.2"
 pass "$kind follows the next release, and the previous index files stay for a computer that is still reading them"
 
+# broken <name>: a copy of the published site in $root/<name>, deployed, for the caller to damage. The published one is put back after.
+broken() { cp -a "$root/next/site" "$root/$1"; deploy "$root/$1"; }
+[[ $(COTAL_LINUX_REPOSITORY_REFRESH=true serves) == 1.0.2 ]] || no 'the address does not name the version it serves'
+broken no-repomd
+rm "$root/no-repomd/rpm/$arch/repodata/repomd.xml"
+refused "has rpm/$arch/repodata/repomd.xml.asc but not the signed index it belongs to" serves
+if [[ $kind == apt ]]; then
+  broken no-inrelease
+  rm "$root/no-inrelease/apt/dists/stable/InRelease"
+  refused 'has apt/dists/stable/Release but not the signed index it belongs to' serves
+  broken no-apt
+  rm -r "$root/no-apt/apt"
+  refused "holds rpm/$arch, and this needs apt rpm/$arch" serves
+  broken no-rpm
+  rm -r "$root/no-rpm/rpm"
+  refused "holds apt, and this needs apt rpm/$arch" serves
+  broken two-versions
+  cp -a "$root/again/site/apt/." "$root/two-versions/apt/"
+  refused 'lists both Cotal 1.0.1 and Cotal 1.0.2' serves
+  # Signed by the pinned key, and naming no package index.
+  broken no-index
+  dists=$root/no-index/apt/dists/stable
+  sed -i '/^ [0-9a-f]* .* main\/binary-/d' "$dists/Release"
+  gpg --batch --yes --local-user "$COTAL_LINUX_REPO_SIGNING_FINGERPRINT" --clearsign --output "$dists/InRelease" "$dists/Release"
+  refused 'The published apt index does not list one Cotal version' serves
+else
+  # This release has no APT part, and deploying it would take away the one that is there.
+  broken with-apt
+  mkdir -p "$root/with-apt/apt/dists/stable"
+  printf 'Origin: Cotal\n' > "$root/with-apt/apt/dists/stable/Release"
+  refused 'has apt/dists/stable/Release but not the signed index it belongs to' serves
+fi
+deploy "$root/next/site"
+pass 'the version served comes from the signed indexes, and a repository that is incomplete, contradicts itself or is gone is refused'
+
 # What a publication refuses, each with nothing added to the release and no site written.
 files() { (cd "$root/releases" && find . -type f -exec sha256sum {} + | sort -k 2); }
 release 1.0.3
@@ -205,7 +247,9 @@ cp "$root/next/site/_redirects" "$root/next/site/404.html" "$root/wrong-site/"
 deploy "$root/wrong-site"
 refused 'does not verify with the pinned key. Nothing was published.' prepare 1.0.3 over-wrong
 deploy "$root/next/site"
-[[ $(files) == "$held" && ! -e $root/refused-site && ! -e $root/over-wrong/site ]] || no 'a refused publication left something behind'
+# An old release signed again now is newer by its date, so its version is what refuses it.
+refused 'The published repository already serves Cotal 1.0.2, which is newer than v1.0.1. Nothing was published.' prepare 1.0.1 over-newer
+[[ $(files) == "$held" && ! -e $root/refused-site && ! -e $root/over-wrong/site && ! -e $root/over-newer/site ]] || no 'a refused publication left something behind'
 printf 'other bytes\n' > "$root/releases/v1.0.3/cotal-1.0.3-1.$arch.signed.rpm"
 refused 'is not signed by the pinned key. Nothing was built.' prepare 1.0.3 over-other
 rm "$root/releases/v1.0.3/cotal-1.0.3-1.$arch.signed.rpm"
@@ -257,11 +301,11 @@ refresh_check() {
   fixture 1.0.2 'other contents' "$root/packages/other-rpm"
   cp "$root/packages/1.0.2"/*.deb "$root/packages/other-rpm/"
   refused 'The published RPM package is not the released one. Nothing was re-signed.' refresh check other-rpm-work other-rpm
-  refused 'The repository serves Cotal 1.0.1, but GitHub Latest is v1.0.2.' serves_previous
+  refused 'The repository serves Cotal 1.0.1, not the released v1.0.2.' serves_previous
   deploy "$root/next/site"
   pass 'a refresh refuses a repository that serves another package than the release, or another version'
 }
 serves_previous() { deploy "$root/again/site"; refresh check previous-work 1.0.2; }
-if [[ $kind == apt ]]; then refresh_check; expected=8; else expected=5; fi
+if [[ $kind == apt ]]; then refresh_check; expected=9; else expected=6; fi
 (( checks == expected )) || no "$checks of $expected checks ran"
 printf 'PASS: %s checks of the published repository with %s\n' "$checks" "$kind"

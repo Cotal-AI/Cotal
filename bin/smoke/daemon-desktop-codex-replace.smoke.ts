@@ -46,7 +46,7 @@ interface Frame {
   result?: { app?: App; apps?: App[] };
   error?: { message?: string; native?: { code: string; detail?: { folder?: string; recovery?: string; output?: string } } };
 }
-interface App { name: string; state: string; version?: string; pendingCodexUpdate?: string }
+interface App { name: string; state: string; version?: string; pendingCodexUpdate?: string; unmanaged?: string; install?: { source: string } }
 
 const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
   const resources = () => JSON.stringify(process.getActiveResourcesInfo());
@@ -127,6 +127,14 @@ proof: try {
   writeFileSync(join(bin, "rg.exe"), "old ripgrep fixture");
   census = await watchCodexProcesses(powershell);
   await verifyInstallerJobCloses(census);
+  // The list of connectors that an older version left offers installers for Hermes and Jcode. This version knows that no space can start them on Windows.
+  const list = join(env.XDG_CONFIG_HOME!, "cotal", "extensions", "extensions.json");
+  mkdirSync(dirname(list), { recursive: true });
+  writeFileSync(list, JSON.stringify({ extensions: ([["hermes", "uv"], ["jcode", "jcode"]] as const).map(([name, program]) => ({ pkg: OFFICIAL_CONNECTORS[name], version: "0.233.0", source: "seeded", commands: [], provides: [{ kind: "connector", name }],
+    connectors: [{ name, requires: [program], eventPlane: true, install: { title: name, maker: name, installers: { win32: { script: "https://example.com/install.ps1", binDir: "%LOCALAPPDATA%\\Probe\\bin" } } } }] })) }));
+  const older = (await request(census, "0: an older version's list of connectors", { inventory: true })).at(-1)?.result?.apps;
+  assert.deepEqual(older?.map(({ name, unmanaged, install }) => [name, unmanaged, install]), [["hermes", "terminal", undefined], ["jcode", "never", undefined]]);
+  rmSync(list);
   const blocked = (await request(census, "1: blocked")).at(-1)!;
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error?.native?.code, "CODEX_REPLACE_REQUIRED", JSON.stringify(blocked));
@@ -184,7 +192,7 @@ proof: try {
     ["unrelated sharing violation", `The process cannot access '${join(standalone, "current")}' because it is being used by another process.`, undefined, /stopped before completing/],
     ["sibling sharing violation", `The process cannot access '${bin}.backup.1' because it is being used by another process.`, undefined, /stopped before completing/],
     ["visible folder sharing violation", "The process cannot access the file because it is being used by another process.", undefined, /Close any running Codex/],
-    ["visible folder is non-empty", `Refusing to replace non-empty directory at ${bin.toUpperCase()} with a junction.`, undefined, /The installer stopped before finishing/],
+    ["visible folder is non-empty", `Refusing to replace non-empty directory at ${bin.toUpperCase()} with a junction.`, "folder", /move them out, then try again/],
   ] as const) {
     const result = (await request(census, label, { replace: true, fault: interruptionPreload("before-swap", "", approvalJournal, line) })).at(-1);
     assert.equal(result?.error?.native?.code, "CODEX_REPLACE_FAILED");

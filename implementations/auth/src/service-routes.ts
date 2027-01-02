@@ -14,10 +14,12 @@ import { parseRemoteEndpointDeregisterRequest } from "@cotal-ai/core";
 import { parseServiceHostRequest } from "./service-host-contract.js";
 import { S2A_INVOCATION_MS } from "./service-host-kernel.js";
 import { openServiceHostEffect } from "./service-host-ops.js";
-import { answerServiceAuthority, serviceAuthorityDenied, serviceAuthorityInfo, serviceHostGranterFor, type ServiceAuthorityCaller } from "./service-endpoint-authority.js";
+import { answerServiceAuthority, answerServiceRequestAdmission, serviceAuthorityDenied, serviceAuthorityInfo, serviceHostGranterFor, type ServiceAuthorityCaller, type ServiceAuthorityDoor } from "./service-endpoint-authority.js";
 import { validateServiceRenewalProof } from "./service-renewal.js";
 import { findInteractiveActor } from "./ledger.js";
+import { IssuanceFenced } from "./release-policy.js";
 import type { HandlerCtx } from "./service.js";
+import { handleCheckedReceiver } from "./checked-endpoint-receiver-route.js";
 
 /** Each chat-session route's CLOSED body: an unknown or missing field refuses before any read. */
 const CHAT_SESSION_FIELDS: Readonly<Record<"open" | "bearer" | "retire", { required: readonly string[]; optional: readonly string[] }>> = {
@@ -83,6 +85,8 @@ export async function handleChatSession(req: IncomingMessage, res: ServerRespons
     }
     return send(res, 200, await ctx.retireChatSession({ owner, actor: b.actor as string, lifecycleUid: b.lifecycleUid as string, holderProof: b.holderProof as string }));
   } catch (e) {
+    if (e instanceof IssuanceFenced) return send(res, 503, { code: "FENCED", outcome: e.outcome ?? "unknown", error: e.message },
+      { "retry-after": String(e.retryAfterSeconds) });
     if (e instanceof EpEnvelopeError) return refuse(REFUSAL_STATUS[e.code] ?? 500, e.message, e.code, e.outcome ?? "unknown");
     // Anything else came from a store, broker or file read partway through: its effect is unknown.
     return refuse(503, e instanceof Error ? e.message : String(e), "unavailable", "unknown");
@@ -114,7 +118,7 @@ async function verifyServiceProof(proof: { kind: "service-renewal" | "service-ac
  *  POST takes `{ idpToken, request }`, where `request` is a host request without its granter. The
  *  fresh IdP proof derives the owner, who needs a current interactive row (the engine checks it);
  *  owner operations and reads run under that owner and the engine scopes them to the owner's own
- *  rows. An operator action (`name-bind`, the restore controls, a non-owner revoke) runs only on the
+ *  rows. An operator action (`name-bind`, `name-claim-scope`, the restore controls, a non-owner revoke) runs only on the
  *  loopback face under the operator exchange capability, with the proved subject as its audit id;
  *  the public face refuses it. The route authenticates the granter and never invents one; the
  *  engine's answer, replay included, is returned as is. */
@@ -195,7 +199,25 @@ export async function handleServiceEndpointAuthority(req: IncomingMessage, res: 
   const peer = policy.peerKey(req);
   const peerThrottled = policy.throttled(ctx, peer);
   let envelope: ReturnType<typeof parseServiceAuthorityEnvelope>;
-  try { envelope = parseServiceAuthorityEnvelope(await readJsonBody(req, SERVICE_AUTHORITY_MAX_BYTES)); }
+  try {
+    const raw = await readJsonBody(req, SERVICE_AUTHORITY_MAX_BYTES);
+    if ((raw as { request?: { operation?: unknown } } | null)?.request?.operation === "checked-receiver") {
+      if (!policy.requireCapability || !door.checkedEndpoint) return send(res, 422, { error: "unsupported" }, noStore);
+      return await handleCheckedReceiver(raw, req, res, door.checkedEndpoint, ctx.issuer, door.space, () => {
+        policy.recordFailure(ctx, peer);
+        return send(res, peerThrottled ? 429 : 403, { error: "checked receiver refused" }, noStore);
+      });
+    }
+    if ((raw as { request?: { operation?: unknown } } | null)?.request?.operation === "admit-request") {
+      if (!policy.requireCapability || !door.admitRequest) return send(res, 422, { error: "unsupported" }, noStore);
+      return await handlePrivateRequestAdmission(raw, res, door, ctx.issuer, noStore, (subject) => {
+        policy.recordFailure(ctx, peer);
+        return peerThrottled ? send(res, 429, { error: "rate-limited" }, noStore)
+          : send(res, 403, { decision: "refused", subject }, noStore);
+      });
+    }
+    envelope = parseServiceAuthorityEnvelope(raw);
+  }
   catch (e) {
     // The parser's bad-request names the caller's own malformed envelope, so it stays a named 400.
     if (e instanceof EpEnvelopeError && e.code === "bad-request") return send(res, 400, { error: e.message });
@@ -221,6 +243,20 @@ export async function handleServiceEndpointAuthority(req: IncomingMessage, res: 
     console.error(`auth-service: service endpoint authority ${request.operation} failed: ${e instanceof Error ? e.message : String(e)}`);
     return send(res, 503, { error: "service endpoint authority did not complete; the request may be bound, so retain its request identity" }, noStore);
   }
+}
+
+async function handlePrivateRequestAdmission(raw: unknown, res: ServerResponse, door: ServiceAuthorityDoor,
+   issuer: UserTokenIssuer, noStore: Record<string, string>, refuseProof: (subject: string) => void): Promise<void> {
+  const { request, proof } = raw as { request?: Record<string, unknown>; proof?: Record<string, unknown> };
+  if (Object.keys(raw as object).sort().join() !== "proof,request" || !request || Object.keys(request).sort().join() !== "operation,subject" ||
+    typeof request.subject !== "string" || request.subject.length > 1024 || !proof || Object.keys(proof).sort().join() !== "kind,token" ||
+    proof.kind !== "service-access" || typeof proof.token !== "string" || !proof.token || proof.token.length > 64 * 1024)
+    return send(res, 400, { error: "invalid admit-request envelope" }, noStore);
+  const token = await validateUserToken(proof.token, { issuer: issuer.issuer, audience: door.space, key: issuer.localKeySet() }).catch(() => undefined);
+  if (!token) return refuseProof(request.subject);
+  const reply = await answerServiceRequestAdmission(door, request.subject, token);
+  if (reply.status === 403) return refuseProof(request.subject);
+  return send(res, reply.status, reply.body, noStore);
 }
 
 /** Same-account human removal. Operator authority exists only on the trusted in-process door. */

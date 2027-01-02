@@ -44,7 +44,9 @@ const AGENT_OWNER_SIDE: Record<string, string> = {
   "() => this.ep,": "credential side: the manager calls hold their own credential",
   "this.ep = new CotalEndpoint({": "lifecycle: the agent creates its endpoint",
   "await checkEventStartup(this.ep, {": "lifecycle: the event plane is checked inside the bind",
-  "this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep });": "lifecycle: the owner is given the endpoint",
+  "this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep,": "lifecycle: the owner is given the endpoint",
+  "const pauseRightsWatch = trackSessionCapabilities(this, this.ep, () => this.managerCalls.clear());": "credential side: track bearer and grant changes for this session",
+  'trackChannelAccess(this, this.ep, signal => this.execBearerCmd([...argv, "--channel-access-material"], signal, 12_000), pauseRightsWatch);': "credential side: renew channel access for this session",
   'this.ep.on("error", (e: Error) => this.handleEndpointError(e));': "edge listener",
   'this.ep.on("warning", (e: Error) => this.handleEndpointWarning(e));': "edge listener",
   'this.ep.on("stored-copies-full", (full: { limit: number }) => { this._storedCopiesFull++; this._storedCopiesLimit = full.limit; });': "edge listener",
@@ -52,7 +54,7 @@ const AGENT_OWNER_SIDE: Record<string, string> = {
   'this.ep.on("connection", (e: { connected: boolean }) => {': "edge listener",
   "return this.ep.presenceWriteFailure();": "lifecycle: connection health",
   "const { owner, actor } = this.ep.principal;": "lifecycle: the local consumer claim",
-  "await this.ep.start();": "lifecycle",
+  "if (!this._connected) await this.ep.start();": "lifecycle",
   "await this.ep.stop();": "lifecycle",
   "const presence = this._transportConnected ? this.ep.presenceWriteFailure() : undefined;": "lifecycle: connection health",
   "const served = await openAgentEndpoint(this.ep, this.agentEndpointOptions());": "principal serve: the agent endpoint",
@@ -60,8 +62,8 @@ const AGENT_OWNER_SIDE: Record<string, string> = {
   "await this.ep.stop({ publishOffline });": "lifecycle: stop even if the ordered shutdown is delayed",
   "await this.ep.reconnect();": "lifecycle",
   "this.ep.retryNow();": "lifecycle",
-  'this.ep.off("connection", onConnection);': "edge listener",
-  'this.ep.on("connection", onConnection);': "edge listener",
+  "retryAfterManagerRecovery(): boolean { return wakesAfterManagerRecovery(this, this.settledTurns.values()) && this.ep.retryAfterManagerRecovery(); }": "lifecycle: dial again at once",
+  'return awaitEdge(this.ep, "connection", (e) => e?.connected ?? this._connected, timeoutMs);': "edge listener",
 };
 
 /** Source with comments removed, so a sentence that mentions a type is not a use of it. */

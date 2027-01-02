@@ -19,7 +19,7 @@ import { validate } from "../grammar.js";
 import { EngineUnavailable, RuntimeFault } from "../errors.js";
 import { Journal, RunClock } from "../journal.js";
 import { KeyScope, programHashOf } from "../keys.js";
-import { bindPins, ENGINE_LANGUAGE_VERSION, resolvePins } from "../pins.js";
+import { bindPins, ENGINE_LANGUAGE_VERSION, resolvePins, type CompiledLanguageVersion } from "../pins.js";
 import type { RunOptions, RunResult } from "../interpret.js";
 import { EngineFault, createEngine, type EngineCtx } from "./ctx.js";
 import { EngineFrame, Signal, withFrame } from "./frame.js";
@@ -73,6 +73,8 @@ export function assertNodeFloor(version: string): void {
 export type ModuleFactory = (ctx: EngineCtx) => () => Promise<unknown>;
 
 export interface EngineRunOptions extends RunOptions {
+  /** The compiled semantics selected by the host; omitted on the default V2 path. */
+  readonly compiledVersion?: CompiledLanguageVersion;
   /**
    * Turn the emitted module string into its factory. See the note above: no default, on purpose.
    * It must return the value of a CLOSED function expression with zero free identifiers.
@@ -111,10 +113,11 @@ export async function runOnEngine(source: string, module: string, options: Engin
     );
   }
 
+  const version = options.compiledVersion ?? ENGINE_LANGUAGE_VERSION;
   const pins =
     options.pins !== undefined
-      ? bindPins(options.pins, options, ENGINE_LANGUAGE_VERSION)
-      : resolvePins(options, options.handler.now(), ENGINE_LANGUAGE_VERSION);
+      ? bindPins(options.pins, options, version)
+      : resolvePins(options, options.handler.now(), version);
 
   // The journal and the run must be the same run: request ids derive from the runId while recorded
   // results come from the journal, so a mismatch submits work under one identity and resolves it
@@ -136,6 +139,7 @@ export async function runOnEngine(source: string, module: string, options: Engin
     ...(options.migration !== undefined ? { migration: options.migration } : {}),
     ...(options.onLog !== undefined ? { onLog: options.onLog } : {}),
     ...(options.shouldStop !== undefined ? { shouldStop: options.shouldStop } : {}),
+    ...(options.beforeEffect !== undefined ? { beforeEffect: options.beforeEffect } : {}),
   });
 
   // The run clock starts at the run's LOGICAL epoch, not at this host's clock: a run resumed on

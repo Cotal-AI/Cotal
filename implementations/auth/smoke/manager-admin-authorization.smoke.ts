@@ -1,11 +1,12 @@
-/** Broker-free host policy checks for the closed remote manager admin authorization relay. */
+/** Broker-free host policy checks for the closed remote manager admin and skills authorization relays. */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { mintLifecycleUid, newIdentity, remoteManagerActors, type RemoteManagerAdminAuthorizationRequest } from "@cotal-ai/core";
+import { epRequestSubject, mintGeneration, mintLifecycleUid, newIdentity, remoteManagerActors, type IssuedCaller, type IssuerSession, type RemoteManagerAdminAuthorizationRequest } from "@cotal-ai/core";
 import { grantActor, revokeActor } from "../src/ledger.js";
 import { authorizeRemoteManagerAdmin, parseRemoteManagerAdminAuthorizationRequest } from "../src/manager-admin-authorization.js";
+import { authorizeRemoteManagerSkills } from "../src/manager-skills-authorization.js";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
 
 const owner = `u_${"a".repeat(26)}`;
@@ -80,6 +81,38 @@ try {
     const drift = { ...r, identities: { ...r.identities, serve: { id: newIdentity().id } } };
     await assert.rejects(authorize(drift), /proof does not match/);
     await assert.rejects(authorize(r, { scope: [] }), /needs manager scope/);
+  });
+  await cell("a skills question of an unproved Manager throws before anything about the caller is read or answered", async () => {
+    const { caller: _caller, ...envelope } = request();
+    const asked = (actor: string, command = "skill-packages") => epRequestSubject("demo", { route: { mode: "inst", instanceId }, endpoint: "manager", command,
+      caller: { owner, actor, uid: callerUid, generation: mintGeneration(Math.floor(Date.now() / 1000) + 300) } as IssuedCaller, nonce: "n".repeat(26) });
+    const looked: string[] = [];
+    const issued = { resolve: async () => { looked.push("issued"); throw new Error("no issuance"); } } as unknown as IssuerSession["store"];
+    const skills = (actor: string, overrides: Record<string, unknown> = {}, scope = ["supervise"]) => authorizeRemoteManagerSkills({
+      request: { ...envelope, kind: "manager-skills-authorization", subject: asked(actor), ...overrides }, space: "demo", managerOwner: owner,
+      managerScope: scope, proofSecret: secret, dir, observeManagerGate: async () => gate, issued, sourceIsLive: async () => true });
+    grantActor(dir, { owner, actor: "skilled", lifecycleUid: callerUid, scope: ["agent-skills"], allowSubscribe: [], allowPublish: [] });
+    for (const actor of ["skilled", "absent"]) {
+      await assert.rejects(skills(actor, {}, []), /needs manager scope/);
+      await assert.rejects(skills(actor, { registrationProof: `sha256:${"f".repeat(64)}` }), /proof does not match/);
+      await assert.rejects(skills(actor, { space: "other" }), /names space other/);
+      await assert.rejects(skills(actor, { serveEpoch: 6 }), /serve epoch 6 is stale/);
+    }
+    assert.deepEqual(looked, []);
+    assert.equal((await skills("absent")).authorized, false);
+    await assert.rejects(skills("skilled"), /no issuance/);
+    assert.deepEqual(looked, ["issued"]);
+    // Each scope answers for its own commands. A caller that passes goes on to the record of issued sign-ins, which this fixture lacks.
+    grantActor(dir, { owner, actor: "changer", lifecycleUid: callerUid, scope: ["agent-apps-manage"], allowSubscribe: [], allowPublish: [] });
+    grantActor(dir, { owner, actor: "signer", lifecycleUid: callerUid, scope: ["agent-apps-account"], allowSubscribe: [], allowPublish: [] });
+    grantActor(dir, { owner, actor: "administrator", lifecycleUid: callerUid, scope: ["admin", "spawn", "run", "agent-apps"], allowSubscribe: [], allowPublish: [] });
+    for (const [actor, command] of [["skilled", "agent-app-manage"], ["changer", "skill-packages"], ["changer", "agent-apps"], ["changer", "ps"],
+      ["administrator", "agent-app-manage"], ["administrator", "agent-app-account"], ["administrator", "skill-packages"],
+      ["changer", "agent-app-account"], ["skilled", "agent-app-account"], ["signer", "agent-app-manage"], ["signer", "skill-packages"], ["signer", "ps"]] as const)
+      assert.equal((await skills(actor, { subject: asked(actor, command) })).authorized, false, `${actor}: ${command}`);
+    await assert.rejects(skills("changer", { subject: asked("changer", "agent-app-manage") }), /no issuance/);
+    await assert.rejects(skills("signer", { subject: asked("signer", "agent-app-account") }), /no issuance/);
+    assert.deepEqual(looked, ["issued", "issued", "issued"]);
   });
   await cell("corrupt and unavailable authoritative ledger state throw", async () => {
     const corrupt = mkdtempSync(join(tmpdir(), "cotal-manager-admin-corrupt-"));

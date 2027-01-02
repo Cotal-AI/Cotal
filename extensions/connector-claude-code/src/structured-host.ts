@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   MeshAgent, briefing, configFromEnv, launchConsent, controlFromEnv, eventPlaneArmed, registerOnceExit, scrubLaunchMaterial, startControlServer,
   type AgentCommand, type AgentTurn, type CommandDispatcher, type McpDispatcher, type NativeDispatcher,
 } from "@cotal-ai/connector-core";
-import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, type StructuredLaunchPlan } from "./structured-launch.js";
+import { recordAnsweredFork } from "./carried.js";
+import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, structuredSystemText, type StructuredLaunchPlan } from "./structured-launch.js";
 import { ClaudeStructuredTransport, StructuredRefused, record, structuredHandshakeRefusal } from "./structured-transport.js";
 import { StructuredEvents } from "./structured-events.js";
 import { structuredExtensions } from "./structured-extensions.js";
@@ -19,6 +20,9 @@ import { StructuredSeat } from "./structured-seat.js";
 import { bindStructuredSessionReads } from "./structured-session-reads.js";
 import { structuredTasks } from "./structured-tasks.js";
 import { runStructuredToolsProxy, startStructuredTools } from "./structured-tools.js";
+import { checkClaudeSleep, quiesceClaudeSession, unquiesceClaudeSession, type ClaudeBackground, type ClaudeHeldSession } from "./session-gate.js";
+import { reopenArgs } from "./session-reopen.js";
+import { claudeProjectStore } from "./saved-session-record.js";
 
 function diagnostic(message: string): void {
   process.stderr.write(`[cotal-claude/structured] ${message}\n`);
@@ -30,6 +34,7 @@ function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, nativ
     native,
     mcp,
     list: () => read().list(),
+    prepare: () => read()?.prepare(),
     dispatch: (command: AgentCommand) => read().dispatch(command),
     turn: (turn: AgentTurn) => read().turn(turn),
     interrupt: (handle) => read().interrupt(handle),
@@ -86,11 +91,13 @@ async function runStructuredHost(): Promise<void> {
   const sessions = await bindStructuredSessionReads(process.cwd(), childEnv,
     join(import.meta.dirname, "structured-session-reader.mjs"), threadId, () => seat?.checkpointInputs()).catch(() => undefined);
   let transport: ClaudeStructuredTransport | undefined;
+  /** The session Claude Code's own last frame of the main conversation named. */
+  let spoken: string | undefined;
   const seatFile = seatMcpFromEnv(process.env);
   const native = structuredNative(async (request) => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
-  }, async () => seat?.options.permissionMode(), sessions, extensions, tasks, seatFile);
+  }, async () => seat?.options.permissionMode(), sessions, extensions, tasks, seatFile, plan.folderSettings);
   const askSeat = async (request: { subtype: string } & Record<string, unknown>): Promise<Record<string, unknown>> => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
@@ -139,15 +146,41 @@ async function runStructuredHost(): Promise<void> {
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   agent.on("error", () => {});
+  const savedConversation = (): ClaudeHeldSession => {
+    const cwd = process.cwd();
+    const store = claudeProjectStore(cwd, childEnv);
+    if (!store) throw new Error("Claude conversation folder could not be verified");
+    const file = lstatSync(join(store.project, `${threadId}.jsonl`), { throwIfNoEntry: false });
+    // Like the terminal connector, report the session without a file before the first turn. A reopened one has had turns.
+    if (!file || (file.isFile() && file.size === 0)) return { id: threadId, unused: plan.sessionId === undefined && !seat?.used };
+    // The Manager checks who else may write the folder and the file before it stops the quiesced seat, and names what it finds.
+    const [, transcript] = reopenArgs({ name: config.name, space: config.space, lifecycleUid: config.lifecycleUid,
+      cwd, reopenSession: threadId, folderWriterGap: () => undefined }, childEnv, true);
+    return { id: threadId, transcript };
+  };
+  const askSleep = <T>(answer: (of: MeshAgent, session: typeof savedConversation, busy: undefined, background: ClaudeBackground) => T): T | { ok: false; reason: string } => {
+    if (process.platform === "win32") return { ok: false, reason: "sleep quiesce is not supported by this connector" };
+    if (stopping || !seat) return { ok: false, reason: "Claude session is not ready" };
+    const busy = seat.sleepRefusal();
+    return busy ? { ok: false, reason: busy } : answer(agent, savedConversation, undefined, tasks.background());
+  };
   try {
-    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId });
+    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId, sessionConfirmed: () => spoken === threadId,
+      onQuiesce: () => askSleep(quiesceClaudeSession),
+      onSleepCheck: () => askSleep(checkClaudeSleep),
+      onUnquiesce: async () => {
+        await unquiesceClaudeSession(agent, () => seat?.resumeAfterQuiesce());
+        return { ok: true };
+      },
+    });
     await once(controlServer, "listening");
     tools = await startStructuredTools(agent, config, dirname(path), plan);
     if (stopping) { tools.close(); return; }
     transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, ...(named ? [] : ["--session-id", threadId]), "--mcp-config", tools.path], childEnv,
-      (frame) => { extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
-    const reply = await transport.initialize(briefing(config, "claude-code"));
+      (frame) => { if (typeof frame.session_id === "string" && frame.parent_tool_use_id == null) spoken = frame.session_id; extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
+    const reply = await transport.initialize(structuredSystemText(plan, briefing(config, "claude-code")));
     checkInitialization(reply, plan);
+    recordAnsweredFork(process.env);
     await waitForCotalTools(transport);
     if (stopping) return;
     if (eventPlaneArmed(config)) events = new StructuredEvents(agent, config, threadId, () => diagnostic("The structured event stream could not publish its next frame."));

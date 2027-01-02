@@ -6,8 +6,9 @@
  * the stream, and it publishes as a message of its own.
  */
 import { randomUUID } from "node:crypto";
-import type { ApiEvent, JcodeClient } from "@1jehuang/jcode-sdk";
+import type { AnyApiEvent, ApiEvent, JcodeClient } from "@1jehuang/jcode-sdk";
 import { DeltaJournal, type DeltaJournalOptions, type StreamDelta } from "@cotal-ai/connector-core";
+import { TURN_FAILED } from "./agui-map.js";
 
 export class JcodeDeltaStream {
   private journal: DeltaJournal | undefined;
@@ -23,9 +24,9 @@ export class JcodeDeltaStream {
     this.threadId = threadId;
   }
 
-  /** Journal the deltas `client` reports for the seat's session. */
+  /** Journal the deltas `client` reports for the seat's session, and each turn it reports as failed. */
   watch(client: JcodeClient, session: () => string | undefined): void {
-    const mine = (event: ApiEvent): boolean => "session_id" in event && event.session_id === session();
+    const mine = (event: AnyApiEvent): boolean => "session_id" in event && event.session_id === session();
     client.on("text_delta", (event: ApiEvent) => {
       if (mine(event) && event.ev === "text_delta") this.delta("text", event.text);
     });
@@ -34,6 +35,9 @@ export class JcodeDeltaStream {
     });
     client.on("token_usage", (event: ApiEvent) => {
       if (mine(event)) this.keys = {};
+    });
+    client.on("turn_stopped", (event: AnyApiEvent) => {
+      if (mine(event) && event.ev === "turn_stopped" && event.reason === "failure") this.journal?.record(TURN_FAILED);
     });
   }
 

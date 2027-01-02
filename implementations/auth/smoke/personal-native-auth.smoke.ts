@@ -3,7 +3,7 @@
  * That authority, the person who decides there, native transcript/lifecycle inputs and the human
  * session are fixtures, not hosted acceptance. */
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
 privateUserHome();
 
@@ -19,7 +19,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     await command.run(parseCommandArgs(command, process.argv.slice(3)));
   }
 } else {
-  const { spawn } = await import("node:child_process");
+  const { execFile, spawn } = await import("node:child_process");
   const { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = await import("node:fs");
   const { createServer } = await import("node:http");
   const { tmpdir } = await import("node:os");
@@ -31,10 +31,11 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   process.env.COTAL_HOME = home;
   const {
     CotalEndpoint, conversationSelection, createSpaceAuth, eventChannel, isReachable, mintCreds, mintLifecycleUid,
-    newIdentity, provisionAgent, serverConfig, setupSpaceStreams,
+    newIdentity, openAclRegistry, principalKey, provisionAgent, provisionAgentDurables, readAcl, serverConfig, setupSpaceStreams, standaloneConnectOpts,
   } = await import("@cotal-ai/core");
-  const { authDir, assertUserAuthInfo, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
-  const { cotalAuthProvider, grantActor, loadCalloutAuth } = await import("@cotal-ai/auth");
+  const { authDir, assertUserAuthInfo, recordMesh, resolveTargetOrThrow, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
+  const { cotalAuthProvider, grantActor, grantManagedActor, loadCalloutAuth } = await import("@cotal-ai/auth");
+  const { connect } = await import("@nats-io/transport-node");
   const { saveIdpSession } = await import("../src/login.js");
   const { createAppHost } = await import("../../../extensions/connector-claude-code/src/app-host.js");
   const { pickFreePort } = await import("./_free-port.js");
@@ -107,12 +108,53 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     await assert.rejects(host.open("local", "personal_a", "native-a"), /no human approval for a new conversation identity, so none was requested/);
     check("a mesh whose authority this machine holds opens no identity and saves no request", readdirSync(join(home, "app-identities")).length === 0);
 
-    // The same mesh signed in through its HTTPS authority, where a person approves each connection.
+    // What a source build of 22 October 2026 saved: an identity signed on this computer, before a person approved each connection.
     const provisioner = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false,
       registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "fixture-provisioner", kind: "endpoint" } });
     endpoints.push(provisioner);
     provisioner.on("error", () => {});
     await provisioner.start();
+    const saved = join(home, "app-identities", createHash("sha256").update(`${space}\0native-a`).digest("hex"));
+    const team = conversationSelection({ channels: [{ channel: "team", access: "read" }] });
+    const reader = await connect({ servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "provisioner"), tls: false }) });
+    try {
+      const acls = await openAclRegistry(reader, space), sentinelCreds = (await loadCalloutAuth(store, space))!.sentinelCreds;
+      const signedHere = async (actor: string) => {
+        const { root: at, server, tlsRequired, userAuth } = await resolveTargetOrThrow({ space }), token = randomBytes(32).toString("base64url");
+        const local = { owner, actor, lifecycleUid: mintLifecycleUid() }, principal = principalKey(owner, actor).key;
+        const grant = (allowSubscribe: string[]) => grantManagedActor(stateDir, { ...local, allowSubscribe, allowPublish: [eventChannel(local)], scope: [],
+          tokenHash: createHash("sha256").update(token).digest("hex"), custody: { kind: "foreground" } });
+        const reads = async () => (await readAcl(acls, principal, local.lifecycleUid))?.record.allowSubscribe;
+        grant(["team"]);
+        await provisionAgentDurables(provisioner, local, { subscribe: [], allowSubscribe: ["team"] });
+        assert.deepEqual(await reads(), ["team"], "the fixture's read record");
+        mkdirSync(saved, { mode: 0o700 });
+        writeFileSync(join(saved, "identity.json"), JSON.stringify({ v: 1, space, root: at, session: "native-a", requestId: randomBytes(24).toString("base64url"), label: actor, token,
+          trust: createHash("sha256").update(JSON.stringify({ space, root: at, server, tlsRequired, userAuth })).digest("hex"),
+          state: "ready", consumer: { pid: process.pid }, selection: team, local: { ...local, sentinelCreds } }), { mode: 0o600 });
+        return { reads, narrow: async () => { grant([]); await provisioner.reissueAcl(principal, local.lifecycleUid, []); } };
+      };
+      const disconnect = () => new Promise<{ ok: boolean; error?: string }>((resolve, reject) => execFile(process.execPath,
+        [...process.execArgv, import.meta.filename, "app-identity", "retire-session", "--session", "native-a"], { cwd: root, env: childEnv },
+        (error, stdout) => { try { resolve(JSON.parse(stdout.trim().split("\n").at(-1)!)); } catch { reject(error ?? new Error(`no answer: ${stdout}`)); } }));
+      const ended = async (actor: string, reads: () => Promise<string[] | undefined>) => {
+        const answer = await disconnect();
+        assert.equal(answer.ok, true, answer.error);
+        return !existsSync(saved) && await cotalAuthProvider.actorScope({ dir: stateDir, owner, actor }) === undefined && !(await reads())?.length;
+      };
+
+      const narrowed = await signedHere("signed_here_a");
+      await narrowed.narrow();
+      const answer = await host.open("local", "signed_here_a", "native-a", team).then(() => "connected", (e: unknown) => (e as Error).message);
+      assert.deepEqual(await narrowed.reads(), [], "connecting an identity signed on this computer gives back a channel taken from it");
+      check("an identity signed on this computer does not connect again, and its read record stays as it was narrowed", /no human approval .* disconnect it to remove/.test(answer));
+      check("disconnecting it ends its grant and its read record and removes what was saved", await ended("signed_here_a", narrowed.reads));
+      const revoked = await signedHere("signed_here_b");
+      assert.equal(await cotalAuthProvider.revokeAgent({ dir: stateDir, owner, actor: "signed_here_b" }), true);
+      check("disconnecting it works to the end also when its grant is already gone", await ended("signed_here_b", revoked.reads));
+    } finally { await reader.close(); }
+
+    // The same mesh signed in through its HTTPS authority, where a person approves each connection.
     authority.addMesh({ space, server: servers, root, owner, selection: true, userAuth: assertUserAuthInfo(prepared.publicAuth),
       sentinelCreds: (await loadCalloutAuth(store, space))!.sentinelCreds, exchange: `http://127.0.0.1:${publicPort}/exchange`,
       local: { stateDir, provisioner, auth, servers } });
@@ -232,7 +274,6 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     if (process.argv.includes("--hermes-connected")) {
       const { connectedHermesHost } = await import("../../../extensions/connector-hermes/src/connected.js");
       const { provisionUserApp } = await import("../../cli/src/lib/app-user-identity.js");
-      const { resolveTargetOrThrow } = await import("@cotal-ai/workspace");
       const { cliVersion } = await import("../../cli/src/lib/version.js");
       const { getCACertificates, setDefaultCACertificates } = await import("node:tls");
       const profile = join(home, "hermes");

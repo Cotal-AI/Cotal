@@ -6,7 +6,7 @@
  * what a delivery daemon reads. The daemon gets one credential from it: the request reader.
  */
 import {
-  accountRevocations, ARTIFACTS_ENDPOINT, createRequestAccount, importRequestAccount, isAccountNkey, mintRequestReaderCreds, newIdentity,
+  accountRevocations, addRequestAccountEndpoint, ARTIFACTS_ENDPOINT, createRequestAccount, importRequestAccount, isAccountNkey, mintRequestReaderCreds, newIdentity,
   type RequestAccountAuth, type RequestReader, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import { BROKER_AUTH_KEY, putSpaceAuth, replaceSpaceAccountAuth, spaceSegment } from "./auth-paths.js";
@@ -26,7 +26,10 @@ export async function readRequestAccount(store: SecretStore, space: string): Pro
   const a = r?.account;
   if (r?.v !== 1 || r.space !== space || !Array.isArray(r.endpoints) || !isAccountNkey(a?.pub ?? "") || !isAccountNkey(a?.signingPub ?? "") || !a?.jwt || !a.seed || !a.signingSeed)
     throw new Error(`${key}: the request account record is not well formed; restore it from a backup, or remove it and start the mesh again`);
-  return { space, endpoints: r.endpoints, account: a };
+  if (r.classCommands !== undefined && (!Array.isArray(r.classCommands) || r.classCommands.some(command =>
+    typeof command?.endpoint !== "string" || typeof command.command !== "string")))
+    throw new Error(`${key}: the request account's class commands are not well formed`);
+  return { space, endpoints: r.endpoints, account: a, ...(r.classCommands ? { classCommands: r.classCommands } : {}) };
 }
 
 export async function saveRequestAccount(store: SecretStore, requests: RequestAccountAuth): Promise<void> {
@@ -35,10 +38,13 @@ export async function saveRequestAccount(store: SecretStore, requests: RequestAc
 
 /** The space's request account, made and saved on first use, and the data account's claim with the imports from
  *  it, which the caller saves. Call it under the space's claim lock. */
-export async function requestAccountFor(store: SecretStore, auth: SpaceAuth): Promise<{ requests: RequestAccountAuth; jwt: string }> {
+export async function requestAccountFor(store: SecretStore, auth: SpaceAuth, endpoint?: string): Promise<{ requests: RequestAccountAuth; jwt: string }> {
   let requests = await readRequestAccount(store, auth.space);
   if (requests === undefined) {
-    requests = await createRequestAccount(auth, auth.space, REQUEST_ENDPOINTS);
+    requests = await createRequestAccount(auth, auth.space, [...new Set([...REQUEST_ENDPOINTS, ...(endpoint ? [endpoint] : [])])]);
+    await saveRequestAccount(store, requests);
+  } else if (endpoint && !requests.endpoints.includes(endpoint)) {
+    requests = await addRequestAccountEndpoint(auth, requests, endpoint);
     await saveRequestAccount(store, requests);
   }
   return { requests, jwt: await importRequestAccount(auth, auth.account.jwt, requests) };

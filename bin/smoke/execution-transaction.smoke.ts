@@ -13,7 +13,7 @@ import { assertExecutionDestination, executionStagingPrefix, journalExecutionTra
 
 if (["linux", "darwin"].includes(process.platform)) {
   process.umask(0o022);
-  const scratch = mkdtempSync(join(tmpdir(), "execution-transaction-"));
+  const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "execution-transaction-")));
   const installed = join(scratch, "prefix/lib/node_modules/cotal-ai"), source = join(scratch, "source/cotal-ai");
   try {
     for (const root of [installed, source]) {

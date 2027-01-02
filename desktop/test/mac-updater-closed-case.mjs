@@ -4,7 +4,7 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 
-// The app's own periods (desktop/src/main.ts: APP_CHECK_RETRY after a check that found no release, and the 60 s
+// The app's own periods (desktop/src/state/updates.ts: CHECK_AGAIN_MS after a check that found no release, and the 60 s
 // poll). No product timer is shortened: every deadline below is these periods plus slack.
 const CHECK_RETRY_MS = 5 * 60_000;
 const POLL_MS = 60_000;
@@ -53,7 +53,7 @@ async function settingsAfterVerdict({ run, app, ax, diagnostic }) {
     await ax('settings');
     await delay(1000);
   } catch (error) { text.window = { error: diagnostic(error) }; }
-  for (const id of ['settings-update-summary', 'settings-last-check', 'settings-message', 'notice']) {
+  for (const id of ['settings-update-summary', 'settings-last-check']) {
     try { text[id] = await ax('text', id); } catch (error) { text[id] = { error: diagnostic(error) }; }
   }
   return text;

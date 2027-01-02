@@ -1,4 +1,5 @@
 import "@cotal-ai/smoke-kit";
+import { checkForUpdate } from "@cotal-ai/workspace";
 import strictAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 const counted = countedAssert(strictAssert);
@@ -45,6 +46,24 @@ try {
    if (valid) { assert.equal(result.latest, "99.0.0"); assert.equal(result.error, undefined); }
    else { assert.equal(result.latest, undefined); assert.equal(result.error, "registry latest unavailable"); }
   }
+  // npm's first start on Windows takes up to 8 seconds, and the answer that comes then still counts.
+  writeFileSync(npm, "#!/bin/sh\nsleep 8\nprintf '\"99.0.0\"\\n'\n"); chmodSync(npm, 0o700);
+  writeFileSync(file, JSON.stringify({ v: 1, attemptedAt: 0 }));
+  await check({ PATH: `${bin}:${process.env.PATH}` });
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).latest, "99.0.0", "an answer after 8 seconds counts");
+  // One that never answers ends before a program that waits for the service gives up.
+  writeFileSync(npm, "#!/bin/sh\nexec sleep 60\n");
+  writeFileSync(file, JSON.stringify({ v: 1, attemptedAt: 0 }));
+  const silent = performance.now(); await check({ PATH: `${bin}:${process.env.PATH}` });
+  assert.ok(performance.now() - silent < 20_000, "a silent npm is ended");
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).error, "registry latest unavailable");
+  // Stopping the service ends its question at once and leaves no failed check behind.
+  process.env.COTAL_HOME = join(root, "home"); delete process.env.COTAL_NO_UPDATE_CHECK;
+  writeFileSync(file, JSON.stringify({ v: 1, attemptedAt: 0 }));
+  const stop = new AbortController(), asked = performance.now(); setTimeout(() => stop.abort(), 1000);
+  const left = await checkForUpdate(args => ({ file: npm, args, cwd: root, env: process.env }), undefined, stop.signal);
+  assert.ok(performance.now() - asked < 5000, "the stop doesn't wait for npm");
+  assert.deepEqual([left, JSON.parse(readFileSync(file, "utf8"))], [{ v: 1, attemptedAt: 0 }, { v: 1, attemptedAt: 0 }]);
  }
  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally { await new Promise<void>(resolve => registry.close(() => resolve())); }

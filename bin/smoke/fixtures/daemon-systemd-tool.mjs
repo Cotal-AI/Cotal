@@ -92,7 +92,7 @@ if (basename(process.argv[1]) === "loginctl") {
     NeedDaemonReload: context.needDaemonReload ?? "no",
     OOMPolicy: context.oomPolicy ?? "stop",
     UnitFileState: context.unitFileState ?? (context.denyLinger ? "disabled" : "enabled"),
-    ActiveState: context.slowRestart === true || (typeof context.activatingUntil === "number" && Date.now() < context.activatingUntil) ? "activating" : "active",
+    ActiveState: context.activeState ?? (context.slowRestart === true || (typeof context.activatingUntil === "number" && Date.now() < context.activatingUntil) ? "activating" : "active"),
     ...(context.mainPid ? { Transient: "no", MainPID: context.mainPid, ControlPID: "0", SubState: "running", InvocationID: "1".repeat(32), WorkingDirectory: context.workingDirectory ?? "", Job: "0" } : {}),
   };
   const requested = requestedProperties;

@@ -68,7 +68,7 @@ try {
   };
   const applyCurrent = async (slugs: string[], rows = slugs.map(slug => row(CURRENT, slug)), revision = 1) => {
     const reconciler = createAccountReconciler(home, services as never, managers as never);
-    await reconciler.apply(account(CURRENT) as never, { v: 1, account: account(CURRENT), spaces: rows } as never, revision, Object.fromEntries(rows.map(item => [item.id, 1]))).catch(() => undefined);
+    await reconciler.apply(account(CURRENT) as never, { v: 1, account: account(CURRENT), spaces: rows } as never, revision, Object.fromEntries(rows.map(item => [item.id, 1]))).then(() => reconciler.settled()).catch(() => undefined);
     return reconciler;
   };
 
@@ -188,7 +188,7 @@ try {
   const before = Object.fromEntries([...negatives, "reverse"].map(slug => [slug, pinned(slug)]));
   await applyCurrent(negatives, undefined, 3);
   const reconciler = createAccountReconciler(home, services as never, managers as never);
-  await reconciler.apply(account(OLD) as never, { v: 1, account: account(OLD), spaces: [row(OLD, "reverse")] } as never, 3, { "stable-reverse": 1 }).catch(() => undefined);
+  await reconciler.apply(account(OLD) as never, { v: 1, account: account(OLD), spaces: [row(OLD, "reverse")] } as never, 3, { "stable-reverse": 1 }).then(() => reconciler.settled()).catch(() => undefined);
   for (const slug of [...negatives, "reverse"]) {
     check(`${slug}: the retained route is left exactly as it was`, JSON.stringify(pinned(slug)) === JSON.stringify(before[slug]), { before: before[slug], after: pinned(slug) });
     // Where the registration and the retained route differ, renewal still refuses another authority.

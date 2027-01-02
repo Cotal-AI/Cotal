@@ -13,7 +13,7 @@ const launch = { id: "a".repeat(26), target: "command" as const, name: "launch" 
 let counter = 0;
 const key = () => `queue-test-${String(++counter).padStart(10, "0")}`;
 
-function fixture(opts: { launch?: boolean; held?: boolean; seqMax?: number; authed?: boolean } = {}) {
+function fixture(opts: { launch?: boolean; held?: boolean; seqMax?: number; authed?: boolean; asleep?: () => boolean } = {}) {
   let blocked = opts.held ?? false;
   let failPublish = false;
   let onPublish: (() => void) | undefined;
@@ -30,7 +30,7 @@ function fixture(opts: { launch?: boolean; held?: boolean; seqMax?: number; auth
     turn: async (turn) => { taken.push(turn.id!); }, unsupported: () => blocked ? "not ready" : undefined,
     running: () => running,
     interrupt: () => new Promise<"idle">((resolve) => { finishStop = () => resolve("idle"); }),
-  }, () => {}, opts.launch ? launch : undefined, store.serves ? store : undefined);
+  }, () => {}, opts.launch ? launch : undefined, store.serves ? store : undefined, opts.asleep);
   return {
     lane, store, taken, ready: (ready: boolean) => { blocked = !ready; },
     run: () => { running = "running"; }, stop: () => { running = undefined; finishStop?.(); },
@@ -195,6 +195,20 @@ assert.equal(SENT_SEQ_RESERVE, 293);
     targets: new Set(["command"]), list: async () => [], dispatch: async () => {}, turn: async () => {},
     interrupt: async () => "idle" as const, running: () => undefined, closer: () => {},
   }, () => {}), TypeError, "a dispatcher with both closer and running makes the lane throw");
+}
+
+{
+  let asleep = false;
+  const { lane } = fixture({ asleep: () => asleep });
+  const first = turn(lane), second = turn(lane), input = { id: second, to: "front", key: key() } as const;
+  asleep = true;
+  assert.throws(() => move(lane, input), (e) => refuses("unavailable")(e) && (e as Error).message === "this agent is about to sleep", "a new move after the agent agreed to sleep is refused");
+  assert.deepEqual(ids(order(lane)), [first, second], "the refused move changed no order, and the queue is still read");
+  asleep = false;
+  const answer = move(lane, input);
+  assert.deepEqual(ids(order(lane)), [second, first], "control: the same key is taken once the agent goes on");
+  asleep = true;
+  assert.deepEqual(move(lane, input), answer, "a repeat of a bound move still gets its first answer");
 }
 
 console.log("queue reads, moves, replays, launch order and sequence reserve passed");

@@ -246,16 +246,7 @@ Manager. A read that ends without the target fails the cell as not reached, and 
 is not sent.
 The pinned 0.164.10 consent chain continues to require the earlier seat to have ended.
 
-A separate dispatch-only workflow, `0.206.0 transition reading`, runs the same cell from source
-0.206.0 to a dispatched candidate twice: once with a sleeping workflow run on the hosted Manager and
-once without. It takes the commit and the Upgrade matrix run that packed its candidate, and checks
-that the downloaded candidate names that commit. Each run records fixed words: how the update was
-admitted, what the background service did to the Manager as read from its own log lines, the
-Manager version and the workflow and seat state before and after. The control passes when the
-Manager moved and the seat answered once. The workflow run is a measurement of what main does and is
-never graded as an update pass. It is not part of the release matrix.
-
-A second dispatch-only workflow, `Agents server canary`, starts one real OpenCode seat on published
+A separate dispatch-only workflow, `Agents server canary`, starts one real OpenCode seat on published
 0.175.3, against a loopback stand-in model, and updates it to the published release by one route
 per job: the update left waiting for the seat, a stop and start of the user service, and an update
 that stops the seat and starts it again. Each job writes one receipt of fixed words and counts: the
@@ -333,7 +324,9 @@ the frozen public target, the cell fails rather than certifying the wrong versio
 Each cell runs in a fresh disposable hosted runner. The release matrix has 56 required product
 cells in two jobs with the same steps. The cells that run on an arm64 Mac form their own job, which
 runs at most four at a time, because hosted arm64 Mac machines are short and the release's own
-Mac jobs need two of them as well. The other 38 cells are admitted concurrently. The summary job
+Mac jobs need two of them as well. The other 38 cells are admitted concurrently. Of each
+arm64 Mac cell only one published release is in line for a machine and one waits behind it. A newer
+release replaces the one behind, and that older run then has no result for the cell. The summary job
 waits for both jobs and requires every cell. GitHub runner availability still controls when a job
 starts. The five native builders off arm64 Mac retain their separate concurrency limit. The arm64 Mac
 builder is a job of its own, because the host sometimes gives it no machine and ends it after about 15

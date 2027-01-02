@@ -36,6 +36,8 @@ and rebuilt. A clean connector stop clears both states locally.
 
 If a binding fails after transport connection, the endpoint closes the partial
 connection. Both states become false before the connector retries.
+In user mode, a retry of the initial bind uses a fresh connection name.
+A manual reconnect that succeeds between two tries of the initial bind completes the start.
 
 `EndpointOptions.beforeBind` is an optional asynchronous admission check. Each bind awaits it before
 presence registration, consumers and readiness. A rejection closes the partial connection.
@@ -44,7 +46,12 @@ presence registration, consumers and readiness. A rejection closes the partial c
 When events are enabled, `MeshAgent.start()` checks the selected root's acknowledged transcript state.
 A zero local frontier with retained events from that principal blocks the event plane. The launch
 refuses only when the space requires events. Where events are optional the seat starts and
-`connectionIssue` keeps the reason, the same outcome as an event plane that stops after startup.
+`connectionIssue` keeps the reason. When the publisher itself fails, `cotal_connection_status` reports
+`eventChannelIssue` with the time of the first failure and the latest reason until it has recovered.
+If the publisher refuses a record or a frozen frame, the reason describes the problem without
+conversation text.
+The field holds only what this connector process has seen: a replaced process starts without it,
+and a structured Claude Code seat does not report it.
 Reuse the previous state root or choose a new principal to publish again. Successful initial
 validation is retained across reconnects; the emitter's existing compare-and-set checks still detect
 concurrent writers.
@@ -123,12 +130,22 @@ An open mesh session recreates its own durable when it rebinds.
 
 ## Reply correlation
 
-A DM's explicit `replyTo` must name a message from that peer that is still waiting for an answer.
+A DM's explicit `replyTo` must name a message from that peer that this session received.
+Several DMs can name the same message, for example a first word, progress and the result.
+The session remembers the last 1,024 messages that wait for no answer: those it already answered, and answers to its own questions.
+Answering one again counts as its latest use.
 The explicit argument takes precedence over a message bound to the current tool call.
 Without an explicit argument, the bound message takes precedence.
 Otherwise the runtime selects the peer's oldest unanswered message without a reply already in flight, only when all of that peer's
 waiting messages belong to one conversation, identified by `contextId`.
 Several waiting conversations cause a refusal that lists the message IDs to choose from.
+A DM with `newConversation: true` answers none of them, and they keep waiting.
+It cannot be combined with `replyTo`, and it also leaves a message bound to the current tool call unanswered.
+
+A peer that reconnects can get a new instance ID and keep its name.
+A DM to a name that several known peers share is refused with their IDs.
+When `replyTo` names a message from a peer with that name, the DM goes to that message's sender.
+With `newConversation: true`, it goes to the peer on the roster.
 
 The reply names its question in `replyTo` and copies the asker's `contextId`.
 A question counts as answered only after publication succeeds.
@@ -221,9 +238,10 @@ A stored sequence proves broker acceptance, without confirming receipt or comple
 `cotal_dm` names the recipient, says other agents can't read the DM, and points what others could use at the task's channel.
 It reads the recipient's roster status immediately before publication.
 It uses that observation for offline and unrostered warnings; the success text does not include the stored sequence or a full roster-status report.
-When that status is `offline`, `cotal_dm`, `cotal send -t`, `cotal chat`, `cotal join`, and the console report that the DM was stored but delivery is not confirmed.
+When that status is `offline`, `cotal_dm`, `cotal_artifact_send` to one agent, `cotal send -t`, `cotal chat`, `cotal join`, and the console report that the DM was stored but delivery is not confirmed.
 Only the original lifecycle can receive the DM, and only if its inbox still exists and the message is still retained.
 A new session with the same name does not inherit that inbox.
+When presence cannot be read, `cotal_dm` still sends to a peer it saw before, and says that delivery is not confirmed.
 
 A one-shot sender such as `cotal send` can send a DM without joining the roster.
 A reply to that authenticated sender is stored under its ID even if no inbox ever reads it.
@@ -243,8 +261,16 @@ The instruction addresses that failure mode but cannot guarantee that a model fo
 
 Peer-controlled content remains message data within the frame.
 The shared formatter indents body continuations and neutralizes attribution fields so that a peer cannot write connector-authored framing.
-A redelivered item includes the broker's delivery count and warns that an earlier delivery may already have run.
+A redelivered item says what is known about an earlier handoff to the model, with the broker's delivery count:
+
+- This session handed it over before: `an earlier handoff in this session was not confirmed`. The work may already have run.
+- The first copy this session received was already a redelivery, as after a restart: `prior model handoff unknown`.
+- It only waited in this session's queue: no note.
+
+For a role request, the first two notes add `This request was handed out before, and part of it may already be done`. An agent of the role had it, this one or another.
+
 The count comes from the broker, not a sender field.
+A peek does not count as such a delivery. The shared formatter says of a message that a `cotal_inbox` peek has shown that the agent has seen it. For a channel post, that holds while the connector keeps the copy the peek showed.
 
 The shared connector marks a newly received durable channel copy historical when its envelope's sender timestamp is more than five minutes old. It keeps that copy pull-only, including mentions, without changing DM or role-request delivery. Live subscription copies and recent durable copies keep their normal wake behavior across short reconnects. An item already buffered in this process keeps its classification across redelivery. A process restart has no earlier classification to retain. Sender clock skew beyond five minutes can affect the comparison.
 
@@ -267,11 +293,14 @@ lookup leaves the notice pending for broker redelivery. Ordinary text messages s
 
 The connector acknowledges a durable message at its integration's handoff boundary.
 For Claude hooks, a clean stdout-write receipt commits the batch. That receipt proves OS acceptance, not that the model read or applied it.
+A role request is different. The receipt gives it to the running turn, and [the end of that turn](claude-connector-reference.mdx#message-delivery) commits it.
 See [Hook acknowledgement](claude-connector-reference.mdx#hook-acknowledgement).
 After each read commit batch, `MeshAgent` emits `read-committed`. Its payload carries the
 wire ids whose acknowledgements committed and, in a separate list, ids confirmed as handed over
 after they left the bounded inbox. It carries no body, sender or minted receive key. A failed
-acknowledgement and an overflow eviction emit nothing. The event is passive: listener failures do
+acknowledgement and an overflow eviction emit nothing. Old posts that `cotal_inbox` cleared with
+`discard: "history"` are in the first list too, so the event does not prove that the session saw a post.
+The event is passive: listener failures do
 not alter the drain or stop another listener. The lists contain no empty or repeated ids, and an id
 in both inputs appears only in `committedIds`. A `handedOverIds` entry is not proof of broker
 acknowledgement and may be redelivered after process replacement.
@@ -428,7 +457,7 @@ A connector opts in with an `mcp` dispatcher on its `commands` option:
 - `apply(request)` carries out one change and returns `{ durable, live, connection? }`, what it proved. `connection` is the server's native state when the harness reports it. The definition arrives as a `Confidential`, which prints as `[redacted]`; call `reveal()` only to hand it to the native writer. Call `request.fence()` immediately before the native write, after your own reads: it reads the consent, the stop and the deadline again, and throws `McpRefused` when one fails. Pass `{ runs: true }` when the write starts a server even though the operation does not. Throw `McpRefused` with a fixed reason when nothing was written. Any other throw settles the change as a final `unknown`.
 
 The runtime checks the consent, the revisions, the cell and the definition before it calls `apply`.
-It locks create and enable unless the connector passes the consent: set `mcpConsent` on `MeshAgent`'s options to `launchConsent(env)` from the launch env of a seat Cotal launched, proven by its own launch material and never a link or a hand configuration, which carries `COTAL_MCP_FROM_CLOUD` as the Manager pinned it from `cotal host mcp allow`. A personal or linked connect passes nothing, which is off. The runtime reads no environment for it, and a persona's `spawn.env` cannot set the variable.
+It locks create and enable unless the connector passes the consent: set `mcpConsent` on `MeshAgent`'s options to `launchConsent(env)` from the launch env of a seat Cotal launched, proven by its own launch material and never a link or a hand configuration, which carries `COTAL_MCP_FROM_CLOUD` as the Manager decided it at launch ([`cotal host mcp`](cli-agents-reference.mdx#host-mcp) lists the cases). A personal or linked connect passes nothing, which is off. The runtime reads no environment for the consent, and a persona's `spawn.env` cannot set the variable. While the consent is on, the runtime reads the files named in `COTAL_MCP_LOOK_AGAIN` again before each create and enable, so a `cotal host mcp deny` counts at once, and so does an account that was not signed in at the launch.
 MCP changes have their own slot and their own 64 records in the runtime. A connector may share one native writer between them and its `native-action` MCP actions, as OpenCode does, so one waits for the other there.
 The 60 seconds count from the first `fence()` that passes. A call past its fence that has not returned after 60 seconds settles as a final `unknown` and locks MCP changes until the runtime restarts. A call that has not reached its fence after 60 seconds, because it is still waiting for the connector's writer, is refused `busy`, not executed, locks nothing and frees the slot at once. Check `request.expired()` first once you hold your writer, and return without any native call when it is true; its later `fence()` refuses too.
 A Claude Code seat Cotal launches keeps saved servers in a file in its private store. Claude Code never reads it: each launch checks the file and every entry again and passes a private copy of what passed with `--mcp-config`. Other processes of the computer account can change the file, so a file or folder that fails its checks gives no copy and is never repaired.

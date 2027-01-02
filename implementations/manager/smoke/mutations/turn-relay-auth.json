@@ -19,8 +19,8 @@
     {
       "name": "the hold is minted over the goal-writer connection again",
       "file": "implementations/manager/src/turn-relay.ts",
-      "find": "      await mintCheckpoint(gw.ctx.kv, jetstream(serve.nc), this.deps.space, {",
-      "replace": "      await mintCheckpoint(gw.ctx.kv, gw.ctx.js, this.deps.space, {",
+      "find": "mintCheckpoint(gw.ctx.kv, jetstream(serveNc), this.deps.space, hold)",
+      "replace": "mintCheckpoint(gw.ctx.kv, gw.ctx.js, this.deps.space, hold)",
       "expectRed": "the run instrument's turn is ACCEPTED (the request row is granted; the hold's schedule published)",
       "cell": "the run instrument's turn is ACCEPTED (the request row is granted; the hold's schedule published)",
       "note": "The goal-writer profile holds no `ept` row; the `.schedule` publish is broker-denied and the accept unwinds with a failed terminal."

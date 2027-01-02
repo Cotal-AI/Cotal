@@ -1,0 +1,2 @@
+# Clearing the old channel posts a session has waiting without showing them, and what has to stay. No broker.
+smoke:inbox-discard

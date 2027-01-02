@@ -32,7 +32,6 @@ import {
   type RunHost,
   type RunHostDrive,
   type RunHostDriveRequest,
-  type RunHostOutcome,
   type RunHostPlanes,
   type RunHostAnswerRequest,
   type RunHostLocateRequest,
@@ -48,8 +47,9 @@ import {
   type RunValidation,
   EpEnvelopeError,
 } from "@cotal-ai/core";
-import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, journalEntryKeyString, outline, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
-import { startRun, driveRun, PauseToken, type DriveOutcome } from "./run-driver.js";
+import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, MANAGED_PARTICIPATION_VERSION, RootCancellation, journalEntryKeyString, outline, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
+import { outlastOutages } from "@cotal-ai/core";
+import { startRun, driveRun, PauseToken, type DriveOutcome, type DriveRequest } from "./run-driver.js";
 import { createRunEffectHost } from "./run-effect-host.js";
 import { createRunScopeAuthority } from "./run-scope-authority.js";
 import { createRunRecordHost, runRecordView } from "./run-record-host.js";
@@ -67,7 +67,7 @@ function outcomeOf(out: DriveOutcome): Awaited<RunHostDrive["done"]> {
     ...(out.brokerInterrupted ? { brokerInterrupted: true } : {}) };
 }
 
-function failureOf(e: unknown): RunHostOutcome {
+function failureOf(e: unknown): Awaited<RunHostDrive["done"]> {
   const err = e as { name?: unknown; message?: unknown; code?: unknown };
   return {
     status: "failed",
@@ -264,6 +264,39 @@ export async function journalRows(
   });
 }
 
+/** Scan the validated syntax, including callbacks and helpers that may run later. */
+function mayUseParticipant(source: string, file?: string): boolean {
+  const { ast } = validate(source, file);
+  const pending: unknown[] = [ast];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node === null || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      for (const child of node) pending.push(child);
+      continue;
+    }
+    const fields = node as Record<string, unknown>;
+    if (fields.type === "CallExpression") {
+      const callee = fields.callee as Record<string, unknown> | undefined;
+      if (callee?.type === "Identifier" && callee.name === "participant") return true;
+      if (callee === undefined || typeof callee.type !== "string") return true;
+    }
+    // A reference used as a value is not a direct primitive call. Keep the fence for such
+    // ambiguous use rather than relying on how today's engine evaluates the reference.
+    if (fields.type === "Identifier" && fields.name === "participant") return true;
+    if (fields.type === "MemberExpression" && fields.computed !== true) {
+      pending.push(fields.object);
+      continue;
+    }
+    if (fields.type === "Property" && fields.computed !== true) {
+      pending.push(fields.value);
+      continue;
+    }
+    for (const child of Object.values(fields)) pending.push(child);
+  }
+  return false;
+}
+
 export const cotalLangRunHost: RunHost = {
   kind: RUN_HOST_KIND,
   name: COTAL_LANG_RUN_HOST,
@@ -348,7 +381,8 @@ export const cotalLangRunHost: RunHost = {
     const cancellationObserved = () => req.cancellationObserved?.() ?? cancellation.reason;
     if (mediator === undefined || mediator.nc === planes.nc || mediator.space !== planes.space)
       throw new Error("a hosted run requires a separate trusted mediator connection in the same space");
-    const authority = createRunScopeAuthority(mediator, req.runId, req.lease);
+    outlastOutages(mediator.nc, undefined, () => console.error(`run ${req.runId}: the broker is out of reach; the run waits for it and then goes on`));
+    const authority = createRunScopeAuthority(mediator, req.runId, req.lease, req.restorationCloseSignal);
     // The admission the HOST loaded is pinned to this drive's coordinates; every channel effect
     // then re-reads it leader-served over the mediator (SPEC 14.8), so a revocation marker lands
     // within one effect and a store that cannot be read refuses rather than proceeding.
@@ -356,13 +390,19 @@ export const cotalLangRunHost: RunHost = {
     if (admitted.space !== planes.space || admitted.endpoint !== req.endpoint || admitted.runId !== req.runId)
       throw new Error(`run ${req.runId}: the admission handed to the drive names ${admitted.space}/${admitted.endpoint}/${admitted.runId}; refused (SPEC 14.8)`);
     const admission = () => readRunAdmission(mediator.jsm, planes.space, req.endpoint, req.runId);
+    const managedParticipant = admitted.provenance.kind === "issued" && admitted.instanceId === req.instanceId
+      ? req.managedParticipant : undefined;
+    const freshLanguageVersion = req.mode === "new" && managedParticipant?.admitted && mayUseParticipant(req.source, req.file)
+      ? MANAGED_PARTICIPATION_VERSION : undefined;
+    let version: string | undefined;
     const handler = createRunEffectHost(mediator, {
       space: planes.space, endpoint: req.endpoint, runId: req.runId,
       caller: runDriverCaller(req.runId, admitted.caller.owner), instanceId: req.instanceId, epoch: req.epoch,
       holder: req.holder, defaultCheckpointTimeout: req.defaultCheckpointTimeout,
-    }, authority, admission, cancellationObserved, pause);
+    }, authority, admission, cancellationObserved, pause, req.mode === "existing",
+    () => version === MANAGED_PARTICIPATION_VERSION ? managedParticipant : undefined);
     const records = createRunRecordHost(mediator, req.endpoint, req.runId);
-    const driveReq = {
+    const driveReq: DriveRequest = {
       space: planes.space,
       endpoint: req.endpoint,
       runId: req.runId,
@@ -371,9 +411,13 @@ export const cotalLangRunHost: RunHost = {
       statusConnection: planes.nc,
       lease: req.lease,
       handler,
+      ...(freshLanguageVersion !== undefined ? { freshLanguageVersion } : {}),
+      onLanguageVersion: (selected: string) => { version = selected; },
       pause,
       cancellation,
       cancellationObserved,
+      ...(req.onJournalActivated !== undefined ? { onJournalActivated: req.onJournalActivated } : {}),
+      ...(req.restorationCloseSignal !== undefined ? { diagnosticCloseSignal: req.restorationCloseSignal } : {}),
       ...(req.file !== undefined ? { file: req.file } : {}),
       ...(req.resultBytes !== undefined ? { resultBytes: req.resultBytes } : {}),
       ...(req.onLog !== undefined ? { onLog: (line: { readonly scope: string; readonly values: readonly unknown[] }) => req.onLog!(logLineText(line)) } : {}),
@@ -390,7 +434,7 @@ export const cotalLangRunHost: RunHost = {
       },
       releaseForHandover: (reason: string, attemptId: string) => {
         if (!handler.releaseForHandover(reason, attemptId)) return false;
-        pause.pause(reason);
+        pause.handOver(reason);
         return true;
       },
       handoverArmedAttempt: () => handler.handoverArmedAttempt(),

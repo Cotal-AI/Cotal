@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 67 through a real broker, the shipped auth service, the delivery daemon and two
+// The Manager contract through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -23,9 +23,10 @@ import * as auth from "../../auth/dist/index.js";
 //    the value it names.
 const assert: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
 const { createServer } = await import("node:http");
+const { createServer: createControlServer } = await import("node:net");
 const { createRequire } = await import("node:module");
 const { createHash } = await import("node:crypto");
-const { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, chmodSync, symlinkSync } = await import("node:fs");
+const { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, chmodSync, symlinkSync } = await import("node:fs");
 const { join, resolve } = await import("node:path");
 const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL("../../auth/package.json", import.meta.url))("jose") as any;
 const { mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, permissionsFor } = core;
@@ -34,6 +35,11 @@ const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject 
 const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
 const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
 const { nativeRemoteManager } = await import("./_native-remote-manager.js");
+const { controlEndpoint } = await import("@cotal-ai/connector-core");
+const { serverExchange } = await import("@cotal-ai/core/control-exchange");
+const { resumeAgentSchema } = await import("@cotal-ai/workspace");
+const { savedChatAtStop } = await import("../src/control-session.js");
+const { readSeatRecord } = await import("../src/resume.js");
 const { claudeSavedSessionFixture } = await import("./_claude-saved-session-fixture.js");
 const { hermesSavedSessionFixture } = await import("./_hermes-saved-session-fixture.js");
 const { piSavedSessionFixture } = await import("./_pi-saved-session-fixture.js");
@@ -65,6 +71,10 @@ writeFileSync(join(a.stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${ori
 const root = join(fx.dir, "participant"), controlRoot = join(fx.dir, "control"), otherRoot = join(fx.dir, "other-participant");
 const project = join(fx.dir, "project"), elsewhere = join(fx.dir, "elsewhere"), store = join(fx.dir, "native-store");
 for (const dir of [join(root, ".cotal", "agents"), controlRoot, join(otherRoot, ".cotal", "agents"), project, elsewhere, store]) mkdirSync(dir, { recursive: true });
+const openToAll = join(fx.dir, "open-to-all");
+mkdirSync(openToAll);
+chmodSync(openToAll, 0o777);
+chmodSync(project, 0o755);
 const cwd = realpathSync(project);
 const claudeFork = "claude_fork", claudeFresh = "claude_fresh";
 const hermesFork = "hermes_saved_fork";
@@ -72,6 +82,7 @@ const piFork = "pi_saved_fork";
 writeFileSync(join(root, ".cotal", "agents", "forker.md"), "---\nname: forker\nagent: sessions-probe\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "capturer.md"), "---\nname: capturer\nagent: sessions-approved\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "plainer.md"), "---\nname: plainer\nagent: sessions-plain\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+writeFileSync(join(root, ".cotal", "agents", "saved_stop.md"), "---\nname: saved_stop\nagent: claude\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 
 // ---- the fixture harness: a store of saved sessions, and a launch that records what it was given --
 type Saved = { id: string; title: string; updatedAt: string; cwd: string; revision: string };
@@ -102,6 +113,9 @@ const childLaunch = (o: import("@cotal-ai/core").LaunchOpts) => ({ command: proc
   COTAL_OWNER: o.userAuth!.owner, COTAL_ACTOR: o.userAuth!.actor, COTAL_SENTINEL_CREDS: o.userAuth!.sentinelCredsPath,
   COTAL_BEARER_CMD: JSON.stringify(o.userAuth!.bearerCmd), COTAL_NATIVE_SINK: sink, COTAL_NATIVE_READY: ready,
 } });
+const stoppedSession = "fixture-stopped-chat";
+const stoppedStore = createHash("sha256").update(store).digest("hex");
+writeFileSync(transcript(stoppedSession), '{"type":"user","text":"Keep this chat after Stop"}\n');
 const retainedRef = "fixture-retained-fork";
 const probe: import("@cotal-ai/core").Connector = {
   kind: "connector", name: "sessions-probe", requires: ["node"], supportsResume: true,
@@ -133,11 +147,14 @@ const plain: import("@cotal-ai/core").Connector = { kind: "connector", name: "se
 const savedListing = (dir: string) => ({ supported: true as const, store: storeId, sessions: saved.filter((s) => s.cwd === dir).map(({ id, title, updatedAt, revision }) => ({ id, title, updatedAt, revision, state: "saved" as const })) });
 // It cannot read its store at launch, so the Manager hands it the captured bytes.
 let captureFailure = false;
-const captures: { id: string; store: string; revision: string; cwd: string }[] = [];
+const captures: { id: string; store: string; revision: string; cwd: string; folderRule: (string | undefined)[] }[] = [];
 const approvedLaunches: { resume?: string; snapshot?: string; store?: string; fromHandle?: true }[] = [];
 const approvedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-approved", requires: ["node"], supportsSnapshotFork: true,
-  sessions: { list: async ({ cwd: dir }) => savedListing(dir), capture: async ({ id, store, revision, cwd: dir }) => {
-    captures.push({ id, store, revision, cwd: dir });
+  sessions: { list: async ({ cwd: dir }) => savedListing(dir), capture: async ({ id, store, revision, cwd: dir, folderWriterGap }) => {
+    captures.push({ id, store, revision, cwd: dir, folderRule: [project, openToAll].map((folder) => {
+      const fd = openSync(folder, "r");
+      try { return folderWriterGap?.(fd); } finally { closeSync(fd); }
+    }) });
     if (captureFailure) throw new Error("fixture capture refusal");
     return new TextEncoder().encode(`snapshot of ${id} at ${revision}`);
   } },
@@ -149,11 +166,11 @@ const closedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name
   sessions: { list: async ({ cwd: dir }) => savedListing(dir) }, buildLaunch: (o) => childLaunch(o) };
 const namedSource: import("@cotal-ai/core").Connector = {
   ...approvedOnly, name: "sessions-named", supportsResume: true,
-  sessions: { ...approvedOnly.sessions!, async captureResume({ id, cwd: dir }) {
+  sessions: { ...approvedOnly.sessions!, async captureResume({ id, cwd: dir, folderWriterGap }) {
     const listing = savedListing(dir);
     const row = listing.sessions.find(s => s.id === id);
     if (!row) throw new Error("missing fixture source in private store");
-    const snapshot = await approvedOnly.sessions!.capture!({ id, cwd: dir, store: listing.store, revision: row.revision });
+    const snapshot = await approvedOnly.sessions!.capture!({ id, cwd: dir, folderWriterGap, store: listing.store, revision: row.revision });
     return { cwd: dir, store: listing.store, revision: row.revision, snapshot };
   } },
 };
@@ -235,6 +252,18 @@ try {
     ["an admin view", commands("manager-caller", ["spawn", "admin"])],
     ["a standing spawn-capable agent credential", commands("agent", ["spawn", "run", "admin"])],
   ] as const) cell(`mint: ${label} holds no harness-sessions row`, sessionRows(rows as string[]).length === 0, sessionRows(rows as string[]));
+  const stopRows = (rows: string[]) => rows.filter((row) => row.includes(".stop-keep-chat."));
+  const adminStops = stopRows(commands("manager-caller", ["admin"], "managed-agent"));
+  cell("mint: only interactive views get owner-mode Stop; admin gets any-mode Stop",
+    stopRows(commands("manager-caller", [], "interactive")).some(row => row.includes(`.inst.manager.${iid}.stop-keep-chat.owner.${owner}.`)) &&
+    stopRows(commands("manager-caller", ["spawn"], "managed-agent")).length === 0 &&
+    adminStops.length === 1 && adminStops[0]!.includes(".stop-keep-chat.any."));
+  const nameRows = (rows: string[]) => rows.filter((row) => row.includes(".agent-session."));
+  const ownNames = nameRows(commands("manager-caller", [], "interactive")), adminNames = nameRows(commands("manager-caller", ["admin"], "managed-agent"));
+  cell("mint: a person's own sign-in reads the sessions of their agents, admin reads any, and an agent reads none",
+    ownNames.length === 1 && ownNames[0]!.includes(`.inst.manager.${iid}.agent-session.owner.${owner}.`) &&
+    adminNames.length === 1 && adminNames[0]!.includes(".agent-session.any.") &&
+    nameRows([...commands("manager-caller", ["spawn", "run"], "managed-agent"), ...commands("agent", ["spawn", "run"])]).length === 0, { ownNames, adminNames });
 
   // ---- the wire ------------------------------------------------------------------------------------
   const exchange = async (idpToken: string, actor: string, instanceId: string) => {
@@ -261,8 +290,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 67 under manager.sessions.read",
-    managerClusterDocument().revision === 67 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 83 under manager.sessions.read",
+    managerClusterDocument().revision === 83 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
   const beforeLive = lists;
@@ -400,6 +429,217 @@ try {
     await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor, lifecycleUid: seat.data.lifecycleUid } }).catch(() => undefined);
     await until(async () => (await call(launcher, "inspect", { name: actor })).kind !== "answered");
   };
+
+  const foreignAdmin = { owner: otherOwner, actor: "launcher", uid: mintLifecycleUid() };
+  const spawnStopSeat = async (actor: string) => {
+    const spawned = await call(launcher, "spawn", { name: "saved_stop", identity: actor, agent: "claude", runtime: "pty", cwd, events: false }, 30000);
+    assert.ok(spawned.kind === "answered", JSON.stringify(spawned));
+    const goalId = spawned.data.goalId;
+    assert.ok(typeof goalId === "string" && goalId, "the fixture launch needs a spawn goal");
+    const uid = spawned.data.uid;
+    assert.ok(typeof uid === "string" && uid, "the spawn acceptance must name its lifecycle");
+    // The spawn reply accepts the launch; only its terminal follows session proof and seat recording.
+    const completed = await until(async () => {
+      const read = await call(launcher, "goal-result", { goalId });
+      assert.equal(read.kind, "answered", JSON.stringify(read));
+      if (read.kind !== "answered" || read.data.result === undefined) return false;
+      assert.equal(read.data.result.state, "succeeded", JSON.stringify(read.data.result));
+      assert.equal(read.data.result.data?.lifecycleUid, uid);
+      return true;
+    });
+    assert.ok(completed, "the exact fixture spawn did not reach its succeeded terminal");
+    const live = participant!.manager["agents"].get(actor);
+    assert.ok(live?.lifecycleUid === uid && live.agent === "claude" && live.handle.kind === "pty" && live.control && !live.seatHome && !live.handedOff && !live.delegated,
+      "the exact lifecycle is an eligible local Claude seat");
+    const chat = await savedChatAtStop(live.control, live.launch.cwd);
+    assert.deepEqual(chat, { sessionId: stoppedSession, store: stoppedStore }, "the seat answers the exact saved-chat control query");
+    const entry = participant!.manager["resumeEntryOf"](live, undefined, stoppedSession);
+    delete entry.launch.sessionId;
+    delete entry.launch.sessionStatePath;
+    const checked = resumeAgentSchema.safeParse(entry);
+    assert.ok(checked.success, checked.success ? "" : checked.error.issues.map(issue => issue.path.join(".")).join(", "));
+    return { owner, actor, lifecycleUid: live.lifecycleUid };
+  };
+  const remote = participant.remote;
+  const authorizeAdmin = remote.authorizeAdmin;
+  // Use the scripted PTY even when the optional native Claude checks are enabled later in this suite.
+  const nativeConnector = nativeClaude ? registry.resolve<import("@cotal-ai/core").Connector>("connector", "claude") : undefined;
+  const controlArtifacts: string[] = [];
+  const stopControl = controlEndpoint(a.space, "saved-stop-fixture", controlArtifacts);
+  const stopConnector: import("@cotal-ai/core").Connector = {
+    kind: "connector", name: "claude", requires: ["node"], supportsResume: true,
+    supportsSleep: true, supportsSessionContinuation: true, supportsSessionReopen: true,
+    sessions: { list: async ({ cwd: dir }) => ({
+      supported: true, store: stoppedStore,
+      sessions: dir === cwd && existsSync(transcript(stoppedSession)) ? [{
+        id: stoppedSession, title: "Keep this chat after Stop", state: "saved",
+        revision: sha(transcript(stoppedSession)),
+      }] : [],
+    }),
+      stoppedRevision: async ({ cwd: dir, id, store: selected }) =>
+        dir === cwd && id === stoppedSession && selected === stoppedStore ? sha(transcript(id)) : undefined },
+    buildLaunch: o => {
+      if (o.validateOnly) return { command: process.execPath, args: [] };
+      assert.ok(o.lifecycleUid);
+      const sessionId = o.reopenSession ?? o.continueSession ?? stoppedSession;
+      assert.equal(sessionId, stoppedSession);
+      assert.ok(existsSync(transcript(sessionId)));
+      const sessionStatePath = join(root, `${o.lifecycleUid}.session.json`);
+      writeFileSync(sessionStatePath, JSON.stringify({ version: 1, sessionId, status: "running" }), { mode: 0o600 });
+      return { ...childLaunch(o), control: stopControl, sessionStatePath };
+    },
+  };
+  if (nativeConnector) registry.unregister("connector", "claude");
+  registry.register(stopConnector);
+  // Give this caller the cross-owner operator decision while the real Manager still gates the verb and lifecycle.
+  remote.authorizeAdmin = async (caller) => caller.owner === foreignAdmin.owner && caller.actor === foreignAdmin.actor &&
+    caller.lifecycleUid === foreignAdmin.uid || await authorizeAdmin(caller);
+  const stopServer = createControlServer(socket => {
+    socket.on("error", () => {});
+    serverExchange(socket, stopControl, ({ request, seal }) => {
+      const { op, directory } = JSON.parse(request);
+      const reply = op === "saved-chat" && directory === cwd ? { ok: true, sessionId: stoppedSession, store: stoppedStore }
+        : op === "session" ? { ok: true, sessionId: stoppedSession, confirmed: true } : { ok: false };
+      socket.end(seal(JSON.stringify(reply)).line);
+    });
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      stopServer.once("error", reject);
+      stopServer.listen(stopControl.path, () => {
+        stopServer.off("error", reject);
+        resolve();
+      });
+    });
+    const ownerSeat = await spawnStopSeat("owner_stop_control");
+    const ownerTarget = { mode: "owner", ...ownerSeat } as const;
+    const olderSurface = { ...launcher.service, commands: new Map(launcher.service.commands) };
+    assert.ok(olderSurface.commands.delete("stop-keep-chat"));
+    assert.ok(olderSurface.commands.has("sleep") && olderSurface.commands.has("despawn"));
+    const { nc: ownerConnection } = launcher;
+    const publish = ownerConnection.publish;
+    const published: string[] = [];
+    ownerConnection.publish = (subject, data, options) => {
+      published.push(subject);
+      return publish.call(ownerConnection, subject, data, options);
+    };
+    const unsupported = await invokeCommand(ownerConnection, a.space, olderSurface, "stop-keep-chat", {}, { deadlineMs: 30000, target: ownerTarget })
+      .then(() => false, (error: unknown) => error instanceof core.EpEnvelopeError && error.code === "not-found" && error.outcome === "not-executed")
+      .finally(() => { ownerConnection.publish = publish; });
+    const untouched = participant.manager["agents"].get(ownerSeat.actor);
+    cell("an older Manager surface refuses explicit Stop without substituting sleep or despawn", unsupported && published.length === 0 &&
+      !!untouched && untouched.lifecycleUid === ownerSeat.lifecycleUid && untouched.handle.status() === "running" &&
+      readSeatRecord(root, a.space, ownerSeat.actor)?.state !== "ended", { unsupported, published: published.length });
+
+    // ---- the session an agent holds, for whoever may stop it -------------------------------------------
+    type Reader = Pick<Awaited<ReturnType<typeof open>>, "nc" | "service">;
+    const sessionOf = async (c: Reader, target: { mode: "owner" | "any"; owner: string; actor: string; lifecycleUid: string }): Promise<{ id?: string; refused?: string }> => {
+      try {
+        const { reply } = await invokeCommand(c.nc, a.space, c.service, "agent-session", {}, { deadlineMs: 15000, target });
+        return reply.ok ? { id: (reply.data as { sessionId?: string }).sessionId } : { refused: String(reply.error?.code) };
+      } catch (error) { return { refused: /REFUSED BY THE BROKER/.test((error as Error).message) ? "broker" : (error as Error).message }; }
+    };
+    const ownName = await sessionOf(launcher, ownerTarget);
+    cell("the owner's sign-in reads the session of their agent", ownName.id === stoppedSession, ownName);
+    const row = await call(launcher, "inspect", { name: ownerSeat.actor }), listing = await call(launcher, "ps");
+    cell("ps and inspect of that agent hold no session", row.kind === "answered" && listing.kind === "answered" &&
+      JSON.stringify(listing.data).includes(ownerSeat.lifecycleUid) && !JSON.stringify([row.data, listing.data]).includes(stoppedSession));
+    const member = await sessionOf(otherLauncher, ownerTarget);
+    cell("another member's sign-in can't ask for it", member.refused === "broker", member);
+    const olderName = { ...launcher.service, commands: new Map(launcher.service.commands) };
+    olderName.commands.delete("agent-session");
+    const older = await sessionOf({ nc: launcher.nc, service: olderName }, ownerTarget);
+    cell("an older Manager surface has no such read", older.id === undefined && older.refused !== undefined && older.refused !== "broker", older);
+
+    const sessions = participant.manager["seatLaunch"].harnessSessions;
+    const clock = sessions["host"];
+    const realNow = clock.now;
+    let now = Date.now();
+    clock.now = () => now;
+    try {
+      const ownStop = await invokeCommand(launcher.nc, a.space, launcher.service, "stop-keep-chat", {}, { deadlineMs: 30000, target: ownerTarget });
+      const offer = ownStop.reply.ok ? (ownStop.reply.data as { stopped?: boolean; savedChat?: { handle: string } }) : undefined;
+      cell("the owner can Stop an eligible seat and receive a saved-chat offer", offer?.stopped === true &&
+        /^ncs1_[A-Za-z0-9_-]+$/.test(offer.savedChat?.handle ?? ""), ownStop.reply);
+      const handle = offer?.savedChat?.handle;
+      assert.ok(handle, "the expiry check requires a Stop-issued handle");
+      const resume = { caller: launcher.issued, connector: stopConnector, cwd, requestId: "same-stop-resume" };
+      now += 119_999;
+      const valid = await sessions.resolve(handle, resume);
+      now++;
+      const expired = await sessions.resolve(handle, resume);
+      cell("a Stop-issued handle expires at 120 seconds even for its bound request", "sessionId" in valid &&
+        valid.sessionId === stoppedSession && "refusal" in expired && /expired/.test(expired.refusal));
+    } finally { clock.now = realNow; }
+
+    if (process.platform === "linux") {
+      const { lockExclusiveNb, readRunEnding } = await import("@cotal-ai/seat");
+      const { matchingSeatEnding } = await import("../src/seat-ending.js");
+      const seat = await spawnStopSeat("owner_stop_unsaved");
+      const live = participant.manager["agents"].get(seat.actor);
+      assert.ok(live?.lifecycleUid === seat.lifecycleUid && live.restart?.armed && live.launch.sessionId === stoppedSession,
+        "the fixture proved its resumable session");
+      const ending = matchingSeatEnding(root, a.space, seat.actor, iid, seat.lifecycleUid);
+      assert.ok(ending?.row.state === "running", "Stop fixture needs a matching live run ending");
+      const sourceHash = sha(transcript(stoppedSession));
+      const fd = openSync(ending.target.path, "r+");
+      try {
+        assert.ok(lockExclusiveNb(fd), "hold the real ending file across Stop");
+        const target = { mode: "owner", ...seat } as const;
+        const { reply } = await invokeCommand(launcher.nc, a.space, launcher.service, "stop-keep-chat", {}, { deadlineMs: 30000, target });
+        const ended = readSeatRecord(root, a.space, seat.actor);
+        const stillManaged = participant.manager["agents"].has(seat.actor);
+        const listed = await call(launcher, "harness-sessions", { agent: "claude", cwd });
+        const row: { title: string; handle: string } | undefined = listed.kind === "answered" && listed.data.sessions.supported === true
+          ? listed.data.sessions.items.find((item: { title: string }) => item.title === "Keep this chat after Stop") : undefined;
+        const exact = row ? await sessions.resolve(row.handle, {
+          caller: launcher.issued, connector: stopConnector, cwd, requestId: "discover-after-unknown-stop",
+        }) : undefined;
+        const exit = live.handle.status();
+        const onDisk = readRunEnding(ending.target.path).state;
+        cell("an unsaved ending returns unknown after retirement and the owner can still find the exact saved chat",
+          !reply.ok && reply.error?.code === "unavailable" && reply.error.outcome === "unknown" &&
+          /could not be saved/.test(reply.error.message) && !/savedChat|ncs1_/.test(JSON.stringify(reply)) && onDisk === "running" &&
+          ended?.state === "ended" && ended.agent.identity.lifecycleUid === seat.lifecycleUid &&
+          ended.agent.launch.sessionId === undefined && !stillManaged && exit === "exited" &&
+          exact && "sessionId" in exact && exact.sessionId === stoppedSession && sha(transcript(stoppedSession)) === sourceHash,
+          { reply, record: ended?.state, stillManaged, exit, onDisk, listed: Boolean(row), exact: Boolean(exact && "sessionId" in exact) });
+      } finally { closeSync(fd); }
+    }
+
+    const foreignSeat = await spawnStopSeat("owner_stop_target");
+    const creds = await mintCreds(a.auth, newIdentity(), "manager-caller", {
+      principal: { owner: foreignAdmin.owner, actor: foreignAdmin.actor }, lifecycleUid: foreignAdmin.uid,
+      managerInstanceId: iid, capabilities: ["admin"],
+    });
+    const nc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds, tls: false }) });
+    callers.push(nc);
+    const svc = await resolveService(nc, a.space, "manager", foreignAdmin, { instanceId: iid, commands: ["stop-keep-chat", "agent-session"] });
+    const foreignTarget = { mode: "any", ...foreignSeat } as const;
+    const operator = await sessionOf({ nc, service: svc }, foreignTarget);
+    const admins = remote.authorizeAdmin;
+    remote.authorizeAdmin = authorizeAdmin;
+    const demoted = await sessionOf({ nc, service: svc }, foreignTarget);
+    const { reply: demotedStop } = await invokeCommand(nc, a.space, svc, "stop-keep-chat", {}, { deadlineMs: 30000, target: foreignTarget });
+    remote.authorizeAdmin = admins;
+    cell("an operator reads the session of another owner's agent, and not once the admin right is gone",
+      operator.id === stoppedSession && demoted.refused === "permission-denied", { operator, demoted });
+    cell("a Stop of another owner's agent without the admin right is refused as not executed, and the agent runs on",
+      !demotedStop.ok && demotedStop.error?.code === "permission-denied" && demotedStop.error.outcome === "not-executed" &&
+      readSeatRecord(root, a.space, foreignSeat.actor)?.state === "live", demotedStop);
+    const result = await invokeCommand(nc, a.space, svc, "stop-keep-chat", {}, { deadlineMs: 30000,
+      target: { mode: "any", ...foreignSeat } });
+    const ended = readSeatRecord(root, a.space, foreignSeat.actor);
+    cell("an operator can Stop another owner's lifecycle without receiving a saved-chat offer", result.reply.ok &&
+      (result.reply.data as { stopped?: boolean }).stopped === true && !Object.hasOwn(result.reply.data as object, "savedChat") &&
+      ended?.state === "ended" && ended.agent.identity.lifecycleUid === foreignSeat.lifecycleUid, { reply: result.reply, record: ended?.state });
+  } finally {
+    if (stopServer.listening) await new Promise<void>(resolve => stopServer.close(() => resolve()));
+    for (const dir of controlArtifacts) rmSync(dir, { recursive: true, force: true });
+    remote.authorizeAdmin = authorizeAdmin;
+    registry.unregister("connector", "claude");
+    if (nativeConnector) registry.register(nativeConnector);
+  }
   const fresh = async (dir = project): Promise<any[]> => {
     const r = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: dir });
     return r.kind === "answered" && r.data.sessions.supported ? r.data.sessions.items : [];
@@ -413,8 +653,8 @@ try {
   };
   const capturedFork = await call(launcher, "spawn", { name: "capturer", cwd: project, events: false, resume: (await capturedRows())[0]?.handle ?? missing }, 60000);
   const capturedLaunch = approvedLaunches.at(-1);
-  cell("capture: redeeming a handle captures the listed row at its store and revision and hands the bytes to the launch",
-    capturedFork.kind === "answered" && JSON.stringify(captures.at(-1)) === JSON.stringify({ id: "native-session-alpha", store: storeId, revision: "rev-1", cwd }) &&
+  cell("capture: redeeming a handle captures the listed row at its store and revision, with the Manager's folder rule, and hands the bytes to the launch",
+    capturedFork.kind === "answered" && JSON.stringify(captures.at(-1)) === JSON.stringify({ id: "native-session-alpha", store: storeId, revision: "rev-1", cwd, folderRule: [undefined, "is writable by every local account"] }) &&
     capturedLaunch?.resume === "native-session-alpha" && capturedLaunch.store === storeId && capturedLaunch.snapshot === "snapshot of native-session-alpha at rev-1",
     { capturedFork, captures: captures.at(-1), capturedLaunch });
   const capturedSeat = await call(launcher, "inspect", { name: "capturer" });
@@ -517,27 +757,26 @@ try {
   // ---- old clients -----------------------------------------------------------------------------------
   const r58 = JSON.parse(readFileSync(new URL("./fixtures/manager-r58-digests.json", import.meta.url), "utf8")) as { commands: Record<string, { input: string; output: string; capability: string }> };
   const current = new Map(managerClusterDocument().commands.map(c => [c.name, c]));
+  const changedInputs = new Set(["prepare-preservation", "run-status", "spawn", "define-persona", "ps", "inspect"]);
+  const changedOutputs = new Set(["status", "ps", "inspect", "run-status", "show-persona", "list-personas", "vitals"]);
   const drifted = Object.entries(r58.commands).filter(([name, d]) => {
     const c = current.get(name);
-    // `run-status` gained an optional `outline` request field and the reply fields it asks for.
-    return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation" || name === "run-status")
-      || (c.outputDigest !== d.output) !== (name === "status" || name === "ps" || name === "inspect" || name === "run-status" || name === "show-persona") || c.capability !== d.capability;
+    return !c || (c.inputDigest !== d.input) !== changedInputs.has(name)
+      || (c.outputDigest !== d.output) !== changedOutputs.has(name) || c.capability !== d.capability;
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
-  cell("old clients: only the preservation and run-status inputs and the status, ps, inspect, run-status and show-persona outputs change, and new commands are additive",
-    drifted.length === 0 && added.join(",") === "agent-apps,harness-sessions,set-limits", { drifted, added });
-  // Shipped revision 66, identical in published 0.224.7 and main a3c8c21f. These pins are the
-  // compatibility boundary revision 67 advances, not this branch's interim unshipped @66 document.
-  const shippedR66 = {
-    ps: "sha256:d5d9fbb35faf16c8f4ff7992dcf7d30bd6b25cd44c41f46985cde237279699b4",
-    inspect: "sha256:a3cda221ec4afbdf90578b619232bd5c4ab4af2872a12df1ad8cd7ef58ab0aa2",
+  cell("old clients: only the listed input and output contracts changed; new commands are additive",
+    drifted.length === 0 && added.join(",") === "add-skill-package,agent-app-account,agent-app-manage,agent-apps,agent-session,agent-skills,change-agent-skills,chat-receive,chat-send,harness-sessions,set-limits,skill-packages,sleep,stop-keep-chat,wake", { drifted, added });
+  const shippedR67 = {
+    ps: "sha256:a21067b1c73eeb5993406580b6c63dfdaec322cec194f673dfc6ed32e3454fe1",
+    inspect: "sha256:c8b1d108756dd6072ded85a86cfa3a77758bf828ceef65b63e8d27cbf90aa153",
   } as const;
-  const ps67 = current.get("ps")?.outputDigest;
-  const inspect67 = current.get("inspect")?.outputDigest;
-  cell("revision 67 changes the closed ps and inspect row outputs from shipped revision 66",
-    managerClusterDocument().revision === 67 && typeof ps67 === "string" && typeof inspect67 === "string" &&
-      ps67 !== shippedR66.ps && inspect67 !== shippedR66.inspect,
-    { revision: managerClusterDocument().revision, shippedR66, current: { ps: ps67, inspect: inspect67 } });
+  const psDigest = current.get("ps")?.outputDigest;
+  const inspectDigest = current.get("inspect")?.outputDigest;
+  cell("revision 83 retains the closed ps and inspect row output changes from revision 67",
+    managerClusterDocument().revision === 83 && typeof psDigest === "string" && typeof inspectDigest === "string" &&
+      psDigest !== shippedR67.ps && inspectDigest !== shippedR67.inspect,
+    { revision: managerClusterDocument().revision, shippedR67, current: { ps: psDigest, inspect: inspectDigest } });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined && launches.at(-1)?.resumeSource === undefined, { legacy, last: launches.at(-1) });
   const legacySeat = await call(launcher, "inspect", { name: "plainer" });
@@ -547,8 +786,8 @@ try {
   if (nativeClaude) {
     const fixture = nativeClaude;
     const requests = fixture.requestCount();
-    const unsafe = await fixture.withGroupWritableProject(() => call(launcher, "harness-sessions", { agent: "claude", cwd }));
-    cell("Claude owner: a group-writable project does not offer a picker", unsafe.kind === "answered" && unsafe.data.sessions.supported === false);
+    const unsafe = await fixture.withWorldWritableProject(() => call(launcher, "harness-sessions", { agent: "claude", cwd }));
+    cell("Claude owner: a project every account can write does not offer a picker", unsafe.kind === "answered" && unsafe.data.sessions.supported === false);
     const listed = await call(launcher, "harness-sessions", { agent: "claude", cwd });
     const wrongFolder = await call(launcher, "harness-sessions", { agent: "claude", cwd: elsewhere });
     const rows = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];

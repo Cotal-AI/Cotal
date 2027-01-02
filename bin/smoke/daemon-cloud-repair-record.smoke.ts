@@ -21,7 +21,8 @@ import assert from "node:assert/strict";
 import { closeSync, constants, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createCloudRepair, flushRecord, type CloudRepairRunner } from "../daemon/cloud-repair.js";
+import { createCloudRepair, type CloudRepairRunner } from "../daemon/cloud-repair.js";
+import { flushRecord } from "../daemon/own-file.js";
 import type { RepairPlan } from "../daemon/repair.js";
 
 const root = mkdtempSync(join(tmpdir(), "dcrrec-"));

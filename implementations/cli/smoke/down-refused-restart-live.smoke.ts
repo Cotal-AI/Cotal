@@ -282,11 +282,10 @@ try {
   const staleDoc = JSON.parse(stale.stdout);
   ok("invoking an absent pin refuses without calling the live manager",
     stale.status === 2 && staleDoc.outcome === "refused" && staleDoc.result === null && staleDoc.target?.requestedInstanceId === absent &&
-    staleDoc.error?.code === "TARGET_UNAVAILABLE" && staleDoc.error?.message.includes(`pinned instance ${absent} of manager did not answer`) &&
-    staleDoc.error.message.includes("500ms --timeout") && staleDoc.error.message.includes("no invocation was sent"), stale.out);
-  ok("an unanswered pin advises checking the same space or giving that pin more time",
-    staleDoc.error?.remedy.includes(`\`cotal endpoint list --live --space ${space} --json\``) && staleDoc.error.remedy.includes("--timeout 10000") &&
-    staleDoc.error.remedy.includes("if you expect that instance to answer") && !staleDoc.error.remedy.includes("start the service"), stale.out);
+    staleDoc.error?.code === "TARGET_UNAVAILABLE" && staleDoc.error.cause?.code === "unavailable" && staleDoc.error.cause.outcome === "not-executed" &&
+    staleDoc.error.message === `no describe responder for manager on instance ${absent}; no invocation was sent`, stale.out);
+  ok("broker-attested absence advises checking the pin against the same space",
+    staleDoc.error?.remedy === `verify the full instance ID with \`cotal endpoint list --live --space ${space} --json\``, stale.out);
 
   try {
     if (process.platform === "linux") await checkLiveEndpointInventory(space, server);

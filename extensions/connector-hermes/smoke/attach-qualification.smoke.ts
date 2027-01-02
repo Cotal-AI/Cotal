@@ -70,7 +70,7 @@ try {
     execFile("uv", uvArgs("python", [script]), { cwd: root, env, encoding: "utf8", timeout: 180_000 }, (error, stdout) => resolve({ stdout, ok: !error }));
   });
   const labels = ["plugin registration", "native tool context", "resumed tool context", "bound native reads", "moved native route refused",
-    "preapproval events excluded", "bound native turn events", "sibling events excluded", "withheld native text excluded"];
+    "preapproval events excluded", "bound native turn events", "bound turn start and end", "sibling events excluded", "withheld native text excluded", "refused turn ended"];
   const outcomes = labels.map((label) => probe.stdout.split("\n").includes(`${label}: passed`));
   for (const [i, label] of labels.entries()) console.log(`${label}: ${outcomes[i] ? "passed" : "not proven"}`);
   console.log(`tool context session id: ${probe.stdout.split("\n").includes("tool context session id: present") ? "present" : "not proven"}`);

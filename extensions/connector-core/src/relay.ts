@@ -12,10 +12,11 @@
  */
 import { connect } from "node:net";
 import { checkControlSocketDir, clientExchange, type ControlEndpoint } from "@cotal-ai/core/control-exchange";
+import { SUN_PATH_MAX_BYTES } from "./runtime.js";
 import { controlFromEnv, hasIdentity } from "./session-env.js";
 
 /** Re-exported for a plugin process that must stay off the barrel, as a hook does. */
-export { hasIdentity };
+export { hasIdentity, SUN_PATH_MAX_BYTES };
 
 const TIMEOUT_MS = 2000;
 /** The most reply JSON a hook takes, in bytes. A reply is the hook's output for its runtime, and the

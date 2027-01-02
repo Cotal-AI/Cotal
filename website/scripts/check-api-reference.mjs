@@ -9,7 +9,7 @@ const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const artifact = path => read(`../dist/${path}`);
 const cliSlugs = ['cli', 'cli-startup', 'cli-agents', 'cli-messaging', 'cli-endpoints', 'cli-auth', 'cli-runs'];
 const cliDepthSlugs = ['cli-reference', 'cli-usage', 'cli-installation', 'cli-selection', 'cli-startup-reference', 'cli-shutdown', 'cli-backups', 'cli-agents-reference', 'cli-agent-control', 'cli-agent-views', 'cli-messaging-reference', 'cli-observation', 'cli-endpoints-reference', 'cli-services', 'cli-processes', 'cli-maintenance', 'cli-integrations', 'cli-auth-reference', 'cli-runs-reference'];
-const configSlugs = ['agent-files', 'manifest', 'channels-and-permissions', 'config', 'config-reference'];
+const configSlugs = ['agent-files', 'skills-and-operating-models', 'manifest', 'channels-and-permissions', 'config', 'config-reference'];
 const toolSlugs = ['mcp-tools', 'agent-briefing'];
 const sdkSlugs = ['embedding', 'embedding-reference', 'mesh-commands'];
 const modelSlugs = ['mesh-view', 'lang-card', 'glossary'];

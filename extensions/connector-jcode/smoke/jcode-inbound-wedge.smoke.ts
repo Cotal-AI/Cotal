@@ -268,12 +268,38 @@ try {
     inboundQueueActivity(2, undefined) === "inbound: 2 automatic queued" && inboundQueueActivity(1, 0) === "inbound: 1 automatic queued, oldest since 1970-01-01T00:00:00.000Z",
   );
   await waitFor("the initial turn reports a failure", () => peerCondition === "failed" ? true : undefined);
-  await waitFor("the same delivery reaches the Harness a second time", () => initialRequests()[1]);
+  await waitFor("the retry reaches the Harness", () =>
+    turnRequests().find((entry) => String(entry.frame?.content).includes("an earlier turn stopped on an error")));
+  check("the retry does not repeat the message the session already holds", initialRequests().length === 1, initialRequests().length);
   const retryActivity = await waitFor("working retry with prior failure and no current condition", () =>
     peerStatus === "working" && !peerCondition && peerActivity.includes("previous Cotal turn failed") ? peerActivity : undefined);
   check("the retry keeps the original queue timestamp", retryActivity === `${initialActivity}, previous Cotal turn failed`, retryActivity);
   await waitFor("the successful retry clears queue activity and returns to idle", () =>
     peerStatus === "idle" && !peerCondition && !peerActivity ? true : undefined);
+
+  await stopChild(child);
+  child = undefined;
+  writeFileSync(log, "");
+  peerId = undefined;
+  peerStatus = "";
+  peerActivity = "";
+  peerPresenceAt = 0;
+
+  // --- Cell A2: a turn that keeps failing is tried once per planned retry, after 1, 2 and 4 seconds ---
+  child = await spawnHost({ FAKE_JCODE_FAIL_ONCE_ON_CONTENT: "REFUSED_FOUR_TIMES", FAKE_JCODE_FAIL_FOLLOWING: "3", FAKE_JCODE_TURN_DELAY_MS: "300" }, join(sockRoot, "retry.sock"));
+  await waitFor("the post-join notice turn completes before the failing turn", () => entries().find(
+    (entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("connected to the Cotal mesh")) ? true : undefined);
+  await sleep(1_000); // a message that arrives while the host still closes that turn is steered into it
+  await waitFor("the seat is idle before the failing turn", () => peerId && peerStatus === "idle" && peerActivity === "" ? true : undefined);
+  await operator.unicast(peerId!, "REFUSED_FOUR_TIMES");
+  await waitFor("the turn that succeeds after four failures", () => {
+    const all = entries();
+    const refused = all.filter((entry) => entry.ev === "turn_refused").length;
+    return refused === 4 && all.slice(all.findLastIndex((entry) => entry.ev === "turn_refused")).some((entry) => entry.ev === "turn_done_emitted") ? true : undefined;
+  });
+  const refusedAt = entries().filter((entry) => entry.ev === "turn_refused").map((entry) => Number(entry.at));
+  const gaps = refusedAt.slice(1).map((at, i) => at - refusedAt[i]!);
+  check("each try of a failing turn waits for its planned time", gaps.every((ms, i) => ms > 900 * 2 ** i), gaps);
 
   await stopChild(child);
   child = undefined;

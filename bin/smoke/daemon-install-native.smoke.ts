@@ -17,8 +17,8 @@
  *  N3 the task definition: UTF-16 with a byte order mark, the user's SID on the trigger and the
  *     principal, interactive token at least privilege, and arguments that a Microsoft C runtime
  *     split returns unchanged; `%` and `"` refuse;
- *  N4 the scheduled-task lifecycle: the SID comes from whoami, the task read gets the name only
- *     through its environment, an existing task or definition that is not Cotal's refuses CONFLICT,
+ *  N4 the scheduled-task lifecycle: the SID and the task are read by a helper process that gets the
+ *     name as data, never as script text, an existing task or definition that is not Cotal's refuses CONFLICT,
  *     one of Cotal's own with no record is taken over even when its program is gone, register runs
  *     `/Create /XML` then `/Run`, a task whose command changed refuses removal, and remove disables,
  *     ends only a running task, and deletes it;
@@ -38,7 +38,9 @@
  *  N10 a default install whose shell home differs from the home the service environment resolves:
  *     plain and JSON refuse CONFLICT before any unit, task or receipt, and name both directories.
  *     No override, a service environment that resolves the same home, and `--daemon-home` stay
- *     allowed. On Windows the decision runs in process against a stand-in account read: a shell
+ *     allowed. A changed `HOME` refuses on Linux and macOS, for install and setup, and another
+ *     spelling of the account's own home does not. On macOS a shell `COTAL_HOME` refuses unless
+ *     launchd gives it to the service as well. On Windows the decision runs in process against a stand-in account read: a shell
  *     `COTAL_HOME`, a redirected `LOCALAPPDATA`, both together, an expandable account value, and a
  *     path that differs only in case. Each refusal's printed PowerShell line is applied to that
  *     shell and the decision is run again. The built CLI covers a redirected shell home with the
@@ -53,7 +55,7 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { availableParallelism, homedir, tmpdir } from "node:os";
+import { availableParallelism, homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CommandFailure, spaceSegment } from "@cotal-ai/workspace";
@@ -76,7 +78,7 @@ import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, se
 import { renderScheduledTask, scheduledTaskName, scheduledTaskService, windowsArgument } from "../daemon/install-win32.js";
 
 import { recoverPausedTask } from "../daemon/restart-recovery.js";
-import { daemonCommandCopy, parseWindowsHome, readWindowsAccount, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
+import { daemonCommandCopy, macosServiceEnvironment, parseWindowsHome, readWindowsAccount, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
 import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
@@ -102,6 +104,10 @@ for (const scenario of ["old", "absent", "ambiguous", "changed", "pending"] as c
 
 const restartSource = readFileSync(new URL("../daemon/install.ts", import.meta.url), "utf8").split("async function restartWindowsInstalled")[1]!.split("/** Restart only")[0]!;
 check("source inspection: production restart retains its pinned socket until finally recovery completes", !restartSource.split("} finally { clearInterval(heartbeat)")[0]!.includes("socket.destroy()") && restartSource.includes("socket?.destroy(); exclusion?.release();"));
+check("source inspection: the initial status refusal keeps its own sentence before the ordinary Windows restart can pause the task",
+  /phase = "read-status";\s*const initial = await request\("status"\);/.test(restartSource)
+  && restartSource.indexOf('await request("status");') < restartSource.indexOf('await task.pause(receipt);')
+  && /phase === "read-status".*Cotal couldn't read the background service's status, so nothing was restarted\..*RESTART_FAILED/.test(restartSource));
 const code = (fn: () => unknown): string => {
   try { fn(); return "none"; } catch (e) { return e instanceof CommandFailure ? e.code : `throw:${(e as Error).message}`; }
 };
@@ -599,6 +605,22 @@ try {
     power.calls.length = 0;
     powerService.start(receipt, true);
     check("macOS start enables the stopped job and then kickstarts it", power.calls.map((call) => call.args[0]).join(" ") === "print print-disabled enable print kickstart", power.calls);
+    const agents = dirname(plist), agentsMode = lstatSync(agents).mode & 0o777;
+    chmodSync(agents, 0o777);
+    power.calls.length = 0;
+    check("macOS start is refused while others can change the LaunchAgents folder, and not as a changed plist", code(() => powerService.start(receipt, true)) === "PERMISSION_DENIED" && power.calls.length === 0, power.calls);
+    check("only a stop passes the check of the recorded job then", code(() => powerService.check(receipt)) !== "none" && code(() => powerService.check(receipt, true)) === "none");
+    power.calls.length = 0;
+    await powerService.stop(receipt);
+    check("macOS stop goes ahead while others can change the LaunchAgents folder", power.calls.map((call) => call.args[0]).join(" ") === "print disable print print-disabled print bootout", power.calls);
+    const recordedPlist = readFileSync(plist);
+    writeFileSync(plist, `${recordedPlist.toString("utf8")}<!-- changed -->`);
+    power.calls.length = 0;
+    let changedPlist = "none";
+    try { await powerService.stop(receipt); } catch (error) { changedPlist = (error as CommandFailure).code; }
+    check("a changed plist still refuses the macOS stop before any step", changedPlist === "CONFLICT" && power.calls.length === 0, { changedPlist, calls: power.calls });
+    writeFileSync(plist, recordedPlist);
+    chmodSync(agents, agentsMode);
     power.calls.length = 0;
     disabled = true;
     let failEnable = true;
@@ -686,6 +708,9 @@ try {
       && bounded.includes("<redacted>") && !bounded.includes("eyJ") && !bounded.includes("COTAL_IDP_TIMEOUT_MS")
       && bounded.startsWith("daemon service launch ") && /x\n\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z <redacted>\n$/.test(bounded)
       && Buffer.byteLength(bounded) <= 64 * 1024 + 128, bounded.slice(0, 200));
+    check("the journal, or a terminal, gets the same text as the log, credentials replaced too", logging.stdout.length === 100_026
+      && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z x{100000}\n$/.test(logging.stdout) && logging.stderr.endsWith(" <redacted>\n") && bounded.endsWith(logging.stderr),
+    { out: logging.stdout.slice(0, 60), error: logging.stderr });
     check("native launch log is private", process.platform === "win32" || (lstatSync(log).mode & 0o777) === 0o600);
     check("previous native log retains the refusal", existsSync(previousLog) && readFileSync(previousLog, "utf8") === refusalLog);
     const restarted = launchNative();
@@ -750,6 +775,9 @@ try {
     check("each line of one chunk is stamped, and a trailing partial line is stamped when the process ends",
       stampOf(stampLines[5])?.[2] === "first" && stampOf(stampLines[6])?.[2] === "second" && stampOf(stampLines[7])?.[2] === "no newline at the end" && stampLines.length === 8 && stampText.endsWith("\n"), stampLines.slice(4));
     if (process.platform !== "win32") {
+      check("each stream gets its own lines as the log has them, a trailing partial line at the end of the process included",
+        stampRun.stderr === [1, 2, 3, 5, 6].map(at => `${stampLines[at]}\n`).join("") && stampRun.stdout === [4, 7].map(at => `${stampLines[at]}\n`).join(""),
+        { out: stampRun.stdout, error: stampRun.stderr });
       // The macOS service: launchd opens daemon.log, append only, and hands it to the daemon as stdout and stderr.
       // The daemon stamps in place, through those streams. It starts no launch line, no rotation and no second file.
       const macState = join(root, "launchd-state");
@@ -1023,52 +1051,36 @@ try {
     const paths: DaemonPaths = { dir: join(root, "wrun"), socket: process.platform === "win32" ? `\\\\.\\pipe\\cotal-smoke-absent-${process.pid}` : join(root, "wrun", "s"), state, lock: join(state, "daemon.lock") };
     const posixArgv = ["/opt/node", "/opt/cotal.js", "daemon", "serve"];
     let task: Record<string, unknown> = { present: false };
+    // The helper's last argument is the name of the task, or null when it asks for this account.
+    const asksTask = (c: Pick<Call, "file" | "args">) => c.file === process.execPath && JSON.parse(c.args.at(-1)!) !== null;
     // The working directory the adapter writes is the home it reads, which Windows takes from USERPROFILE.
     const security = { userId: sid, logonType: 3, runLevel: 0, workingDirectory: homedir(), enabled: true, instances: 0 };
     const r = recorder((c) => {
-      if (c.file.endsWith("whoami.exe")) return { stdout: `"host\\user","${sid}"\r\n` };
-      if (c.file.endsWith("powershell.exe")) return { stdout: `\uFEFF${JSON.stringify(task)}\r\n` };
+      if (c.file === process.execPath) return { stdout: JSON.stringify(asksTask(c) ? task : { sid }) };
       return {};
     });
     const service = scheduledTaskService(r.run);
     const plan = service.plan(paths, undefined, posixArgv, () => { throw new Error("a task pins no PATH"); });
-    const ps = r.calls.find((c) => c.file.endsWith("powershell.exe"))!;
-    check("only the install preflight gets a 60-second native timeout", ps.timeoutMs === 60_000 && r.calls[0]!.timeoutMs === undefined);
-    const delayed = (ms: number) => recorder((c) => c.file.endsWith("whoami.exe")
-      ? { stdout: `"host\\user","${sid}"\r\n` }
-      // Exercise the real native runner with a safe child and a shorter time scale.
-      : nativeRun(process.execPath, ["-e", `setTimeout(() => console.log('{"present":false}'), ${ms})`], undefined, c.timeoutMs! / 30));
+    const asked = r.calls.find(asksTask)!;
     const planWith = (run: NativeRun) => scheduledTaskService(run).plan(paths, undefined, posixArgv, () => "");
-    check("a task read beyond the old budget can finish and plan the install", planWith(delayed(1100).run).unit === name);
-    const stalled = delayed(60_000);
-    check("a task read beyond the new budget still refuses without publishing", code(() => planWith(stalled.run)) === "DEPENDENCY_UNAVAILABLE"
+    const stalled = recorder((c) => asksTask(c)
+      // Exercise the real native runner with a safe child and a shorter time scale.
+      ? nativeRun(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], undefined, 1_000) : { stdout: JSON.stringify({ sid }) });
+    check("a task read that never answers refuses without publishing", code(() => planWith(stalled.run)) === "DEPENDENCY_UNAVAILABLE"
       && stalled.calls.length === 2 && !existsSync(plan.unitPath));
-    const script = Buffer.from(ps.args.at(-1)!, "base64").toString("utf16le");
-    // Windows PowerShell 5.1 module manifests. Inspect the actual EncodedCommand from plan,
-    // without executing PowerShell on this host. It asks for one task: listing them all takes seconds.
-    const commandModules: Record<string, string> = {
-      "Import-Module": "Microsoft.PowerShell.Core",
-      "New-Object": "Microsoft.PowerShell.Utility",
-      "ConvertTo-Json": "Microsoft.PowerShell.Utility",
-    };
-    const imported = new Set(["Microsoft.PowerShell.Core"]);
-    const seen = new Set<string>();
-    let manifestModule: string | undefined;
-    for (const line of script.split("\n")) {
-      // This fixed query uses unabbreviated Verb-Noun cmdlets. Unknown additions need a manifest entry.
-      for (const match of line.matchAll(/\b[A-Z][a-zA-Z]*-[A-Z][a-zA-Z]*\b/gi)) {
-        const command = match[0];
-        const module = commandModules[command];
-        seen.add(command);
-        check(`task lookup ${command}: ${module ?? "unknown module"} imported before use`, module !== undefined && imported.has(module));
-      }
-      // The script names each module's manifest under $PSHOME, then imports that manifest.
-      manifestModule = /^\$manifest=\[IO\.Path\]::Combine\(\$PSHOME,'Modules','([\w.]+)','\1\.psd1'\)$/.exec(line)?.[1] ?? manifestModule;
-      if (line === "Import-Module $manifest" && manifestModule) imported.add(manifestModule);
-    }
-    for (const command of Object.keys(commandModules)) check(`task lookup covers ${command}`, seen.has(command));
-    check("the SID comes from whoami", r.calls[0]!.file.endsWith("whoami.exe") && r.calls[0]!.args.join(" ") === "/user /fo csv /nh");
-    check("the task read takes the name only from its environment", ps.env?.COTAL_DAEMON_TASK === name && !script.includes(name) && ps.args.slice(0, 4).join(" ") === "-NoLogo -NoProfile -NonInteractive -EncodedCommand");
+    for (const [what, answer] of [["says why it failed", { stdout: '{"failure":"Task Scheduler: Connect failed (HRESULT 0x80070005)"}' }], ["ends without an answer", { status: 1, detail: "no answer" }], ["answers something else", { stdout: "[]" }]] as const)
+      check(`a task read that ${what} is not an absent task`, code(() => planWith(recorder((c) => asksTask(c) ? answer : { stdout: JSON.stringify({ sid }) }).run)) === "TARGET_UNAVAILABLE");
+    const unnamed = recorder(() => ({ stdout: '{"sid":"host\\\\user"}' }));
+    check("an account that isn't named refuses before any task is read", code(() => planWith(unnamed.run)) === "TARGET_UNAVAILABLE" && unnamed.calls.length === 1 && !asksTask(unnamed.calls[0]!), unnamed.calls);
+    const options = process.env.NODE_OPTIONS;
+    process.env.NODE_OPTIONS = "--max-old-space-size=64";
+    try {
+      const looked = recorder((c) => ({ stdout: JSON.stringify(asksTask(c) ? { present: false } : { sid }) }));
+      planWith(looked.run);
+      check("both reads get this process's environment without its options for Node", looked.calls.length === 2 && looked.calls.every((c) => c.env !== undefined && !("NODE_OPTIONS" in c.env) && Object.keys(c.env).length === Object.keys(process.env).length - 1), looked.calls.map((c) => Object.keys(c.env ?? {}).length));
+    } finally { if (options === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = options; }
+    check("this account is asked first, once", r.calls.filter((c) => c.file === process.execPath && !asksTask(c)).length === 1 && !asksTask(r.calls[0]!) && r.calls[0]!.timeoutMs === undefined);
+    check("the task read takes the name as data, not as script text", asked.args[0] === "-e" && !asked.args[1]!.includes(name) && asked.args.at(-1) === JSON.stringify(name) && asked.args.length === 4 && asked.timeoutMs === undefined);
     check("plan names the task and its definition file", plan.unit === name && plan.unitPath === join(state, "service-task.xml") && plan.mechanism === "scheduled-task");
     check("plan states restart and start from the bytes", plan.restart === "every PT1M unless running (IgnoreNew)" && plan.wantedBy === `logon of ${sid}`, plan);
     task = { present: true, ...security, state: "Ready", actions: 1, execute: "x", arguments: "" };
@@ -1118,8 +1130,7 @@ try {
       const own = { ...gone, execute: /<Command>([^<]*)</.exec(text)![1], arguments: /<Arguments>([^<]*)</.exec(text)![1] };
       let now: Record<string, unknown> = { ...gone, state: "Running", instances: 1 };
       const live = recorder((c) => {
-        if (c.file.endsWith("whoami.exe")) return { stdout: `"host\\user","${sid}"\r\n` };
-        if (c.file.endsWith("powershell.exe")) return { stdout: JSON.stringify(now) };
+        if (c.file === process.execPath) return { stdout: JSON.stringify(asksTask(c) ? now : { sid }) };
         if (c.args[0] === "/Delete") now = { present: false };
         if (c.args[0] === "/Create") now = { ...own };
         if (c.args[0] === "/Run") now = { ...now, state: "Running", instances: 1 };
@@ -1138,7 +1149,7 @@ try {
       const falling = scheduledTaskService((file, args, env, timeoutMs) => {
         const out = live.run(file, args, env, timeoutMs);
         if (args[0] === "/Delete") answers = false;
-        return answers || !file.endsWith("powershell.exe") ? out : { ...out, stdout: "" };
+        return answers || file !== process.execPath ? out : { ...out, stdout: "" };
       });
       check("a Task Scheduler that stops answering once the task was deleted leaves an unknown outcome and the definition", outcomeOf(() => falling.removeLeftover(other, undefined)) === "unknown" && ran().endsWith("/Delete /F") && existsSync(plan.unitPath), live.calls);
       now = { ...gone, state: "Running", instances: 1 }; live.calls.length = 0;
@@ -1226,8 +1237,7 @@ try {
     let ignoreDisable = false;
     let reenableOnEnd = false;
     const refreshRunner = recorder(c => {
-      if (c.file.endsWith("whoami.exe")) return { stdout: `"host\\user","${sid}"\r\n` };
-      if (c.file.endsWith("powershell.exe")) return { stdout: JSON.stringify(task) };
+      if (c.file === process.execPath) return { stdout: JSON.stringify(asksTask(c) ? task : { sid }) };
       if (nativeFailure) return { status: 1, detail: "ambiguous native result" };
       if (c.args.includes("/DISABLE") && !ignoreDisable) task.enabled = false;
       if (c.args.includes("/ENABLE")) task.enabled = true;
@@ -1262,13 +1272,13 @@ try {
     refreshService.prepareStop(receipt);
     const prepared = refreshRunner.calls;
     const disableAt = prepared.findIndex((call) => call.file.endsWith("schtasks.exe") && call.args[0] === "/Change" && call.args.includes("/DISABLE"));
-    const confirmed = prepared.slice(disableAt + 1).some((call) => call.file.endsWith("powershell.exe") && call.env?.COTAL_DAEMON_TASK_INSTANCES === "1");
+    const confirmed = prepared.slice(disableAt + 1).some(asksTask);
     check("the person's stop disables and confirms before it ends", disableAt >= 0 && confirmed && !prepared.some((call) => call.args[0] === "/End") && task.enabled === false && task.instances === 1, prepared);
     refreshRunner.calls.length = 0;
     await refreshService.finishStop(receipt);
     const finished = refreshRunner.calls;
     const endAt = finished.findIndex((call) => call.file.endsWith("schtasks.exe") && call.args[0] === "/End");
-    const disabledBeforeEnd = finished.slice(0, endAt).some((call) => call.file.endsWith("powershell.exe") && call.env?.COTAL_DAEMON_TASK_INSTANCES === "1");
+    const disabledBeforeEnd = finished.slice(0, endAt).some(asksTask);
     check("the person's stop ends the task only after it is disabled", endAt > 0 && disabledBeforeEnd && !finished.some((call) => call.args.includes("/DISABLE")) && task.enabled === false && task.instances === 0, finished);
     refreshRunner.calls.length = 0;
     task = { ...runningTask, enabled: true, instances: 1 };
@@ -1558,8 +1568,8 @@ try {
         check(`N7 ${kind} plain preview refuses ${expected}`, plain.status === 2 && `${plain.stdout}${plain.stderr}`.includes(expected), { status: plain.status, stdout: plain.stdout, stderr: plain.stderr });
         check(`N7 ${kind} JSON preview and apply refuse ${expected}`, results.every((r) => r.status === 2 && r.doc.outcome === "refused" && r.doc.error?.code === expected), results);
         const calls = readFileSync(context.calls, "utf8").slice(before.length).trim().split("\n").map((line) => JSON.parse(line) as { operation: string });
-        // When the daemon home already exists, the real install reads the manager directory once more before its lock (install-service-node.ts decideBeforeLock). The default kind's home does not exist, so its plan refuses before that read.
-        check(`N7 ${kind} reads only the manager directory before refusing`, calls.length === (kind === "unrecorded-uninspectable" ? 4 : kind === "unrecorded-default" ? 6 : 7) && calls.every((c) => c.operation === "directory-read"), calls);
+        // When the daemon home already exists, the real install reads the manager directory once more before its lock (install-service-node.ts decideBeforeLock). The default kind's home does not exist, so its plan refuses before that read. Each of its three runs also asks the manager for the home folder that the service starts with.
+        check(`N7 ${kind} reads only the manager directory before refusing`, calls.length === (kind === "unrecorded-uninspectable" ? 4 : kind === "unrecorded-default" ? 9 : 7) && calls.every((c) => c.operation === "directory-read"), calls);
         const unchanged = kind === "unrecorded-uninspectable" ? readFileSync(join(context.config, "systemd"), "utf8") === foreign
           : kind === "unrecorded-directory" ? lstatSync(unitPath).isDirectory()
           : kind === "unrecorded-symlink" ? lstatSync(unitPath).isSymbolicLink() && readlinkSync(unitPath) === missing && !existsSync(missing)
@@ -1812,7 +1822,8 @@ try {
         check(`N8 ${kind} submits no registration after linger`, effects().join(",") === "enable-linger" && readFileSync(lingerFile, "utf8") === "Linger=yes\n", operations());
         check(`N8 ${kind} retains source and receipt for inspection`, receipt.unitPath === unitPath && existsSync(unitPath) && (changedSource ? receipt.unitSha256 !== sha(readFileSync(unitPath)) : receipt.unitSha256 === sha(readFileSync(unitPath)) && (lstatSync(config).mode & 0o777) === 0o777));
         const removal = call("uninstall", ["--dry-run", "--json"]);
-        check(`N8 ${kind} refuses unsafe uninstall without further native effects`, removal.status === 2 && /CONFLICT/.test(removal.output) && effects().join(",") === "enable-linger" && existsSync(unitPath) && existsSync(receiptFile), removal);
+        const refusal = changedDirectory ? removal.output.includes("PERMISSION_DENIED") && removal.output.includes(`chmod go-w ${config}`) : /CONFLICT/.test(removal.output);
+        check(`N8 ${kind} refuses unsafe uninstall without further native effects`, removal.status === 2 && refusal && effects().join(",") === "enable-linger" && existsSync(unitPath) && existsSync(receiptFile), removal);
       } else {
         const receipt = JSON.parse(readFileSync(receiptFile, "utf8")) as UnitReceipt;
         check(`N8 ${kind} publication matches its receipt`, receipt.unitPath === unitPath && receipt.unitSha256 === sha(readFileSync(unitPath)) && (lstatSync(unitPath).mode & 0o777) === 0o600);
@@ -2180,7 +2191,8 @@ try {
 
   console.log("N10 default install refuses a shell home the service cannot resolve");
   windowsHomeTextCells();
-  if (process.platform === "linux" || process.platform === "win32") {
+  if (process.platform === "darwin") macosHomeCells(join(root, "home-mismatch"));
+  else if (process.platform === "linux" || process.platform === "win32") {
     const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
     const base = join(root, "home-mismatch");
     mkdirSync(base, { recursive: true, mode: 0o700 });
@@ -2255,6 +2267,40 @@ try {
           : refused.output.includes("CONFLICT") && refused.output.includes(cell.shell) && refused.output.includes(serviceHome) && refused.output.includes("Nothing was registered.") && refused.output.includes(cell.remedy);
         check(`N10 ${cell.name} refuses before registration`, refused.status === 2 && expected, { status: refused.status, output: refused.output });
       }
+      const otherHome = join(base, "other-home"), linkedHome = join(base, "linked-home"), managerHome = join(base, "manager-home");
+      mkdirSync(otherHome, { mode: 0o700 });
+      symlinkSync(fixtureHome, linkedHome);
+      writeFileSync(join(base, "manager-context.json"), JSON.stringify({ home: fixtureHome, config: fixtureConfig, calls: fixtureCalls, cotalHome: managerHome, units: ["cotal-daemon.service"] }), { mode: 0o600 });
+      const other = { ...shared, HOME: otherHome }, back = `export HOME=${fixtureHome}`;
+      for (const cell of [
+        { name: "changed HOME", args: ["--json"], env: other, shell: join(otherHome, ".cotal"), service: serviceHome, remedy: back },
+        { name: "changed HOME preview", args: ["--dry-run", "--json"], env: other, shell: join(otherHome, ".cotal"), service: serviceHome, remedy: back },
+        { name: "changed HOME and COTAL_HOME", args: ["--json"], env: { ...other, COTAL_HOME: shellHome }, shell: shellHome, service: serviceHome, remedy: `unset COTAL_HOME; ${back}` },
+        { name: "COTAL_HOME of the user manager alone", args: ["--json"], env: { ...shared, DAEMON_UNIT_FIXTURE: join(base, "manager-context.json") }, shell: serviceHome, service: managerHome, remedy: `export COTAL_HOME=${managerHome}` },
+      ]) {
+        const { status, doc, output } = invoke(cell.name, cell.args, cell.env);
+        check(`N10 ${cell.name} refuses before registration`, status === 2 && doc?.outcome === "refused" && doc.error?.code === "CONFLICT" && doc.error.message?.includes(`to ${cell.shell},`) === true
+          && doc.error.message.includes(`to ${cell.service}. Nothing was registered.`) && doc.error.remedy === cell.remedy, { status, output });
+      }
+      const setup = spawnSync(process.execPath, [cli, "daemon", "setup", "--no-browser", "--json"], { cwd: base, env: other, encoding: "utf8", timeout: 30_000 });
+      check("N10 changed HOME refuses setup before it signs anybody in", setup.status === 2 && setup.stdout.includes(back), { status: setup.status, output: `${setup.stdout}${setup.stderr}` });
+      check("N10 changed HOME leaves nothing in either home", !existsSync(join(otherHome, ".cotal")) && !existsSync(join(serviceHome, "daemon", "service-unit.json")), readdirSync(otherHome));
+      const earlier = join(otherHome, ".cotal", "daemon", "service-unit.json");
+      mkdirSync(dirname(earlier), { recursive: true, mode: 0o700 });
+      const removeFirst = (said: ReturnType<typeof invoke>): boolean => said.status === 2 && said.doc?.error?.remedy === `cotal daemon stop && cotal daemon uninstall; ${back}`
+        && said.doc.error.message?.endsWith("Nothing was registered. An earlier service was set up from this shell, and it can be removed only from here. Remove it first.") === true;
+      const without = invoke("changed HOME with a daemon folder and no record", ["--json"], other);
+      check("N10 a daemon folder without a record of a service names the shell's line alone", without.status === 2 && without.doc?.error?.remedy === back, without);
+      writeFileSync(earlier, "{}", { mode: 0o600 });
+      const again = invoke("changed HOME with an earlier service", ["--json"], other);
+      check("N10 changed HOME with a service set up from it says how to remove that one first", removeFirst(again) && readFileSync(earlier, "utf8") === "{}", again);
+      chmodSync(dirname(earlier), 0);
+      const closed = spawnSync(process.execPath, [cli, "daemon", "install", "--json"], { cwd: base, env: other, encoding: "utf8", timeout: 30_000 });
+      chmodSync(dirname(earlier), 0o700);
+      check("N10 a record that can't be looked at counts as there", process.getuid?.() === 0 || closed.status === 2 && closed.stdout.includes(`cotal daemon stop && cotal daemon uninstall; ${back}`), { status: closed.status, output: `${closed.stdout}${closed.stderr}` });
+      rmSync(join(otherHome, ".cotal"), { recursive: true });
+      const linked = invoke("another spelling of the account's home", ["--dry-run", "--json"], { ...shared, HOME: linkedHome });
+      check("N10 another spelling of the account's home reaches registration", linked.status === 0 && linked.doc?.result?.state === "would-install", linked);
     } finally {
       if (existsSync(serviceHome)) rmSync(join(inside(serviceHome), "daemon"), { recursive: true, force: true });
     }
@@ -2316,7 +2362,7 @@ function applyPrintedPowershell(shell: NodeJS.ProcessEnv, line: string): NodeJS.
 }
 
 /** The home decision for one shell, restored afterwards. The stand-in supplies the account. */
-function decideHome(shell: NodeJS.ProcessEnv, account: WindowsAccountValues | undefined): CommandFailure | undefined {
+function decideHome(shell: NodeJS.ProcessEnv, account: WindowsAccountValues | undefined, ofTheApp = false): CommandFailure | undefined {
   const keys = ["COTAL_HOME", "LOCALAPPDATA"] as const;
   const saved = keys.map((key) => [key, process.env[key]] as const);
   try {
@@ -2325,7 +2371,7 @@ function decideHome(shell: NodeJS.ProcessEnv, account: WindowsAccountValues | un
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    return serviceHomeMismatch(process.env, () => account);
+    return serviceHomeMismatch(process.env, () => account, ofTheApp);
   } finally {
     for (const [key, value] of saved) {
       if (value === undefined) delete process.env[key];
@@ -2349,8 +2395,51 @@ function windowsHomeJson(profile: string | null, machine = absentWindowsHomeValu
   return JSON.stringify({ profile, systemDrive: "D:", machine, user });
 }
 
+/** macOS: the account's own home comes from its account record, so this needs no stand-in. launchd is only asked for `COTAL_HOME`. */
+function macosHomeCells(base: string): void {
+  const own = userInfo().homedir, other = join(base, "other-home"), linked = join(base, "linked-home"), before = process.env.HOME, cotalHome = process.env.COTAL_HOME;
+  mkdirSync(other, { recursive: true, mode: 0o700 });
+  symlinkSync(own, linked);
+  const decide = (home: string): CommandFailure | undefined => { process.env.HOME = home; return serviceHomeMismatch(); };
+  try {
+    delete process.env.COTAL_HOME;
+    const refused = decide(other);
+    check("N10 a changed HOME refuses and names both homes", refused?.code === "CONFLICT" && refused.message.includes(`to ${join(other, ".cotal")},`) && refused.message.includes(`to ${join(own, ".cotal")}. Nothing was registered.`)
+      && refused.remedy === `export HOME=${own}`, refused);
+    const earlier = join(other, ".cotal", "daemon", "service-unit.json");
+    mkdirSync(dirname(earlier), { recursive: true, mode: 0o700 });
+    writeFileSync(earlier, "{}", { mode: 0o600 });
+    check("N10 a changed HOME with a service set up from it says how to remove that one first", decide(other)?.remedy === `cotal daemon stop && cotal daemon uninstall; export HOME=${own}`, decide(other));
+    rmSync(join(other, ".cotal"), { recursive: true });
+    check("N10 the account's own home is allowed, also by another spelling", decide(own) === undefined && decide(linked) === undefined);
+    const chosen = join(base, "chosen-home");
+    process.env.COTAL_HOME = chosen;
+    const alone = decide(own), both = decide(other);
+    check("N10 a COTAL_HOME of this shell refuses, names both homes and takes it off", alone?.code === "CONFLICT" && alone.message.includes(`to ${chosen},`) && alone.message.includes(`to ${join(own, ".cotal")}. Nothing was registered.`)
+      && alone.remedy === "unset COTAL_HOME" && both?.remedy === `unset COTAL_HOME; export HOME=${own}`, { alone, both });
+    process.env.COTAL_HOME = join(own, ".cotal");
+    check("N10 a COTAL_HOME that names the service's own folder is allowed", decide(own) === undefined);
+    delete process.env.COTAL_HOME;
+    const { COTAL_HOME: _none, ...env } = process.env;
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL("../dist/cotal.js", import.meta.url)), "daemon", "install", "--json"], { cwd: base, env: { ...env, HOME: other, ...smokeTelemetryOff }, encoding: "utf8", timeout: 30_000 });
+    const shell = spawnSync(process.execPath, [fileURLToPath(new URL("../dist/cotal.js", import.meta.url)), "daemon", "install", "--json"], { cwd: base, env: { ...env, HOME: own, COTAL_HOME: chosen, ...smokeTelemetryOff }, encoding: "utf8", timeout: 30_000 });
+    check("N10 the command refuses a COTAL_HOME of this shell and doesn't make that folder", shell.status === 2 && shell.stdout.includes("unset COTAL_HOME") && !existsSync(chosen), { status: shell.status, output: `${shell.stdout}${shell.stderr}` });
+    check("N10 the command refuses a changed HOME and leaves nothing in it", child.status === 2 && child.stdout.includes(`export HOME=${own}`) && !existsSync(join(other, ".cotal")) && !existsSync(join(other, "Library")), { status: child.status, output: `${child.stdout}${child.stderr}` });
+  } finally {
+    if (before === undefined) delete process.env.HOME; else process.env.HOME = before;
+    if (cotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = cotalHome;
+  }
+}
+
 /** Registry output decoding and PowerShell quoting, independent of the host OS. */
 function windowsHomeTextCells(): void {
+  const asked: string[] = [], macos = (answer: { status: number | null; stdout: string } | undefined, account = () => ({ homedir: "/Users/ana" })) =>
+    macosServiceEnvironment({}, account, (file, args) => { asked.push([file, ...args].join(" ")); return answer && { ...answer, detail: "" }; });
+  check("N10 a macOS account that can't be looked up is unknown and breaks nothing", macos({ status: 0, stdout: "" }, () => { throw new Error("no such account"); }) === undefined);
+  const none = macos({ status: 0, stdout: "" }), forAll = macos({ status: 0, stdout: "/Users/ana/my cotal\n" });
+  check("N10 the macOS service has the account's home and the COTAL_HOME that launchd gives every program", none?.get("HOME") === "/Users/ana" && !none.has("COTAL_HOME") && forAll?.get("COTAL_HOME") === "/Users/ana/my cotal"
+    && asked.length === 2 && asked.every(line => line === "/bin/launchctl getenv COTAL_HOME"), { asked });
+  check("N10 a launchd that doesn't answer leaves the macOS service unknown", macos(undefined) === undefined && macos({ status: 1, stdout: "" }) === undefined);
   const profile = "D:\\Users\\José";
   const json = windowsHomeJson(profile);
   check("N10 UTF-8 registry output preserves a non-ASCII profile", parseWindowsHome(Buffer.from(json, "utf8").toString("utf8"))?.profile === profile);
@@ -2420,6 +2509,11 @@ function windowsRegistryLayers(base: string, profile: string, redirected: NodeJS
   const userAccount = parseWindowsHome(windowsHomeJson(profile, machine, user));
   check("N10 user home overrides the machine home", userAccount?.cotalHome === user.COTAL_HOME
     && decideHome(userShell, userAccount) === undefined && decideHome(machineShell, userAccount)?.message.includes(user.COTAL_HOME) === true);
+  const local = join(profile, "AppData", "Local"), terminal = { ...userShell, LOCALAPPDATA: local }, fromTheApp = decideHome(terminal, userAccount, true);
+  check("N10 the app's service never gets the account's home, so its command refuses there", decideHome(terminal, userAccount) === undefined
+    && fromTheApp?.code === "CONFLICT" && fromTheApp.message.includes(user.COTAL_HOME) && fromTheApp.message.includes(join(local, "Cotal")));
+  check("N10 the step it prints is the shell's own", fromTheApp?.remedy === "Run `Remove-Item Env:COTAL_HOME` in PowerShell, then run the same command again."
+    && decideHome({ LOCALAPPDATA: local }, userAccount, true) === undefined);
 }
 
 /** Both parents exist, but neither spelling has a Cotal child to resolve. */

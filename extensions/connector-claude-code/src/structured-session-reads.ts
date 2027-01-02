@@ -9,6 +9,7 @@ import { NativeRefused, type NativeReadPage, type NativeReadQuery, type NativeSe
 import type { AskClaude } from "./claude-initialize.js";
 import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot, claudeRecordTitled, hasClaudeProjectOverride, type ClaudeLocalStore } from "./saved-session-record.js";
 import { projectClaudeSavedSessions } from "./saved-sessions.js";
+import { hasSessionPackage } from "./session-package.js";
 import { claudeCheckpointRow, claudeHistoryRow } from "./structured-history-rows.js";
 import { ClaudeControlRefused } from "./structured-transport.js";
 
@@ -66,7 +67,7 @@ async function isolatedHistory(reader: string, cwd: string, store: ClaudeLocalSt
 /** Admit only the profile captured before the native child starts. A changed store never rebinds. */
 export async function bindStructuredSessionReads(cwd: string, childEnv: NodeJS.ProcessEnv, reader: string, currentId: string,
   checkpointInputs: () => ReadonlySet<string> | undefined): Promise<StructuredSessionReads | undefined> {
-  if (!isAbsolute(reader) || hasClaudeProjectOverride(childEnv) || await realpath(cwd) !== cwd) return undefined;
+  if (!isAbsolute(reader) || !hasSessionPackage(reader) || hasClaudeProjectOverride(childEnv) || await realpath(cwd) !== cwd) return undefined;
   const env = { HOME: childEnv.HOME, CLAUDE_CONFIG_DIR: childEnv.CLAUDE_CONFIG_DIR, DO_NOT_TRACK: "1" };
   const store = await claudeLocalStore(cwd, env);
   if (!store?.initialized) return undefined;

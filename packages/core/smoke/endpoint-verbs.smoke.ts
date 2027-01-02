@@ -22,7 +22,7 @@ import { connect, headers } from "@nats-io/transport-node";
 import type { NatsConnection, Subscription } from "@nats-io/transport-node";
 import {
   isReachable, EpEnvelopeError, respondedButUnbound, EP_UNBOUND_RESPONDER, unansweredRequest, registryReadFailed, EP_UNANSWERED,
-  compileContract,
+  compileContract, EP_BIND_REFUSED, replyRefusedBeforeEffect, type EpError,
   parseEpSubject, epReplySubject, epeSubject, spacePrefix,
   epCall, epCast, epWatchEvents, epScatter,
   type EpCaller, type EpVerbOp, type ParsedEpRequest, type FrozenInstance, type EpAttributedEvent,
@@ -62,11 +62,11 @@ const okReconcile = (m: Record<string, number>) => async () => new Map(Object.en
 // One crafted reply for a simulated instance. `endpoint` overrides the responder endpoint (the
 // wrong-endpoint probe); `ok:false` sends a structured app error; malformed `data` fails the boundary;
 // `status` forges a NATS status header (the 503-spoof probe) on the responder's OWN normal subject.
-interface CraftedReply { instanceId: string; epoch: number; ok: boolean; data?: unknown; endpoint?: string; delayMs?: number; status?: number }
+interface CraftedReply { instanceId: string; epoch: number; ok: boolean; data?: unknown; error?: EpError; endpoint?: string; delayMs?: number; status?: number }
 function publishReply(nc: NatsConnection, req: ParsedEpRequest, requestId: string, r: CraftedReply) {
   const subject = epReplySubject(SPACE, { endpoint: r.endpoint ?? req.endpoint, instanceId: r.instanceId, epoch: r.epoch, caller: req.caller, nonce: req.nonce });
   const env = r.ok ? { v: 1, id: requestId, ok: true, ...(r.data !== undefined ? { data: r.data } : {}) }
-                   : { v: 1, id: requestId, ok: false, error: { code: "failed-precondition", message: "app said no" } };
+                   : { v: 1, id: requestId, ok: false, error: r.error ?? { code: "failed-precondition", message: "app said no" } };
   nc.publish(subject, enc.encode(JSON.stringify(env)), r.status !== undefined ? { headers: headers(r.status, "No Responders") } : undefined);
 }
 function respond(nc: NatsConnection, filter: string, batch: (req: ParsedEpRequest, requestId: string, replyExpected: boolean) => CraftedReply[]): Subscription {
@@ -340,6 +340,41 @@ try {
       d?.answeredBy === IID && d?.boundTo === IID && d?.answeredEpoch === 9 && d?.heldEpoch === 3 && d?.reference === "bind" && d?.pinned === true, d);
     c("...and the message says the responder is a SUCCESSOR (answered 9 > bound 3): the handle is the stale side",
       e instanceof Error && /SUCCESSOR/.test(e.message) && !/SUPERSEDED incarnation/.test(e.message), e instanceof Error ? e.message.slice(0, 200) : e);
+  }
+  {
+    const boundTo = { instanceId: IID, epoch: 3 };
+    const servedBy = { instanceId: IID, epoch: 9 };
+    const error = { code: "expired", message: "the bound incarnation is different", outcome: "not-executed" } as const;
+    const marked = { ...error, details: [{ kind: EP_BIND_REFUSED, endpoint: ENDPOINT, command: "ping", boundTo, servedBy }] };
+    const call = (options: { acceptEpochBindRefusal?: boolean } = {}) =>
+      epCall(nc, SPACE, { mode: "inst", ...boundTo }, opFor({ bind: boundTo }), { deadlineMs: 500, ...options });
+    const stale = (error: unknown) => {
+      const detail = unboundDetail(error);
+      return error instanceof EpEnvelopeError && error.code === "expired" && detail?.answeredBy === IID
+        && detail.answeredEpoch === servedBy.epoch && detail.heldEpoch === boundTo.epoch;
+    };
+    const optIn = { acceptEpochBindRefusal: true };
+    for (const cell of [
+      { label: "epCall opt-in returns a verified not-executed bind refusal from another epoch", reply: { ...servedBy, ok: false, error: marked }, options: optIn, returns: true },
+      { label: "epCall opt-in still throws for a success from another epoch", reply: { ...servedBy, ok: true, data: { which: IID } }, options: optIn },
+      { label: "epCall opt-in still throws for an unmarked refusal from another epoch", reply: { ...servedBy, ok: false, error }, options: optIn },
+      { label: "epCall without opt-in still throws for a marked refusal from another epoch", reply: { ...servedBy, ok: false, error: marked } },
+    ]) {
+      const sub = respond(nc, instFilter, () => [cell.reply]);
+      try {
+        if (cell.returns) {
+          const result = await call(cell.options).then((reply) => ({ reply }), (error: unknown) => ({ error }));
+          const reply = "reply" in result ? result.reply : undefined;
+          c(cell.label, reply?.reply.ok === false && reply.reply.error.code === "expired" && replyRefusedBeforeEffect(reply.reply.error)
+            && reply.responder.instanceId === servedBy.instanceId && reply.responder.epoch === servedBy.epoch, result);
+        } else {
+          const error = await caught(() => call(cell.options));
+          c(cell.label, stale(error), error);
+        }
+      } finally {
+        await sub.drain();
+      }
+    }
   }
   {
     const sub = respond(nc, instFilter, () => [{ instanceId: "2".repeat(26), epoch: 3, ok: true, data: { which: "wrong" } }]); // replies as a DIFFERENT instance

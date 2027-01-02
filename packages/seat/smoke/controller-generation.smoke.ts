@@ -1,13 +1,14 @@
 /**
  * Custodian protocol v2: one controller per custodian, fenced by a claim generation.
  * Synthetic seats only: the child is a node process that appends every byte it reads to a file.
+ * E: what the note of a run says decides a takeover only when it is readable, of this run and asks for a stop.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { join } from "node:path";
 import { FrameReader, encodeFrame } from "../src/protocol.js";
-import { launchSeat, recordPath, seatId, type SeatRecord } from "../src/index.js";
+import { endingBytes, launchSeat, readRunEnding, recordPath, seatId, type RunEnding, type RunEndingTarget, type SeatRecord } from "../src/index.js";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") {
@@ -174,14 +175,15 @@ const sink = (name: string): string => {
 };
 const CHILD = "const fs=require('node:fs');process.stdin.setRawMode(true);process.stdin.on('data',(d)=>fs.appendFileSync(process.env.SINK,d));setInterval(()=>process.stdout.write('tick\\n'),100)";
 
-function launch(name: string): SeatRecord {
+function launch(name: string, ending?: RunEndingTarget, child = CHILD): SeatRecord {
   // The assignment is spread in, so the call also compiles against a launcher that does not know it.
   const assignment = { space: SPACE, managerInstanceId: MANAGER };
   const rec = launchSeat({
     root,
     name,
-    spec: { command: process.execPath, args: ["-e", CHILD], env: { PATH: process.env.PATH ?? "", SINK: sinkPath(name) } },
+    spec: { command: process.execPath, args: ["-e", child], env: { PATH: process.env.PATH ?? "", SINK: sinkPath(name) } },
     cwd: process.cwd(),
+    ...(ending ? { ending } : {}),
     ...assignment,
   });
   seats.push(rec);
@@ -356,11 +358,81 @@ async function claimWindow(): Promise<void> {
   check("D2 the child is still running", live(rec.childPid), state(rec.childPid));
 }
 
+const uid = (tag: string): string => tag.padEnd(32, "0");
+const noteBytes = (runId: string, state: RunEnding["state"], cause?: string): Buffer => endingBytes({
+  version: 1, lifecycleUid: uid("life"), instanceId: uid("instance"), runId, boot: "boot-under-test", host: "a".repeat(64), once: false,
+  recordDigest: null, state, at: 1, ...(cause ? { cause } : {}),
+});
+const noted = (target: RunEndingTarget): string => {
+  try {
+    const row = readRunEnding(target.path);
+    return `${row.runId === target.runId ? "this" : "other"}:${row.state}`;
+  } catch { return existsSync(target.path) ? "damaged" : "missing"; }
+};
+
+/** Launches a seat with a note, changes the note while no controller holds the seat, and takes the seat over. */
+async function takeOver(name: string, change: (target: RunEndingTarget) => void): Promise<{ rec: SeatRecord; target: RunEndingTarget; next: Wire; claim: Msg | undefined }> {
+  const target = { path: join(root, `${name}.note`), runId: uid(name) };
+  writeFileSync(target.path, noteBytes(target.runId, "running"), { mode: 0o600 });
+  const rec = launch(name, target);
+  const first = await bystander(rec);
+  await first.call("claim", { gen: 1 });
+  await first.call("release", { gen: 1 });
+  change(target);
+  const next = await bystander(rec);
+  return { rec, target, next, claim: await next.call("claim", { gen: 2 }) };
+}
+
+async function runNotes(): Promise<void> {
+  const over: Array<[string, string, (target: RunEndingTarget) => void, string]> = [
+    ["E1", "says that the run goes on", () => {}, "this:running"],
+    ["E2", "is missing", (target) => rmSync(target.path), "missing"],
+    ["E3", "is damaged", (target) => writeFileSync(target.path, Buffer.alloc(4096, "x")), "damaged"],
+    ["E4", "is of another run", (target) => writeFileSync(target.path, noteBytes(uid("other"), "requested", "sleep")), "other:requested"],
+    ["E5", "says that the run has ended", (target) => writeFileSync(target.path, noteBytes(target.runId, "shutdown", "manager-observed-exit")), "this:running"],
+  ];
+  for (const [id, what, change, after] of over) {
+    const { rec, target, next, claim } = await takeOver(id.toLowerCase(), change);
+    check(`${id} a running seat whose note ${what} is taken over, and its child lives`, granted(claim, 2) && live(rec.childPid), { claim, child: state(rec.childPid) });
+    check(`${id} its note then reads ${after}`, noted(target) === after, noted(target));
+    const stop = await next.call("stop", { mode: "graceful" });
+    check(`${id} the new controller's stop ends the child`, stop?.ok === true && (await until(() => !live(rec.childPid), 5_000)), { stop, child: state(rec.childPid) });
+  }
+  const asked = await takeOver("e6", (target) => writeFileSync(target.path, noteBytes(target.runId, "requested", "sleep")));
+  check("E6 a readable note of this run that asks for a stop refuses the takeover", asked.claim?.ok === false && asked.claim.error === "the seat has a recorded stop request", asked.claim);
+  check("E6 and the child ends", await until(() => !live(asked.rec.childPid), 5_000), state(asked.rec.childPid));
+
+  const slow = launch("e7", undefined, `process.on('SIGTERM',()=>{});${CHILD}`);
+  await until(() => existsSync(`/proc/${slow.childPid}`), 1_000);
+  await wait(500);
+  const holder = await bystander(slow);
+  await holder.call("claim", { gen: 1 });
+  await holder.call("stop", { mode: "graceful" });
+  await holder.call("release", { gen: 1 });
+  const during = await bystander(slow);
+  const claim = await during.call("claim", { gen: 2 });
+  check("E7 a stop that is under way refuses the takeover", claim?.ok === false && claim.error === "the seat is already stopping", claim);
+
+  const bound = process.env.COTAL_SEAT_UNATTENDED_MS;
+  process.env.COTAL_SEAT_UNATTENDED_MS = "1500";
+  try {
+    const kept = await takeOver("e8", (target) => rmSync(target.path));
+    // A controller closes its connection when its claim is refused.
+    if (kept.claim?.ok !== true) kept.next.sock?.destroy();
+    await wait(3_000);
+    check("E8 a seat taken over without a note is not ended as unattended", granted(kept.claim, 2) && live(kept.rec.childPid), { claim: kept.claim, child: state(kept.rec.childPid) });
+  } finally {
+    if (bound === undefined) delete process.env.COTAL_SEAT_UNATTENDED_MS;
+    else process.env.COTAL_SEAT_UNATTENDED_MS = bound;
+  }
+}
+
 try {
   await assignmentAndFences();
   await holderDeath();
   await v1Compatibility();
   await claimWindow();
+  await runNotes();
 } finally {
   for (const sock of sockets) sock.destroy();
   for (const proc of remotes) if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");

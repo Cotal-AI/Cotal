@@ -37,6 +37,8 @@ export interface Faults {
   omitChecksum: boolean;
   /** A range is served one byte later than signed. */
   shiftRange: boolean;
+  /** How far the store's clock is ahead of this computer's, in ms. */
+  clockAheadMs: number;
   /** Awaited before a stage or kept-copy read answers: a test pauses a request inside the store. */
   gate?: () => Promise<void>;
 }
@@ -47,7 +49,7 @@ export interface RangeClaims { method: "GET"; key: string; exp: number; offset: 
 const b64u = (b: Buffer | string): string => Buffer.from(b).toString("base64url");
 
 export class ReferenceObjectServer {
-  readonly faults: Faults = { stopped: false, dropUploadReply: false, omitChecksum: false, shiftRange: false };
+  readonly faults: Faults = { stopped: false, dropUploadReply: false, omitChecksum: false, shiftRange: false, clockAheadMs: 0 };
   private readonly key = randomBytes(32);
   private server: Server | undefined;
   private port = 0;
@@ -55,6 +57,9 @@ export class ReferenceObjectServer {
   constructor(readonly root: string) {
     mkdirSync(join(root, "objects"), { recursive: true });
   }
+
+  /** The store's own time. */
+  now(): number { return Date.now() + this.faults.clockAheadMs; }
 
   get origin(): string { return `http://127.0.0.1:${this.port}`; }
 
@@ -173,7 +178,7 @@ export class ReferenceObjectServer {
       const url = new URL(req.url ?? "/", this.origin);
       const claims = this.verify(url);
       if (claims === undefined || claims.method !== req.method) return end(res, 403, "the signature does not match");
-      if (Date.now() >= claims.exp) return end(res, 403, "the link has expired");
+      if (this.now() >= claims.exp) return end(res, 403, "the link has expired");
       if (claims.method === "PUT") return await this.upload(req, res, claims);
       return this.range(req, res, claims);
     } catch {

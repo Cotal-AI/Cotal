@@ -2,7 +2,7 @@
 import { goalKey } from "./turn-relay.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
-import { DEV_OWNER, EpEnvelopeError, GOAL_TERMINAL_STATES, actionContext, clearGoalIndex, commitSiblingIssuance, credentialIdOf, drainAndClose, ensureAuthorityStores, epAuthBucket, epeSubject, goalProgressTopic, inspectCredHealth, listGoalIndex, mintCreds, newIdentity, principalKey, readGoalSpec, readGoalStatus, recordsBucket, rejectionText, serveIssuanceGateKv, settleGoalUncertain, standaloneConnectOpts } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, GOAL_TERMINAL_STATES, actionContext, clearGoalIndex, commitSiblingIssuance, credentialIdOf, drainAndClose, ensureAuthorityStores, epAuthBucket, epeSubject, goalProgressTopic, inspectCredHealth, listGoalIndex, mintCreds, newIdentity, outlastOutages, principalKey, readGoalSpec, readGoalStatus, recordsBucket, rejectionText, serveIssuanceGateKv, settleGoalUncertain, standaloneConnectOpts } from "@cotal-ai/core";
 import type { ActionContext, EpIssuanceGate, GoalIndexEntry, GoalRef, Identity } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -146,6 +146,9 @@ export class GoalWriter {
       inboxPrefix: `_INBOX_${gw.identity.id}`,
       maxReconnectAttempts: -1,
     });
+    // An acceptance and an ending are several writes each. A goal that a lost answer left halfway would be refused to
+    // every later submission of it.
+    outlastOutages(nc, () => this.leaseStopping);
     nc.closed().then((err) => { void this.onGoalWriterConnectionClosed(err ?? undefined); });
     this.parts.brokerTransport.trackTransport(nc);
     gw.nc = nc;

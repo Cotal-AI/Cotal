@@ -1,19 +1,40 @@
-import { DEV_OWNER, EpEnvelopeError, firstCommandId, goalRefOf, principalKey, readGoalResult, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
-import type { ControlReply, EpCaller, EpCommandDef, EpErrorCode, EpServeContext } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, firstCommandId, goalRefOf, principalKey, readGoalResult, registry, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
+import type { Connector, ControlReply, EpCaller, EpCommandDef, EpErrorCode, EpServeContext } from "@cotal-ai/core";
 import { userAuthStateDir } from "@cotal-ai/workspace";
+import { readAgentSession } from "./agent-session.js";
 import { managerCommandDefs } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import { servedRequestSubject } from "./run-hosting.js";
+import type { AsleepSeatRecord } from "./resume.js";
 import type { ManagedAgent, StartAgentOpts } from "./seat-types.js";
 import type { TerminalInput } from "./terminal-input.js";
 import { listStaticSlotObservations, observeStaticSlot, renderStaticSlotObservation, STATIC_SLOT_READ_FAILED_DETAIL, StaticSlotReadError } from "./static-lifecycle.js";
 import type { TranscriptReceiveInput } from "./transcript-receive.js";
+import type { ChatReceiveInput, ChatSendInput } from "./session-transfer-contract.js";
 import { measureManagerVitals } from "./vitals.js";
 import { listHarnessCommands } from "./harness-commands.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.js";
+import { ManagerAgentApps } from "./manager-agent-apps.js";
+import { ManagerSkills } from "./manager-skills.js";
+import { sleepResult, wireRefusal } from "./sleep-dispatch.js";
+import { launchCredentialRefusal } from "./starter-channel-access.js";
+import { HOST_RESTART_DROP_DETAIL, hostRestartDropText, type HostRestartDrop } from "./host-restart-drops.js";
+import { checkManagerGrants, mayReadDroppedSeatReason } from "./current-grant.js";
+import { liveManagerEffectCheck } from "./live-ingress.js";
+
+// Convert a control failure into the structured error the serve boundary publishes.
+function unwrap(r: ControlReply): unknown {
+  if (r.ok) return r.data;
+  const { code = (r.code ?? "failed-precondition") as EpErrorCode, outcome } = wireRefusal(r);
+  throw new EpEnvelopeError(code, r.error ?? "the operation failed", r.details, outcome);
+}
+
+function notHeld(target: { owner: string; actor: string; lifecycleUid: string }): EpEnvelopeError {
+  return new EpEnvelopeError("expired", `target ${target.owner}.${target.actor} (lifecycle ${target.lifecycleUid}) is not held by this Manager`, undefined, "not-executed");
+}
 
 export function participantKey(owner: string, actor: string, uid: string): string {
   return `${owner}.${actor}.${uid}`;
@@ -27,6 +48,7 @@ export interface CommandDispatchDeps {
   occupancy: () => ReturnType<Manager["occupancy"]>;
   participants: () => Manager["participants"];
   resumeRequired: () => Manager["resumeRequired"];
+  resolveTarget: Manager["resolveServeTarget"];
   runHosting: () => Manager["runHosting"];
   transcripts: () => Manager["transcripts"];
   attachAuthorized: (...args: Parameters<Manager["attachAuthorized"]>) => ReturnType<Manager["attachAuthorized"]>;
@@ -35,8 +57,16 @@ export interface CommandDispatchDeps {
   authorizeRunAnswer: (...args: Parameters<Manager["authorizeRunAnswer"]>) => ReturnType<Manager["authorizeRunAnswer"]>;
   beginLifecycle: (...args: Parameters<Manager["beginLifecycle"]>) => ReturnType<Manager["beginLifecycle"]>;
   despawnAuthorized: (...args: Parameters<Manager["despawnAuthorized"]>) => ReturnType<Manager["despawnAuthorized"]>;
+  asleepRecord: (name: string) => AsleepSeatRecord | undefined;
+  asleepSessionId: (name: string, lifecycleUid: string) => string | undefined;
+  connectorOf: (name: string) => Promise<Pick<Connector, "confirmsSession">>;
+  asleepShownAs: (name: string) => string[];
+  confirmedRestartDrop: (name: string) => HostRestartDrop | undefined;
+  sleep: Manager["sleep"];
+  wake: Manager["wake"];
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
   findManagedByTarget: (...args: Parameters<Manager["findManagedByTarget"]>) => ReturnType<Manager["findManagedByTarget"]>;
+  localSkillExecution: () => boolean;
   inputAuthorized: (...args: Parameters<Manager["inputAuthorized"]>) => ReturnType<Manager["inputAuthorized"]>;
   interruptAuthorized: (...args: Parameters<TerminalInput["interruptAuthorized"]>) => ReturnType<TerminalInput["interruptAuthorized"]>;
   lifecycleMembershipRefusal: (...args: Parameters<Manager["lifecycleMembershipRefusal"]>) => ReturnType<Manager["lifecycleMembershipRefusal"]>;
@@ -84,6 +114,7 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
     occupancy: () => m["occupancy"](),
     participants: () => m["participants"],
     resumeRequired: () => m["resumeRequired"],
+    resolveTarget: (target) => m["resolveServeTarget"](target),
     runHosting: () => m["runHosting"],
     transcripts: () => m["transcripts"],
     attachAuthorized: (...args) => m["attachAuthorized"](...args),
@@ -92,8 +123,19 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
     authorizeRunAnswer: (...args) => m["authorizeRunAnswer"](...args),
     beginLifecycle: (...args) => m["beginLifecycle"](...args),
     despawnAuthorized: (...args) => m["despawnAuthorized"](...args),
+    asleepRecord: (name) => m["sleepComponent"].asleepEntry(name)?.record,
+    connectorOf: async (name) => registry.has("connector", name) ? registry.resolve<Connector>("connector", name) : m["resolveConnector"](name),
+    asleepSessionId: (name, lifecycleUid) => {
+      const record = m["sleepComponent"].asleepEntry(name)?.record;
+      return record?.agent.identity.lifecycleUid === lifecycleUid ? record.sleep.sessionId : undefined;
+    },
+    asleepShownAs: (name) => [...m["sleepComponent"].asleep.values()].map((entry) => entry.record.agent).filter((agent) => agent.displayName === name).map((agent) => agent.identity.lifecycleUid),
+    confirmedRestartDrop: (name) => m["sleepComponent"].confirmedRestartDrop(name),
+    sleep: (...args) => m.sleep(...args),
+    wake: (...args) => m.wake(...args),
     executionRefusal: (...args) => m["executionRefusal"](...args),
     findManagedByTarget: (...args) => m["findManagedByTarget"](...args),
+    localSkillExecution: () => m["execution"] !== "none" && !m["requiredRuntime"].spawnDelegated,
     inputAuthorized: (...args) => m["inputAuthorized"](...args),
     interruptAuthorized: (...args) => m["terminalInputComponent"].interruptAuthorized(...args),
     lifecycleMembershipRefusal: (...args) => m["lifecycleMembershipRefusal"](...args),
@@ -141,7 +183,13 @@ function spawnArgs(ctx: EpServeContext): Record<string, unknown> {
 
 /** The typed manager command table, the control admission both doors share, and the admin reach it reads. */
 export class CommandDispatch {
-  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
+  private readonly skills: ManagerSkills;
+  private readonly agentApps: ManagerAgentApps;
+
+  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {
+    this.skills = new ManagerSkills(config, deps.localSkillExecution, deps.findManagedByTarget, (id, uid) => deps.lifecycleMembershipRefusal(id, uid) !== undefined);
+    this.agentApps = new ManagerAgentApps(config, deps.localSkillExecution);
+  }
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
@@ -257,6 +305,11 @@ export class CommandDispatch {
     }
   }
 
+  /** The admin flag of one launch. A check that fails refuses the launch: it never reads as "not an admin". */
+  private async launchAdmin(caller: EpCaller): Promise<boolean> {
+    return this.epAdminReach(caller).catch((error: unknown) => { throw launchCredentialRefusal(error); });
+  }
+
   /** A targeted request's admin flag: mode `any` (the operator instrument's cross-agent form,
    *  rev 3) resolves through {@link epAdminReach}; a user-mode any-mode caller whose CURRENT
    *  ledger row lost `admin` since its rows were minted refuses loud rather than silently
@@ -265,14 +318,32 @@ export class CommandDispatch {
   private async epAnyModeAdmin(ctx: EpServeContext): Promise<boolean> {
     if (ctx.subject.target?.mode !== "any") return false;
     if (!(await this.epAdminReach(ctx.subject.caller)))
-      throw new EpEnvelopeError("permission-denied", `an any-mode ${ctx.subject.command} is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2)`);
+      throw new EpEnvelopeError("permission-denied", `an any-mode ${ctx.subject.command} is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2)`, undefined, "not-executed");
     return true;
+  }
+
+  private async refuseRestartDrop(name: string, ctx: EpServeContext, ownerFilter: string | undefined): Promise<void> {
+    const { caller } = ctx.subject;
+    if (!this.userMode || this.config.execution === "none" || this.lifecycleMembershipRefusal(principalKey(caller.owner, caller.actor).key, caller.uid)) return;
+    const drop = this.deps.confirmedRestartDrop(name);
+    const read = this.state.readCurrentGrant;
+    let allowed: boolean;
+    try {
+      // Hosted inspect already checked admin. Local inspect checks wake on every miss so the
+      // presence of a drop note does not determine whether it makes an authority call.
+      allowed = this.remoteAuthority ? ownerFilter === undefined
+        : read !== undefined && await mayReadDroppedSeatReason(read, this.config.space, ctx, drop?.owner ?? caller.owner);
+    } catch { return; }
+    if (allowed && drop && this.deps.confirmedRestartDrop(name)?.lifecycleUid === drop.lifecycleUid)
+      throw new EpEnvelopeError("failed-precondition", hostRestartDropText(drop),
+        [{ kind: HOST_RESTART_DROP_DETAIL }], "not-executed");
   }
 
   /** The row of the one agent that shows `name` on the mesh since a rename. Its row keeps the launch
    *  name, while a roster, and the presence lookup before a stop, give the name shown. */
   private rowShownAs(rows: ReturnType<Manager["list"]>, name: string): ReturnType<Manager["list"]>[number] | undefined {
     const shown = new Set([...this.agents.values()].filter((a) => a.displayName === name).map((a) => a.lifecycleUid));
+    for (const uid of this.deps.asleepShownAs(name)) shown.add(uid);
     const matches = rows.filter((row) => shown.has(row.lifecycleUid));
     if (matches.length > 1)
       throw new EpEnvelopeError("failed-precondition", `${matches.length} agents of this manager show the name "${name}"; name one by its launch name: ${matches.map((row) => row.name).join(", ")}`, undefined, "not-executed");
@@ -294,6 +365,16 @@ export class CommandDispatch {
       await authorizeManagerLimitChange(this.config, this.auth, ctx);
       return setManagerLimits(this.config, maxAgents, this.deps.occupancy().used);
     });
+  }
+
+  /** The four Skills commands, behind the same serve gate as the rest of the table. */
+  private skillHandlers(): Pick<Parameters<typeof managerCommandDefs>[0], "skillPackages" | "addSkillPackage" | "agentSkills" | "changeAgentSkills"> {
+    return {
+      skillPackages: (ctx) => this.serveGated(ctx, () => this.skills.packages(ctx)),
+      addSkillPackage: (ctx) => this.serveGated(ctx, () => this.skills.add(ctx)),
+      agentSkills: (ctx) => this.serveGated(ctx, () => this.skills.list(ctx)),
+      changeAgentSkills: (ctx) => this.serveGated(ctx, () => this.skills.change(ctx)),
+    };
   }
 
   /** The v0.4 typed command table: every ordinary handler runs the SHARED
@@ -324,15 +405,13 @@ export class CommandDispatch {
    *  admin tier allowed operator cross-owner redefine; (2) launch is owner-equality-only, above.
    *  Both are least-privilege reductions, never widenings. */
   managerServiceDefs(): EpCommandDef[] {
+    const spawnAdmin = new WeakMap<EpServeContext, boolean>();
+    return this.applyCurrentGrants(this.managerHandlers(spawnAdmin), spawnAdmin);
+  }
+
+  private managerHandlers(spawnAdmin: WeakMap<EpServeContext, boolean>): ReturnType<typeof managerCommandDefs> {
     const args = (ctx: EpServeContext): Record<string, unknown> => (ctx.request.args ?? {}) as Record<string, unknown>;
     const callerOf = (ctx: EpServeContext): string => principalKey(ctx.subject.caller.owner, ctx.subject.caller.actor).key;
-    // A ctl-core failure reply becomes the §13.3 structured error the serve boundary publishes.
-    // The data half of a failure reply (e.g. a degraded resume result) rides the error MESSAGE
-    // only — the action model gives failures a typed channel.
-    const unwrap = (r: ControlReply): unknown => {
-      if (!r.ok) throw new EpEnvelopeError((r.code ?? "failed-precondition") as EpErrorCode, r.error ?? "the operation failed", r.details, r.outcome);
-      return r.data;
-    };
     // The admin-family serve gate: every `manager.admin`-class
     // command re-checks operator reach AT SERVE TIME - static: true (the mint boundary already
     // gates the rows to instruments); user mesh: the caller's CURRENT ledger scope must still
@@ -344,24 +423,33 @@ export class CommandDispatch {
         throw new EpEnvelopeError("permission-denied", `${ctx.subject.command} is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2)`, undefined, "not-executed");
       return fn();
     };
-    const targetAgent = (ctx: EpServeContext): ManagedAgent => {
+    const targetAgent = (ctx: EpServeContext, allowFailedStop = false): ManagedAgent => {
       if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
       const t = ctx.request.target!; // targeted commands only: the serve boundary enforced body-target presence + fresh currency
       const a = this.findManagedByTarget(t);
-      if (!a) throw new EpEnvelopeError("expired", `target ${t.owner}.${t.actor} (lifecycle ${t.lifecycleUid}) is not a live managed agent of this manager`, undefined, "not-executed");
-      return a;
+      if (a) return a;
+      if (allowFailedStop) {
+        const failed = this.parts.seatStop.failedExplicitStop(t.owner, t.actor);
+        if (failed?.lifecycleUid === t.lifecycleUid && this.deps.resolveTarget(t)?.lifecycleUid === t.lifecycleUid) return failed;
+      }
+      throw new EpEnvelopeError("expired", `target ${t.owner}.${t.actor} (lifecycle ${t.lifecycleUid}) is not a live managed agent of this manager`, undefined, "not-executed");
     };
     return managerCommandDefs({
       agentApps: (ctx) => this.serveGated(ctx, () => this.serveAgentApps(ctx)),
+      agentAppManage: (ctx) => this.serveGated(ctx, () => this.agentApps.serve("manage", ctx)),
+      agentAppAccount: (ctx) => this.serveGated(ctx, () => this.agentApps.serve("account", ctx)),
+      ...this.skillHandlers(),
       vitals: (ctx) => this.serveGated(ctx, () => measureManagerVitals()),
       setLimits: (ctx) => this.serveSetLimits(ctx, args(ctx).maxAgents),
       status: (ctx) => this.serveStatus(ctx),
-      ps: (ctx) => this.serveGated(ctx, async () => this.list(await this.psOwnerFilter(ctx.subject.caller, false))),
+      ps: (ctx) => this.serveGated(ctx, async () => this.list(await this.psOwnerFilter(ctx.subject.caller, false), args(ctx).recovery === true)),
       inspect: (ctx) => this.serveGated(ctx, async () => {
         const name = String(args(ctx).name ?? "").trim();
-        const rows = this.list(await this.psOwnerFilter(ctx.subject.caller, false));
+        const ownerFilter = await this.psOwnerFilter(ctx.subject.caller, false);
+        const rows = this.list(ownerFilter, args(ctx).recovery === true);
         const row = rows.find((x) => x.name === name) ?? this.rowShownAs(rows, name);
         if (!row) {
+          await this.refuseRestartDrop(name, ctx, ownerFilter);
           // The live hit above stays entirely local. Only a miss widens into durable static state,
           // where `not-found` is honest only after the slot read itself succeeds and returns absent.
           // User-mode lifecycles have no manager-local mgrslot row; their per-name projection remains
@@ -393,7 +481,8 @@ export class CommandDispatch {
             if (observed !== undefined && observed.slotPhase !== "retired")
               throw new EpEnvelopeError("failed-precondition", `no live agent "${name}"; durable state contradicts absence ${renderStaticSlotObservation(observed)}`, [observed]);
           }
-          throw new EpEnvelopeError("not-found", `no agent "${name}"`, undefined, "not-executed");
+          const waits = this.config.waitingStarts, comes = waits?.has(name) && (ownerFilter === undefined || waits.get(name) === ownerFilter);
+          throw new EpEnvelopeError("not-found", comes ? `no agent "${name}" yet: it starts by itself once its name is free, and \`cotal down\` ends that wait` : `no agent "${name}"`, undefined, "not-executed");
         }
         return row;
       }),
@@ -443,6 +532,7 @@ export class CommandDispatch {
       resolveCwd: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.resolveSpawnCwd(args(ctx).cwd)),
       harnessCommands: (ctx) => this.serveGated(ctx, () => listHarnessCommands(args(ctx), this.parts, this.config.workspaceRoot)),
       harnessSessions: (ctx) => this.serveGated(ctx, () => this.serveHarnessSessions(ctx)),
+      ...this.sessionTransferHandlers(),
       resolveAgent: (ctx) => this.serveGated(ctx, async () => {
         if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
         const persona = await this.spawnPersona(args(ctx) as Pick<StartAgentOpts, "name" | "config" | "agent" | "defaultAgent">, callerOf(ctx), ctx.subject.caller);
@@ -455,13 +545,25 @@ export class CommandDispatch {
       // follows owner-domain reach on a user mesh. Resolve the caller's admin tier once for
       // the residual cross-owner case; opStart decides before connector resolution or grant
       // mutation. Static meshes resolve true and nothing changes.
-      spawn: (ctx) => this.loggedSpawnRefusal(ctx, () => this.serveGated(ctx, async () => this.serveSpawnGoal(ctx, async (h) => this.opStart(spawnArgs(ctx), callerOf(ctx), await this.epAdminReach(ctx.subject.caller), h, ctx.subject.route, ctx.subject.caller, servedRequestSubject(this.config.space, ctx))))),
+      spawn: (ctx) => this.loggedSpawnRefusal(ctx, () => this.serveGated(ctx, () => this.serveSpawnGoal(ctx, async (hooks) => {
+        const check = liveManagerEffectCheck(ctx);
+        const admin = check && !this.userMode ? false : spawnAdmin.get(ctx) ?? await this.launchAdmin(ctx.subject.caller);
+        return this.opStart(spawnArgs(ctx), callerOf(ctx), admin, check ? { ...hooks, beforeEffect: check } : hooks,
+          ctx.subject.route, ctx.subject.caller, servedRequestSubject(this.config.space, ctx));
+      }))),
       despawn: (ctx) => this.serveGated(ctx, async () => {
-        const a = targetAgent(ctx);
+        const a = targetAgent(ctx, true);
         const denied = await this.authorizeNamed(a, callerOf(ctx), await this.epAnyModeAdmin(ctx), ctx.subject.caller);
         if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
         return unwrap(await this.despawnAuthorized(a, args(ctx).graceful !== false, true, callerOf(ctx)));
       }),
+      stopKeepChat: (ctx) => this.serveGated(ctx, () => {
+        if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+        return this.serveStopKeepChat(ctx, targetAgent(ctx, true));
+      }),
+      agentSession: (ctx) => this.serveGated(ctx, () => this.serveAgentSession(ctx)),
+      sleep: (ctx) => this.serveSleepWake(ctx, "sleep"),
+      wake: (ctx) => this.serveSleepWake(ctx, "wake"),
       attach: (ctx) => this.serveGated(ctx, async () => {
         const a = targetAgent(ctx);
         const denied = await this.authorizeNamed(a, callerOf(ctx), await this.epAnyModeAdmin(ctx), ctx.subject.caller);
@@ -493,8 +595,8 @@ export class CommandDispatch {
           const denied = await this.authorizeNamed(target.agent, callerOf(ctx), await this.epAnyModeAdmin(ctx), ctx.subject.caller);
           if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
         } else {
-          const admitted = this.runHosting?.admittedCaller(ctx.subject.caller);
-          if (!admitted || admitted.owner !== target.participant.owner || admitted.actor !== target.participant.actor || admitted.uid !== target.participant.uid)
+          const runId = this.runHosting?.selfParticipantRun(ctx.subject.caller, target.participant);
+          if (!runId || !await this.runHosting?.participantAdmission(runId, ctx.subject.caller, target.participant))
             throw new EpEnvelopeError("permission-denied", "a personal participant may be turned only by the workflow run admitted for that exact owner, actor and lifecycle", undefined, "not-executed");
           if (!this.remoteAuthority?.authorizeParticipation)
             throw new EpEnvelopeError("unimplemented", "the issuing host supplies no closed personal participation authorization", undefined, "not-executed");
@@ -502,11 +604,16 @@ export class CommandDispatch {
             owner: target.participant.owner,
             actor: target.participant.actor,
             lifecycleUid: target.participant.uid,
+          }).catch(() => {
+            throw new EpEnvelopeError("unavailable", "the issuing host's personal participation authority could not be read", undefined, "not-executed");
           });
           if (!authorized) {
             this.participants.delete(participantKey(target.participant.owner, target.participant.actor, target.participant.uid));
             throw new EpEnvelopeError("permission-denied", "the exact personal lifecycle is no longer foreground-authorized with run scope", undefined, "not-executed");
           }
+          const current = this.turnTarget(ctx);
+          if (current.kind !== "personal" || current.name !== target.name)
+            throw new EpEnvelopeError("expired", "the personal participant changed during authorization", undefined, "not-executed");
         }
         return this.serveTurnGoal(ctx, target);
       }),
@@ -555,10 +662,26 @@ export class CommandDispatch {
       // Manifest `launch` is an ACTION through the SAME chokepoint as spawn -
       // the manifest resolve + owner-equality authz run in opLaunch's accept path, then the goal
       // drives progress + terminal. The acceptance floor is the allocated identity + goal coords.
-      launch: (ctx) => this.serveGated(ctx, () => this.serveSpawnGoal(ctx, (h) => this.opLaunch(args(ctx), callerOf(ctx), false, h, ctx.subject.route))),
+      launch: (ctx) => this.loggedSpawnRefusal(ctx, () => this.serveGated(ctx, () => this.serveSpawnGoal(ctx, (h) => this.opLaunch(args(ctx), callerOf(ctx), false, h, ctx.subject.route)))),
       resumePreserved: (ctx) => adminGated(ctx, async () => unwrap(await this.opResumePreserved(args(ctx)))),
       commitResume: (ctx) => adminGated(ctx, async () => unwrap(await this.opCommitResume(args(ctx)))),
       finalizeResume: (ctx) => adminGated(ctx, async () => unwrap(await this.opFinalizeResume(args(ctx)))),
+      ...this.workflowRunHandlers(args),
+      preparePreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("preparePreservation", args(ctx)))),
+      commitPreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("commitPreservation", args(ctx)))),
+      abortPreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("abortPreservation", args(ctx)))),
+      transcriptReceive: (ctx) => this.serveGated(ctx, () => adminGated(ctx, () => {
+        if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
+        if (!this.transcripts)
+          throw new EpEnvelopeError("failed-precondition", "transcript-receive: this manager does not receive carried transcripts (its remote authority issues no transfer reader)");
+        return this.transcripts.receive(args(ctx) as unknown as TranscriptReceiveInput);
+      })),
+    });
+  }
+
+  private workflowRunHandlers(args: (ctx: EpServeContext) => Record<string, unknown>): Pick<Parameters<typeof managerCommandDefs>[0],
+    "runStart" | "runStartKeyed" | "runSubmissionStatus" | "runResume" | "runCancel" | "runAnswer" | "runStatus" | "runPs"> {
+    return {
       // The workflow-run family (SPEC 14.3): the manager hosts the driver. Reach is the broker's
       // (`run` capability / privileged instrument rows); the serve gate is the maintenance fence.
       runStart: (ctx) => this.serveGated(ctx, () => this.runHost().start(ctx, args(ctx) as { source: string; file?: string; timeout?: string })),
@@ -579,15 +702,100 @@ export class CommandDispatch {
       }),
       runStatus: (ctx) => this.serveGated(ctx, () => this.runHost().status(args(ctx) as { runId: string; endpoint?: string; journal?: { offset: number }; outline?: boolean }, ctx)),
       runPs: (ctx) => this.serveGated(ctx, () => this.runHost().list(args(ctx) as { endpoint?: string; page?: { limit?: number; cursor?: string } }, ctx)),
-      preparePreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("preparePreservation", args(ctx)))),
-      commitPreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("commitPreservation", args(ctx)))),
-      abortPreservation: (ctx) => adminGated(ctx, async () => unwrap(await this.opPreservationCtl("abortPreservation", args(ctx)))),
-      transcriptReceive: (ctx) => this.serveGated(ctx, () => adminGated(ctx, () => {
-        if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
-        if (!this.transcripts)
-          throw new EpEnvelopeError("failed-precondition", "transcript-receive: this manager does not receive carried transcripts (its remote authority issues no transfer reader)");
-        return this.transcripts.receive(args(ctx) as unknown as TranscriptReceiveInput);
-      })),
+    };
+  }
+
+  private applyCurrentGrants(defs: ReturnType<typeof managerCommandDefs>, spawnAdmin: WeakMap<EpServeContext, boolean>): EpCommandDef[] {
+    return checkManagerGrants(defs, this.state.readCurrentGrant, spawnAdmin, this.deps.resolveTarget, this.remoteAuthority ? {
+      hasRunEnrollment: (caller) => this.runHosting?.runAdmission(caller) !== undefined,
+      hostsRunAnswerCaller: (caller) => {
+        const key = principalKey(caller.owner, caller.actor).key;
+        return [...this.agents.values()].some(agent => agent.lifecycleUid === caller.uid &&
+          this.managedPrincipal(agent) === key);
+      },
+    } : undefined, this.config.liveManagerAuthority !== undefined, ctx => {
+      const { caller, target } = ctx.subject;
+      if (target?.mode !== "owner" || !ctx.request.target) return false;
+      const helper = this.findManagedByTarget(ctx.request.target);
+      const principal = principalKey(caller.owner, caller.actor).key;
+      return helper?.spawner === principal && helper.spawnerLifecycleUid === caller.uid;
+    });
+  }
+
+  private async serveStopKeepChat(ctx: EpServeContext, a: ManagedAgent): Promise<unknown> {
+    const epCaller = ctx.subject.caller;
+    const caller = principalKey(epCaller.owner, epCaller.actor).key;
+    const denied = await this.authorizeNamed(a, caller, await this.epAnyModeAdmin(ctx), epCaller);
+    if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+    const owner = a.userOwner ?? (this.userMode ? undefined : DEV_OWNER);
+    const mayRead = epCaller.owner === owner && (this.userMode
+      ? ctx.subject.target?.mode === "owner" && this.config.remoteAuthority?.owner === owner : true);
+    const reply = await this.parts.seatStop.stopKeepingChat(a, caller, mayRead
+      ? chat => this.parts.seatLaunch.harnessSessions.offerStopped(epCaller, a.agent, a.launch.cwd, chat) : undefined);
+    if (!reply.ok) throw new EpEnvelopeError((reply.code ?? "failed-precondition") as EpErrorCode,
+      reply.error ?? "the requested running lifecycle is no longer available", reply.details, reply.outcome);
+    return reply.data;
+  }
+
+  /** `agent-session`, for whoever may stop this agent. */
+  private serveAgentSession(ctx: EpServeContext): ReturnType<typeof readAgentSession> {
+    if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+    const target = ctx.request.target!, epCaller = ctx.subject.caller;
+    const caller = principalKey(epCaller.owner, epCaller.actor).key;
+    return readAgentSession({
+      held: () => {
+        const agent = this.findManagedByTarget(target);
+        if (!agent) throw notHeld(target);
+        return agent;
+      },
+      running: (name) => this.agents.get(name),
+      asleep: this.deps.asleepRecord,
+      connector: this.deps.connectorOf,
+      authorize: async (agent) => {
+        const denied = await this.authorizeNamed(agent, caller, await this.epAnyModeAdmin(ctx), epCaller) ?? this.lifecycleMembershipRefusal(caller);
+        if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+      },
+    });
+  }
+
+  private serveSleepWake(ctx: EpServeContext, command: "sleep" | "wake"): Promise<unknown> {
+    return this.serveGated(ctx, async () => {
+      if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+      const target = ctx.request.target!;
+      const agent = this.findManagedByTarget(target);
+      if (!agent) throw notHeld(target);
+      const caller = principalKey(ctx.subject.caller.owner, ctx.subject.caller.actor).key;
+      const current = () => {
+        const resolved = this.findManagedByTarget(target);
+        const running = this.agents.get(agent.name);
+        if (resolved?.name !== agent.name || (running && running !== resolved)) throw notHeld(target);
+        return resolved;
+      };
+      const authorized = {
+        // `confirmTarget` is the access check. The caller itself says who asks, for this computer's Full access rule.
+        caller, admin: true, epCaller: ctx.subject.caller,
+        confirmTarget: async () => {
+          const admin = await this.epAnyModeAdmin(ctx);
+          const denied = await this.authorizeNamed(current(), caller, admin, ctx.subject.caller);
+          if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+        },
+        recheckTarget: () => {
+          current();
+          const denied = this.lifecycleMembershipRefusal(caller);
+          if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+        },
+        mayTarget: async (other: ManagedAgent) => !await this.authorizeNamed(other, caller, await this.epAnyModeAdmin(ctx), ctx.subject.caller),
+      };
+      const { now, check } = (ctx.request.args ?? {}) as { now?: true; check?: true };
+      const privateSessionIds = () => {
+        const running = this.agents.get(agent.name);
+        return [running?.lifecycleUid === agent.lifecycleUid ? running.launch.sessionId : undefined, this.deps.asleepSessionId(agent.name, agent.lifecycleUid)];
+      };
+      const before = privateSessionIds();
+      const reply = command === "sleep"
+        ? await this.deps.sleep(agent.name, authorized, { now, check })
+        : await this.deps.wake(agent.name, authorized);
+      return sleepResult(command, reply, [...new Set([...before, ...privateSessionIds()])].filter((id): id is string => !!id));
     });
   }
 
@@ -599,6 +807,19 @@ export class CommandDispatch {
       throw new EpEnvelopeError("permission-denied", "Only the owner can read applications on this Manager instance.", undefined, "not-executed");
     try { return await this.config.readAgentApps(this.config.space, subject.instanceId); }
     catch { throw new EpEnvelopeError("unavailable", "The computer service could not confirm application versions."); }
+  }
+
+  /** `chat-receive` and `chat-send`. NONE serves no host. */
+  private sessionTransferHandlers() {
+    const transfers = (): ManagerParts["seatLaunch"]["sessionTransfers"] => {
+      if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+      return this.parts.seatLaunch.sessionTransfers;
+    };
+    const asked = <T>(ctx: EpServeContext) => [(ctx.request.args ?? {}) as unknown as T, ctx.subject.caller, servedRequestSubject(this.config.space, ctx)] as const;
+    return {
+      chatReceive: (ctx: EpServeContext) => this.serveGated(ctx, () => transfers().receive(...asked<ChatReceiveInput>(ctx))),
+      chatSend: (ctx: EpServeContext) => this.serveGated(ctx, () => transfers().send(...asked<ChatSendInput>(ctx))),
+    };
   }
 
   /** `harness-sessions`, for the caller the broker authenticated. NONE serves no host. */
@@ -617,13 +838,20 @@ export class CommandDispatch {
     const target = [...this.agents.values()].find((a) => this.managedPrincipal(a) === callerId);
     if (!target) return { ok: false, error: `self-stop: caller ${callerId} is not a managed agent` };
     const graceful = args.graceful !== false;
+    const proved = this.parts.seatStop.stopSelfWithProof(target, graceful);
+    if (proved) return proved;
+    const cause = { kind: "stopped-self" } as const;
+    // A start this stop cut short has no other terminal.
+    const endStart = (): void => { void this.parts.seatStop.cancelAgentGoal(target.name, graceful ? "graceful" : "terminate", cause); };
     // The stop frees the slot itself, so the exit watcher cannot reap the seat's children.
     this.parts.seatStop.reapChildrenOf(this.managedPrincipal(target));
     if (process.platform === "win32" && target.handle.kind === "pty") {
-      return this.stopWindowsSeat(target, graceful, true, { kind: "stopped-self" }).then(() => ({ ok: true, data: { name: target.name, stopped: true, graceful } }));
+      return this.stopWindowsSeat(target, graceful, true, cause).finally(endStart).then(() => ({ ok: true, data: { name: target.name, stopped: true, graceful } }));
     }
-    this.stopHandle(target, graceful, { kind: "stopped-self" });
-    this.parts.seatStop.trackStoppedHandle(target, true, { kind: "stopped-self" });
+    const failure = this.stopHandle(target, graceful, cause);
+    this.parts.seatStop.trackStoppedHandle(target, true, cause);
+    endStart();
+    if (failure !== undefined) return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: failure };
     return { ok: true, data: { name: target.name, stopped: true, graceful } };
   }
 }

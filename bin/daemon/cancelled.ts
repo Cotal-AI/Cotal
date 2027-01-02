@@ -3,8 +3,9 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
 
-export function cancelled(message = "You stopped this."): CommandFailure {
-  return new CommandFailure("refused", "USAGE_INVALID", message, { native: { code: "CANCELLED" } });
+/** `turnedOn` is false where a turn-on left nothing on, so nobody has to look for it. */
+export function cancelled(message = "You stopped this.", detail?: { readonly turnedOn: false }): CommandFailure {
+  return new CommandFailure("refused", "USAGE_INVALID", message, { native: { code: "CANCELLED", ...(detail ? { detail } : {}) } });
 }
 
 export function isCancelled(error: unknown): error is CommandFailure {

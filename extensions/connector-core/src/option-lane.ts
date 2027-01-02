@@ -16,6 +16,7 @@
  * write's late answer.
  */
 import { EpEnvelopeError, type EpErrorCode } from "@cotal-ai/core";
+import { AGENT_ASLEEP } from "./agent-asleep.js";
 
 /** How long a write's native call may take before it leaves the lane as unknown. */
 export const OPTION_WRITE_MS = 10_000;
@@ -259,6 +260,8 @@ export class OptionLane {
   private watching = false;
   private runtime: OptionRuntime | undefined;
   private admissionsPaused = false;
+  private asleep: () => boolean = () => false;
+  private answering = 0;
   private readonly pendingListeners = new Set<(pending: boolean) => void>();
   /** The connector the latest serve attached with. One serve of a runtime runs at a time (SPEC 13.21),
    *  so the latest is the live one; a serve that is still draining keeps its handlers on this lane. */
@@ -288,6 +291,11 @@ export class OptionLane {
   /** Whether this runtime has a reserved, active or unanswered setting write. */
   get hasPendingWrite(): boolean {
     return this.records.size > 0;
+  }
+
+  /** Whether a write is pending or its `set-option` has not answered yet, which it does after a read. */
+  get unanswered(): boolean {
+    return this.hasPendingWrite || this.answering > 0;
   }
 
   /** Fence new setting work while a live serve prepares a handoff. */
@@ -335,10 +343,12 @@ export class OptionLane {
    *  starts. While nothing is attached the lane admits nothing and refuses what waits; the writes still
    *  outstanding keep their records, so a re-serve of the same runtime shows them. Each attach moves
    *  `seq`: the connector may have changed while no serve watched it, so a list read under the new
-   *  serve never carries a counter an earlier serve's read carried. */
-  attach(dispatcher: OptionDispatcher | undefined, onSeq?: (seq: number) => void): () => void {
+   *  serve never carries a counter an earlier serve's read carried. While `asleep` answers true, no
+   *  write is taken: the agent agreed to sleep, and its next start would not have it. */
+  attach(dispatcher: OptionDispatcher | undefined, onSeq?: (seq: number) => void, asleep: () => boolean = () => false): () => void {
     this.attached++;
     this.dispatcher = dispatcher;
+    this.asleep = asleep;
     dispatcher?.bindExclusive?.((fn) => this.runExclusive(fn));
     dispatcher?.bindTrackedWrite?.((id, value, fn) => this.runTrackedWrite(id, value, fn));
     if (onSeq) this.seqListeners.add(onSeq);
@@ -430,7 +440,7 @@ export class OptionLane {
    *  rejection also means the lane cannot know whether the write was sent and leaves the record
    *  unsettled. A later definitive success, refusal or `lifecycle.settled()` ends that record. */
   runTrackedWrite<T>(id: string, value: OptionValue, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>): Promise<T> {
-    const early = this.refusalNow();
+    const early = this.refusalNow() ?? this.asleepRefusal();
     if (early) return Promise.reject(new EpEnvelopeError(early.code, early.message, undefined, "not-executed"));
     const held = this.records.get(id);
     if (held) return Promise.reject(new EpEnvelopeError("failed-precondition", "an earlier write to this option is not settled yet", undefined, "not-executed"));
@@ -453,7 +463,7 @@ export class OptionLane {
 
   /** Take a native write, keeping its record after the slot's bound until its own late settlement. */
   private takeTracked<T>(record: WriteRecord, fn: (lifecycle: OptionWriteLifecycle) => Promise<T>, release: () => void, resolve: (value: T) => void, reject: (error: unknown) => void): void {
-    const now = this.refusalNow();
+    const now = this.refusalNow() ?? this.asleepRefusal();
     if (now) {
       this.forget(record);
       release();
@@ -582,6 +592,10 @@ export class OptionLane {
     return undefined;
   }
 
+  private asleepRefusal(): OptionFailure | undefined {
+    return this.asleep() ? fail("unavailable", AGENT_ASLEEP) : undefined;
+  }
+
   /** `options`: steps 1 to 3, then a read in its turn. `signal` is the serve's: once it aborts, the
    *  read is refused rather than started. */
   options(budget: OptionBudget, self?: boolean, signal?: AbortSignal): Promise<OptionAnswer<OptionsOutput>> {
@@ -609,26 +623,29 @@ export class OptionLane {
     if (early) return Promise.resolve(early);
     const d = this.dispatcher!;
     if (!optionFlags(d).setOption) return Promise.resolve(fail("unimplemented", "this agent's connector reads its settings but does not write them"));
+    const asleep = this.asleepRefusal();
+    if (asleep) return Promise.resolve(asleep);
     const held = this.records.get(id);
     if (held) return Promise.resolve(fail("failed-precondition", "an earlier write to this option is not settled yet", "not-executed", { kind: OPTION_UNSETTLED_DETAIL, id, value: held.value }));
     if (this.records.size >= OPTION_RECORDS_MAX) return Promise.resolve(fail("resource-exhausted", `this agent holds ${OPTION_RECORDS_MAX} writes not yet settled`));
     if (this.remaining(budget) < OPTION_WRITE_MIN_BUDGET_MS) return Promise.resolve(fail("unavailable", "too little of the request's time is left to write the setting"));
     const record: WriteRecord = { id, value, phase: "reserved" };
     this.reserve(record);
-    return new Promise((resolve) => {
+    this.answering++;
+    return new Promise<OptionAnswer<SetOptionOutput>>((resolve) => {
       const drop = () => this.forget(record);
       this.enqueue({
         kind: "write", budget,
         start: (release) => this.take(record, budget, release, resolve, signal),
         refuse: () => { drop(); resolve(fail("unavailable", "the write did not get its turn in time")); },
       }, OPTION_WRITE_MIN_BUDGET_MS);
-    });
+    }).finally(() => { this.answering--; });
   }
 
   private take(record: WriteRecord, budget: OptionBudget, release: () => void, resolve: (a: OptionAnswer<SetOptionOutput>) => void, signal?: AbortSignal): void {
     // The connector may have stopped serving settings, or the serve may have begun to stop, while the
     // write waited: then it never reaches the harness.
-    const now = this.refusalNow(signal) ?? (optionFlags(this.dispatcher).setOption ? undefined : fail("unimplemented", "this agent's connector does not write its settings now"));
+    const now = this.refusalNow(signal) ?? (optionFlags(this.dispatcher).setOption ? undefined : fail("unimplemented", "this agent's connector does not write its settings now")) ?? this.asleepRefusal();
     if (now) {
       this.forget(record);
       release();

@@ -16,9 +16,19 @@ export interface ConnectorHolder {
 /** The current boot, so a holder from an earlier boot is known dead. Linux reads its boot id; macOS has a boot
  *  session id. Neither changes while a process lives, so it is read once. Elsewhere nothing is known. */
 let bootRead: { value: string | undefined } | undefined;
+export function isBootIdentity(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (process.platform === "win32") return /^(?:0|[1-9]\d{0,9})$/.test(value) && Number(value) <= 0xffffffff;
+  return (process.platform === "linux" || process.platform === "darwin") &&
+    /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
+}
+
 export function bootIdentity(): string | undefined {
   if (process.platform === "win32") {
-    try { return String(readWindowsBinding(binding => binding.bootId(), null)); }
+    try {
+      const value = String(readWindowsBinding(binding => binding.bootId(), null));
+      return isBootIdentity(value) ? value : undefined;
+    }
     catch { return undefined; }
   }
   if (bootRead) return bootRead.value;
@@ -26,8 +36,9 @@ export function bootIdentity(): string | undefined {
   try {
     value = process.platform === "darwin"
       ? execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }).trim() || undefined
-      : readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined;
+      : process.platform === "linux" ? readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined : undefined;
   } catch { value = undefined; }
+  if (!isBootIdentity(value)) value = undefined;
   bootRead = { value };
   return value;
 }
@@ -40,16 +51,17 @@ export function holderStart(pid: number): string | undefined {
 
 export function holderDead(holder: ConnectorHolder): boolean {
   const c = holder.custody;
-  if (!c || !Number.isSafeInteger(c.pid) || c.pid <= 0 || typeof c.start !== "string" || !c.start || typeof c.boot !== "string" || !c.boot) return false;
+  if (!c || !Number.isSafeInteger(c.pid) || c.pid <= 0 || typeof c.start !== "string" || !c.start || !isBootIdentity(c.boot)) return false;
   if (process.platform === "win32") {
-    if (!/^(?:0|[1-9]\d{0,9})$/.test(c.boot) || Number(c.boot) > 0xffffffff || !/^[1-9]\d{0,19}$/.test(c.start) || BigInt(c.start) > 0xffffffffffffffffn) return false;
+    if (!/^[1-9]\d{0,19}$/.test(c.start) || BigInt(c.start) > 0xffffffffffffffffn) return false;
     try {
       const { boot, start, exited } = windowsHolderEvidence(c.pid);
       return !!start && (String(boot) !== c.boot || start !== c.start || exited);
     } catch { return false; }
   }
-  const boot = bootIdentity();
+  const boot = bootIdentity()?.toLowerCase();
+  const storedBoot = c.boot.toLowerCase();
   const start = processStartToken(c.pid);
-  return (boot !== undefined && boot !== c.boot) || probeLiveness(c.pid) === "dead" ||
-    (boot === c.boot && start !== undefined && start !== c.start);
+  return (boot !== undefined && boot !== storedBoot) || probeLiveness(c.pid) === "dead" ||
+    (boot === storedBoot && start !== undefined && start !== c.start);
 }

@@ -37,7 +37,7 @@
  *   tick-error-lines         how many updater error lines the daemon wrote across two ticks
  *   daemon-alive-after-5s    the daemon with a live owner is still running 5 s after the record was damaged (the cell does not assert why not)
  *   status-paused            the daemon's status has automatic updates off and the one sentence as its last result
- *   status-next-attempt      the daemon's status advertises a next attempt (graded: none, and only when the control's status advertises one)
+ *   status-next-attempt      the daemon's status advertises a next attempt (graded: none)
  *   update-refuses           `cotal update` and `cotal update --self` exit 2 with LIFECYCLE_BLOCKED, print the one sentence once, and print nothing
  *                            that names the update command or the parser's text. Before the change the same commands ended with exit 3,
  *                            OPERATION_UNKNOWN and the parser's text; the move is the ruled one.
@@ -607,13 +607,12 @@ function gradeInPlace(arm: Arm, outcome: Outcome): void {
 }
 
 /** The two status cells of an arm whose record the daemon must pause on. */
-function gradeStatus(arm: Arm, outcome: Outcome, controlAdvertises: boolean): void {
+function gradeStatus(arm: Arm, outcome: Outcome): void {
   const pausedCell = `${arm.id}: the daemon's status is paused with the one sentence`;
   const nextCell = `${arm.id}: the daemon's status advertises no next attempt`;
   if (outcome.status === undefined) { notReached(pausedCell, "the daemon status was not read"); notReached(nextCell, "the daemon status was not read"); return; }
   check(pausedCell, outcome.status.paused);
-  if (!controlAdvertises) notReached(nextCell, "the control's status does not advertise a next attempt");
-  else check(nextCell, !outcome.status.nextAttempt);
+  check(nextCell, !outcome.status.nextAttempt);
 }
 
 if (!existsSync(cliEntry)) {
@@ -621,7 +620,6 @@ if (!existsSync(cliEntry)) {
 } else {
   let daemonPremise = true;
   let control: CheckRun | undefined;
-  let controlAdvertises = false;
   let controlPreferences: Outcome["preferences"];
   for (const arm of ARMS) {
     const outcome = await runArm(arm);
@@ -631,7 +629,6 @@ if (!existsSync(cliEntry)) {
       daemonPremise = outcome.daemonStarts;
       control = outcome.check;
       controlPreferences = outcome.preferences;
-      controlAdvertises = outcome.status?.nextAttempt === true;
       check(daemonCell, outcome.daemonStarts);
       check("control: the update command ends in one typed envelope that read what it could", readOnlyOutcome(control.outcome));
       continue;
@@ -644,7 +641,7 @@ if (!existsSync(cliEntry)) {
     const sameCell = `${arm.id}: the update command ends with the control's exit code and outcome`;
     const warningCell = `${arm.id}: the update command warns once, in the one sentence, and says nothing else about the record`;
     if (arm.id === "wide" || arm.id === "symlink") {
-      gradeStatus(arm, outcome, controlAdvertises);
+      gradeStatus(arm, outcome);
       if (!typed) notReached(warningCell, "the control has no typed envelope");
       else check(warningCell, outcome.check.warningLines === 1);
       check(`${arm.id}: the record is unchanged in place after the daemon's start`, outcome.afterStartup === true);
@@ -659,7 +656,7 @@ if (!existsSync(cliEntry)) {
     }
     gradeInPlace(arm, outcome);
     check(`${arm.id}: no parser error text and no line naming the update command reaches the output`, !outcome.rawText && outcome.commandLines === 0);
-    gradeStatus(arm, outcome, controlAdvertises);
+    gradeStatus(arm, outcome);
     const onceCell = `${arm.id}: cotal update --check in text prints the sentence once`;
     const versionCell = `${arm.id}: cotal version prints one line for the record`;
     if (outcome.printed === undefined) for (const name of [onceCell, versionCell]) notReached(name, "the damaged arm's text reads were not made");

@@ -104,6 +104,26 @@ if (process.platform !== "linux") {
   );
 }
 
+if (process.platform === "linux") {
+  // The background service replaces its own program at its start. What the new program writes must arrive where the
+  // first one wrote, and no other open file may come along.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "seat-replace-")));
+  try {
+    const script = join(dir, "replace.mjs"), other = join(dir, "other");
+    writeFileSync(other, "");
+    writeFileSync(script, `import { openSync, readdirSync, readlinkSync } from "node:fs"; import { createRequire } from "node:module";
+      const [, self, helper, other, second] = process.argv;
+      const held = () => readdirSync("/proc/self/fd").some(fd => { try { return readlinkSync("/proc/self/fd/" + fd) === other; } catch { return false; } });
+      if (!second) openSync(other, "r");
+      process.stdout.write((second ? "second" : "first") + " out, other file open: " + held() + "\\n"); process.stderr.write((second ? "second" : "first") + " error\\n");
+      if (!second) createRequire(self)(helper).execCurrentProcess([process.execPath, self, helper, other, "second"]);`);
+    const replaced = spawnSync(process.execPath, [script, nativeHelperPath(), other], { encoding: "utf8", timeout: 30_000, env: childEnv() });
+    check("a process that replaces its program keeps its standard output and error, and no other open file",
+      replaced.status === 0 && replaced.stdout === "first out, other file open: true\nsecond out, other file open: false\n" && replaced.stderr === "first error\nsecond error\n",
+      { status: replaced.status, stdout: replaced.stdout, stderr: replaced.stderr });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 {
   const here = dirname(fileURLToPath(import.meta.url));
   const pkgRoot = join(here, "..");
@@ -133,8 +153,8 @@ if (process.platform !== "linux") {
     !existsSync(join(pkgRoot, "binding.gyp")),
   );
   check(
-    "published files list is the prebuilt output, not the compiler sources",
-    JSON.stringify(manifest.files) === JSON.stringify(["dist", "build"]),
+    "published files list is the prebuilt output without its source maps, not the compiler sources",
+    JSON.stringify(manifest.files) === JSON.stringify(["dist", "!dist/**/*.map", "build"]),
     manifest.files,
   );
 

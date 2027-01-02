@@ -248,11 +248,15 @@
  *      sign_in_failed_itself page_offered=1 reply=OPERATION_FAILED:undefined says="The agent app operation could not finish."
  *  T3: it is finished in time. COUNT sign_in_finished page_offered=1 reply=signed-in says=undefined
  *  They add one check each, and the exact short address and its near misses add 16, bringing the Linux total from 276 to 295.
+ *  Cell 6c adds six about a computer that has only the Claude desktop app's own Claude Code: that copy is listed and signed in, not for
+ *  another package's connector, its version stays unreported to a space, a folder of the app that can't be read gives its reason, and an
+ *  installed Claude Code is used instead.
+ *  Cell 6d adds two about one that has only the ChatGPT desktop app's own Codex: the row is about that one, and says what can't be read.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpsServer } from "node:https";
 import { createConnection, createServer, type Socket } from "node:net";
 import { once } from "node:events";
@@ -260,20 +264,21 @@ import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { extensionsManifestPath, saveExtensionsManifest } from "@cotal-ai/workspace";
+import { extensionsManifestPath, isCommandFailure, saveExtensionsManifest } from "@cotal-ai/workspace";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { CLAUDE_PROVIDER_KEYS } from "../../extensions/connector-claude-code/src/provider-keys.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { linuxManagerHost } from "../daemon/manager-host-linux.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
-import { withAppChange, withServiceChange } from "../daemon/agent-app-admission.js";
+import { appChangeRunning, withAppChange, withAppRequest, withServiceChange } from "../daemon/agent-app-admission.js";
 import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
 import { installedVersion, statusReading } from "../daemon/agent-app-status.js";
-import { agentAppRequest, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
+import { agentAppRequest, agentApps, agentAppVersions, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "../daemon/worker-protocol.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
+import { CHATGPT, placed } from "../../packages/workspace/smoke/placed-app.js";
 
 if (process.platform === "win32") skipSuite("daemon-desktop-agent-apps: the recording curl and login-shell PATH are POSIX; Windows runs the real installers in the setup proof");
 const shell = basename(userInfo().shell ?? "");
@@ -299,7 +304,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "touch", "rm",
 }
 
 interface Frame { v: number; event: string; ok?: boolean; name?: string; line?: string; result?: Record<string, unknown>; error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown } } }
-interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true }
+interface App { name: string; title: string; maker?: string; state: string; version?: string; missing?: string[]; desktopApp?: string; unread?: string; unmanaged?: string; install?: { source: string; needs?: string[] }; signIn?: true }
 
 function isolated(name: string) {
   const dir = join(root, name);
@@ -585,6 +590,26 @@ function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 12
     child.stdin.write(`${JSON.stringify(body)}\n`);
     if (!leaveOpen) child.stdin.end();
   });
+}
+/** Repair's own step. It alone may restart the service, so that the service's own search path has a new app too. */
+async function pickUp(target: Isolated): Promise<Frame[]> {
+  const driver = join(target.dir, "pick-up-apps.mjs"), entry = (name: string) => JSON.stringify(new URL(`../dist/${name}.js`, import.meta.url).href);
+  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+  // Cotal is loaded before the driver names it as the program, so that it doesn't take itself for the command that was typed.
+  writeFileSync(driver, `await import(${entry("cotal")});
+const { pickUpAgentApps } = await import(${entry("daemon/desktop-app-routing")}), { daemonPaths } = await import(${entry("daemon/endpoint")});
+process.argv[1] = ${JSON.stringify(cli)};
+process.execArgv = [];
+const result = await pickUpAgentApps({ paths: daemonPaths(process.env, process.env.COTAL_HOME), version: ${JSON.stringify(version)} }, () => {});
+console.log(JSON.stringify({ v: 1, event: "result", ok: true, result }));
+`);
+  const child = spawn(node, [driver], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", err = "";
+  child.stdout.on("data", (chunk: Buffer) => { out += chunk; });
+  child.stderr.on("data", (chunk: Buffer) => { err += chunk; });
+  const [code] = await once(child, "close");
+  assert.equal(code, 0, `the pickup ended with ${code}\n${out}\n${err}`);
+  return out.trim().split("\n").map(line => JSON.parse(line) as Frame);
 }
 /** A request the cell can stop with the line the app sends. */
 function stoppable(target: Isolated, body: Record<string, unknown>) {
@@ -1424,19 +1449,30 @@ async function ownedInstall() {
     native.setState("active");
     const initial = await waitFor(() => running.status().catch(() => undefined), "owned daemon endpoint");
     assert.ok(initial.ok);
-    const installing = request(target, { op: "agent-app-install", name: "claude" });
-    const frames = await replaceForPickup(installing, target, service, native, () => running.stop(), next => { running = next; });
-    check(resultOf(frames).ok, `owned daemon installed Claude: ${JSON.stringify(frames)}`);
-    check(progressOf(frames, "claude")[0] === "Downloading the Claude Code installer from claude.ai", `service-authorized installer emitted download progress: ${JSON.stringify(frames)}`);
+    const frames = await request(target, { op: "agent-app-install", name: "claude" });
+    check(resultOf(frames).ok, `Claude installed beside the owned daemon: ${JSON.stringify(frames)}`);
+    check(progressOf(frames, "claude")[0] === "Downloading the Claude Code installer from claude.ai", `the installer emitted download progress: ${JSON.stringify(frames)}`);
     check(progressOf(frames, "claude").includes("progress 50%"), "the app gets the installer's own progress with a running service too");
-    check(readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length === 1, "one installer download through the owned daemon");
-    assert.deepEqual(resultOf(frames).result?.serviceRefresh, { state: "refreshed" }, JSON.stringify({ frames, actions: native.actions() })); checks++;
+    check(readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length === 1, "one installer download beside the owned daemon");
+    check(resultOf(frames).result?.serviceRefresh === undefined, "nothing is said about the service, since nothing has to happen to it");
+    const checked = await request(target, { op: "agent-apps" });
+    check(appsOf(checked).some(app => app.name === "claude" && app.version === "9.8.7") && resultOf(checked).result?.serviceRefresh === undefined, "Check again sees the installed Claude through the daemon that was running");
+    // A window from before an update asks this way until it is opened again, and waits for the word.
+    const older = await request(target, { op: "agent-apps", refresh: true });
+    check(appsOf(older).some(app => app.name === "claude" && app.version === "9.8.7"), "an older window's Check again sees it as well");
+    assert.deepEqual(resultOf(older).result?.serviceRefresh, { state: "refreshed" }, JSON.stringify(older)); checks++;
+    const now = await running.status();
+    check(native.actions().length === 0 && now.ok && now.result.pid === initial.result.pid && now.result.startedAt === initial.result.startedAt
+      && readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt,
+      `none of them changes the service: its process, start time, unit and receipt stay: ${JSON.stringify({ actions: native.actions(), now })}`);
+    // Repair may restart it, so that its own search path has the app's folder too.
+    const repaired = await replaceForPickup(pickUp(target), target, service, native, () => running.stop(), next => { running = next; });
+    assert.deepEqual(resultOf(repaired).result?.serviceRefresh, { state: "refreshed" }, JSON.stringify({ repaired, actions: native.actions() })); checks++;
     assert.deepEqual(native.actions(), ["daemon-reload", "stop", "start"]); checks++;
     const current = await running.status();
     check(current.ok && current.result.pid !== initial.result.pid, "the replacement daemon owns the service endpoint");
-    const checked = await request(target, { op: "agent-apps", refresh: true });
-    check(appsOf(checked).some(app => app.name === "claude" && app.version === "9.8.7"), "Check again sees the installed Claude from the fresh daemon");
-    check(native.actions().length === 3 && native.state() === "active", "Check again does not restart a service that already picked up Claude");
+    assert.deepEqual(resultOf(await pickUp(target)).result?.serviceRefresh, { state: "refreshed" }); checks++;
+    check(native.actions().length === 3 && native.state() === "active", "a second Repair does not restart a service that already picked up Claude");
   } finally { await running.stop(); }
 }
 
@@ -1479,6 +1515,10 @@ async function checkAgainAfterSeat() {
   let seatRunning = true;
   void seatExited.then(() => { seatRunning = false; });
   const requests: string[] = [];
+  const signIns: (() => void)[] = [];
+  const own = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+  // How the service's agent hosts are: one that runs the seat, from before an update or not.
+  let hosts: { space: string; pid?: number; managerVersion?: string }[] | undefined = [{ space: "acme", pid: process.pid }];
   const daemon = createServer(peer => {
     peer.setEncoding("utf8");
     let buffer = "";
@@ -1489,9 +1529,13 @@ async function checkAgainAfterSeat() {
       const { id, v, op, refresh } = JSON.parse(buffer.slice(0, newline));
       buffer = buffer.slice(newline + 1);
       requests.push(op);
+      if (op === "agent-app-sign-in") {
+        signIns.push(() => { peer.write(`${JSON.stringify({ id, v, ok: true, result: { app: { name: "codex", title: "Codex", state: "signed-in" } } })}\n`); });
+        return;
+      }
       const result = op === "agent-apps" ? { apps: [], management: "service", serviceAppPickup: true,
         ...(refresh && existsSync(join(bin, "claude")) ? { serviceRefreshNeeded: true, serviceAppDirs: [bin] } : {}) }
-        : { state: "ready", protocol: 1, version: JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 0 };
+        : { state: "ready", protocol: 1, version: own, pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 0, ...(hosts ? { managers: hosts } : {}) };
       const reply = op === "managers-prepare-restart" && seatRunning ? { ok: false, error: { code: "SEATS_ACTIVE", message: "hosted Manager holds 1 active seat" } } : { ok: true, result };
       peer.write(`${JSON.stringify({ id, v, ...reply })}\n`);
     });
@@ -1503,21 +1547,53 @@ async function checkAgainAfterSeat() {
   let running: ReturnType<typeof launchService> | undefined;
   try {
     native.setState("active");
+    const untouched = () => seatRunning && native.actions().length === 0 && readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt;
     const installing = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
-    assert.deepEqual(installing.result?.serviceRefresh, { state: "pending", reason: "agents-running" }, JSON.stringify(installing)); checks++;
-    check(seatRunning && native.actions().length === 0 && readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt,
-      "the active seat keeps the unit and service untouched");
-    // The pickup restarts the service, which would end another app change the service runs. The last one to finish picks up.
+    check(installing.ok && installing.result?.serviceRefresh === undefined, `an install beside a running seat has nothing to wait for: ${JSON.stringify(installing)}`);
+    check(resultOf(await request(target, { op: "agent-apps" })).result?.serviceRefresh === undefined, "nor has Check again");
+    // An older window waits for this word. It is true only where every agent host that runs finds new apps itself.
+    for (const [now, word] of [
+      [[{ space: "acme", pid: process.pid }], { state: "refreshed" }],
+      [[], { state: "refreshed" }],
+      [[{ space: "acme", pid: process.pid, managerVersion: "0.207.0" }, { space: "beta", managerVersion: "0.100.0" }], { state: "refreshed" }],
+      [[{ space: "acme", pid: process.pid }, { space: "beta", pid: process.pid, managerVersion: "0.206.9" }], { state: "pending", reason: "unconfirmed" }],
+      [[{ space: "acme", pid: process.pid, managerVersion: "unknown" }], { state: "pending", reason: "unconfirmed" }],
+      [undefined, { state: "pending", reason: "unconfirmed" }],
+    ] as const) {
+      hosts = now && [...now];
+      const older = resultOf(await request(target, { op: "agent-apps", refresh: true }));
+      assert.deepEqual(older.result?.serviceRefresh, word, `${JSON.stringify(now)}: ${JSON.stringify(older)}`); checks++;
+    }
+    check(untouched() && !requests.includes("managers-prepare-restart"), "none of them asks for a restart, and the unit, the receipt and the seat stay");
+    // Repair may restart the service, and never under a running agent.
+    assert.deepEqual(resultOf(await pickUp(target)).result?.serviceRefresh, { state: "pending", reason: "agents-running" }); checks++;
+    check(requests.includes("managers-prepare-restart") && untouched(), "the active seat keeps the unit and service untouched");
+    // That restart would end another app change the service runs.
     const asked = requests.length;
     await withAppChange(paths, "codex", async () => {
-      const during = resultOf(await request(target, { op: "agent-apps", refresh: true }));
-      assert.deepEqual(during.result?.serviceRefresh, { state: "pending", reason: "apps-changing" }, JSON.stringify(during)); checks++;
+      assert.deepEqual(resultOf(await pickUp(target)).result?.serviceRefresh, { state: "pending", reason: "apps-changing" }); checks++;
     });
     check(!requests.slice(asked).includes("managers-prepare-restart") && native.actions().length === 0, "a pickup during another app change asks for no restart");
+    // The service holds no lock for a sign-in until it has taken the request. A restart at that moment would end it all the same.
+    const signIn = request(target, { op: "agent-app-sign-in", name: "codex" });
+    await waitFor(() => signIns[0], "the sign-in at the service");
+    const beforeLook = requests.length;
+    const meanwhile = resultOf(await pickUp(target));
+    signIns[0]!();
+    const signedIn = resultOf(await signIn);
+    check(JSON.stringify(meanwhile.result?.serviceRefresh) === JSON.stringify({ state: "pending", reason: "apps-changing" }) && !requests.slice(beforeLook).includes("managers-prepare-restart"),
+      `a pickup during a sign-in that the service has not taken yet asks for no restart: ${JSON.stringify(meanwhile)}`);
+    check(signedIn.ok, "that sign-in ends as the service says");
+    // An app's name may end like anything that Cotal writes beside a name. Each app still has its own two locks, and a look for changes sees both.
+    const during = async () => appChangeRunning(paths), longest = "a".repeat(64);
+    const sideBySide = [appChangeRunning(paths), await withAppRequest(paths, "codex", during), await withAppChange(paths, "codex", during),
+      await withAppRequest(paths, "codex", () => withAppChange(paths, "codex", during)), await withAppRequest(paths, "codex", () => withAppChange(paths, "codex-asked", during)),
+      await withAppRequest(paths, longest, during), await withAppChange(paths, longest, during), appChangeRunning(paths)];
+    check(JSON.stringify(sideBySide) === JSON.stringify([false, true, true, true, true, true, true, false]), `a request for one app holds no other app's lock: ${sideBySide.join()}`);
+    for (const name of [`${longest}a`, "codex.asked"]) for (const take of [withAppChange, withAppRequest]) await assert.rejects(take(paths, name, during), /invalid agent app name/);
     seat.kill("SIGTERM");
     await seatExited;
-    // The renderer's status-driven retry emits the same refresh request as Check again.
-    const frames = await replaceForPickup(request(target, { op: "agent-apps", refresh: true }), target, service, native, stop, next => { running = next; });
+    const frames = await replaceForPickup(pickUp(target), target, service, native, stop, next => { running = next; });
     assert.deepEqual(resultOf(frames).result?.serviceRefresh, { state: "refreshed" }, JSON.stringify(frames)); checks++;
     check(requests.filter(op => op === "managers-prepare-restart").length === 2, "both pickup attempts prove seat safety");
     const current = await running?.status();
@@ -1528,6 +1604,57 @@ async function checkAgainAfterSeat() {
     await seatExited;
     await stop();
     await running?.stop();
+  }
+}
+
+/** Remove and Sign out go to a service that this version can answer for. In every other state they say which, and nothing is sent. */
+async function serviceForRemoval() {
+  const own = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
+  const row = { name: "claude", title: "Claude Code", state: "signed-in", version: "1.0.0", update: true, remove: true };
+  for (const [kind, version] of [["own", own], ["older", "0.240.0"], ["newer", "99.0.0"], ["foreground", own]] as const) {
+    const target = isolated(`removal-${kind}`), native = fakeSystemd(target);
+    const paths = kind === "foreground" ? daemonPaths(target.env, target.env.COTAL_HOME) : recordService(target).paths;
+    for (const dir of [paths.state, paths.dir!]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const lifetime = holdLifetime(paths.lock), requests: string[] = [];
+    const daemon = createServer(peer => {
+      let buffer = "";
+      peer.setEncoding("utf8").on("data", (chunk: string) => {
+        buffer += chunk;
+        const newline = buffer.indexOf("\n");
+        if (newline === -1) return;
+        const { id, v, op } = JSON.parse(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+        requests.push(op);
+        const result = op === "agent-apps" ? { apps: [row], management: "service", serviceAppPickup: true }
+          : op === "agent-app-update" ? { app: { ...row, version: "2.0.0" } } : op === "agent-app-remove" ? { app: { name: "claude", title: "Claude Code", state: "missing" } }
+          : { state: "ready", protocol: 1, version, pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 0 };
+        peer.write(`${JSON.stringify({ id, v, ok: true, result })}\n`);
+      });
+    });
+    await new Promise<void>(resolve => daemon.listen(paths.socket, resolve));
+    chmodSync(paths.socket, 0o600);
+    lifetime.publishing(generationOf(paths.socket));
+    try {
+      if (kind !== "foreground") {
+        native.setState("active");
+        const listed = appsOf(await request(target, { op: "agent-apps" })) as (App & { update?: true; remove?: true })[];
+        assert.deepEqual(listed.map(({ name, update, remove }) => [name, update, remove]), [["claude", true, kind === "own" ? true : undefined]], `the list of the ${kind} service`); checks++;
+        const updated = resultOf(await request(target, { op: "agent-app-update", name: "claude" })), app = updated.result?.app as (App & { remove?: true }) | undefined;
+        assert.deepEqual([app?.version, app?.remove], ["2.0.0", kind === "own" ? true : undefined], `an update through the ${kind} service: ${JSON.stringify(updated)}`); checks++;
+      }
+      const removed = resultOf(await request(target, { op: "agent-app-remove", name: "claude" }));
+      if (kind === "own") check(removed.ok && requests.includes("agent-app-remove"), `the service of this version removes: ${JSON.stringify(removed)}`);
+      else assert.deepEqual([removed.error?.code, removed.error?.native?.code, requests.includes("agent-app-remove")],
+        ["LIFECYCLE_BLOCKED", { older: "APP_OLDER_SERVICE", newer: "APP_VERSION_CONFLICT", foreground: "APP_FOREGROUND" }[kind], false], `the ${kind} service is named and gets no removal: ${JSON.stringify(removed)}`), checks++;
+      if (kind === "foreground") {
+        target.env.COTAL_DESKTOP_MAIN_WINDOW = "1";
+        const signedOut = resultOf(await request(target, { op: "agent-app-sign-out", name: "claude", stop: [] }));
+        assert.deepEqual([signedOut.error?.code, signedOut.error?.native?.code, requests.includes("agent-app-sign-out")], ["LIFECYCLE_BLOCKED", "APP_FOREGROUND", false], JSON.stringify(signedOut)); checks++;
+      }
+    } finally {
+      await new Promise<void>(resolve => { daemon.close(() => resolve()); });
+      lifetime.release();
+    }
   }
 }
 
@@ -1607,15 +1734,35 @@ async function bridgeDeathDuringInstall() {
   }
 }
 
-/** An install needs nothing from the background service. Whatever state the service is in, the app is installed, and the answer
- *  says that the service has not picked it up yet. */
+/** An install needs nothing from the background service. Whatever state the service is in, the app is installed. */
 async function installsAnyway(target: Isolated, management: string) {
   const listed = resultOf(await request(target, { op: "agent-apps", refresh: true }));
   check(listed.ok && listed.result?.management === management, `${management} discovery: ${JSON.stringify(listed)}`);
   const installed = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
   check(installed.ok && (installed.result?.app as App | undefined)?.version === "9.8.7", `${management} does not stop an install: ${JSON.stringify(installed)}`);
-  assert.deepEqual(installed.result?.serviceRefresh, { state: "pending", reason: "unconfirmed" }, JSON.stringify(installed)); checks++;
+  check(!listed.result?.serviceRefresh && !installed.result?.serviceRefresh, `nothing is said about a service that this copy doesn't run: ${JSON.stringify({ listed, installed })}`);
   return { listed, installed };
+}
+
+/** A computer without Cotal's folder, on which that folder appears while the list asks the system, as it does when somebody starts the
+ *  service by hand. The folder alone is what the list goes by: it doesn't look for the service in it. */
+async function startedByHand() {
+  const target = isolated("by-hand"), paths = daemonPaths(target.env, target.env.COTAL_HOME);
+  const slow = join(target.dir, "native-slow"), asked = join(target.dir, "native-asked"), systemctl = join(target.dir, "native", "systemctl");
+  renameSync(systemctl, `${systemctl}.real`);
+  writeFileSync(systemctl, `#!/bin/sh\ncase "$*" in *LoadState*) : > "${asked}"; while [ -e "${slow}" ]; do sleep 0.05; done ;; esac\nexec "$0.real" "$@"\n`, { mode: 0o700 });
+  writeFileSync(slow, "");
+  const listing = request(target, { op: "agent-apps" });
+  await waitFor(() => existsSync(asked), "the list to ask the system about the service");
+  check(!existsSync(paths.state), "the list makes no folder while it asks");
+  mkdirSync(paths.state, { recursive: true, mode: 0o700 });
+  const starting = holdLifetime(paths.lock);
+  rmSync(slow);
+  const listed = resultOf(await listing);
+  starting.release();
+  check(listed.ok && listed.result?.management === "checking", `where the service's folder appears meanwhile, the list doesn't say that there is no service: ${JSON.stringify(listed).slice(0, 300)}`);
+  const after = resultOf(await request(target, { op: "agent-apps" }));
+  check(after.ok && after.result?.management === "local", `the next look finds the folder without a service in it: ${JSON.stringify(after).slice(0, 300)}`);
 }
 
 async function foreignOwnerCells() {
@@ -1689,7 +1836,7 @@ esac`;
 const PRIVATE_EMAIL = "synthetic.person@example.invalid";
 const PRIVATE_ORG = "Synthetic Organisation Name";
 
-const STATUS_CELLS = 61;
+const STATUS_CELLS = 62;
 
 type SpawnCell = "sign-in" | "status" | "shell" | "curl" | "curl-missing";
 
@@ -1796,7 +1943,7 @@ function spawnFailureCells() {
 }
 
 const focused = new Map([
-  ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat],
+  ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat], ["--removal-service", serviceForRemoval],
   ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],
 ]).get(process.argv[2] ?? "");
 
@@ -1992,6 +2139,14 @@ async function accountDigestCells(cell: (name: string, run: () => Promise<void>)
     writeFileSync(codex, `#!/bin/sh\nprintf 'Not logged in\\n' >&2\nexit 1\n`, { mode: 0o700 });
     const got = await statusReading(["codex", "login", "status"], codex, sys);
     check(got.reading === "out" && sameKeys(got, ["reading"]), `the return holds ${Object.keys(got).join(",")} and reading ${got.reading}`);
+  });
+  await cell("status: Codex says whether it uses an account or a key, and no part of the key is returned", async () => {
+    const codex = join(folder, "codex");
+    for (const [line, use] of [["Logged in using ChatGPT", "account"], ["API key configured - sk-made-***12345", "key"], ["Logged in using an API key - sk-made-***12345", "key"], ["Logged in using access token", undefined], ["WARNING: made up", undefined]] as const) {
+      writeFileSync(codex, `#!/bin/sh\nprintf '%s\\n' '${line}' >&2\nexit 0\n`, { mode: 0o700 });
+      const got = await statusReading(["codex", "login", "status"], codex, sys);
+      check(got.reading === "in" && got.use === use && sameKeys(got, use ? ["reading", "use"] : ["reading"]) && !JSON.stringify(got).includes("sk-"), `"${line.slice(0, 18)}" gave ${JSON.stringify(got)}`);
+    }
   });
   await cell("digest: neither raw value reaches what the reader writes or returns", async () => {
     const written: string[] = [];
@@ -2223,6 +2378,8 @@ async function standardCells() {
     const end = resultOf(frames);
     check(end.ok === true, `agent-apps answers: ${JSON.stringify(end)}`);
     check(end.result?.management === "local", `an unseeded profile with no service has local management (management=${String(end.result?.management)}${end.error?.native ? `, native=${end.error.native.code}` : ""})`);
+    // The app asks for the list when it opens, so looking must not leave Cotal's folder on a computer it was never set up on.
+    if (process.platform !== "win32") check(!existsSync(daemonPaths(target.env, target.env.COTAL_HOME).state), "listing the apps leaves no background service folder behind");
     const apps = appsOf(frames);
     assert.deepEqual(apps.map(app => app.name).sort(), ["claude", "codex", "hermes", "jcode", "opencode", "pi"]); checks++;
     const claude = apps.find(app => app.name === "claude")!;
@@ -2299,6 +2456,107 @@ async function standardCells() {
     const unknown = resultOf(await request(target, { op: "agent-app-install", name: "nonesuch" }));
     check(unknown.ok === false && unknown.error?.code === "TARGET_NOT_FOUND", JSON.stringify(unknown));
   }
+  // Cell 6b: a connector whose agents no Manager can start on this system says so in its row, installed or not, and Cotal doesn't install its app.
+  // One that names another system, or a limit Cotal doesn't know, is like any other.
+  {
+    const limited = isolated("limits"), manifest = join(limited.dir, "config", "cotal", "extensions", "extensions.json");
+    const limits = { never: { [process.platform]: "never" }, terminal: { [process.platform]: "terminal" }, elsewhere: { win32: "never" }, odd: { [process.platform]: "false" }, none: undefined };
+    const from = { script: "https://limits.invalid/install", shell: "sh", binDir: "~/.local/bin" }, second = join(limited.dir, "second");
+    mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+    writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "@elsewhere/limits", version: "1.0.0", spec: "file:/work/limits", commands: [], provides: Object.keys(limits).map(name => ({ kind: "connector", name })),
+      connectors: Object.entries(limits).map(([name, unmanagedOn]) => ({ name, requires: [name], eventPlane: false, install: { title: name, maker: name, installers: { linux: from, darwin: from }, update: { linux: { kind: "installer" }, darwin: { kind: "installer" } } }, ...(unmanagedOn ? { unmanagedOn } : {}) })) }] }), { mode: 0o600 });
+    mkdirSync(second, { mode: 0o700 });
+    for (const program of [join(limited.dir, "native", "terminal"), join(second, "elsewhere")]) writeFileSync(program, "#!/bin/sh\necho 1.2.3\n", { mode: 0o700 });
+    for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(limited.home, profile), `export PATH="${second}:${limited.env.PATH}"\n`, { mode: 0o600 });
+    const rows = appsOf(await request(limited, { op: "agent-apps" }));
+    assert.deepEqual(rows.map(({ name, state, unmanaged, install }) => [name, state, unmanaged, install?.source]).sort(), [["elsewhere", "installed", undefined, "limits.invalid"], ["never", "missing", "never", undefined],
+      ["none", "missing", undefined, "limits.invalid"], ["odd", "missing", undefined, "limits.invalid"], ["terminal", "installed", "terminal", undefined]]); checks++;
+    const refused = resultOf(await request(limited, { op: "agent-app-install", name: "never" }));
+    check(refused.ok === false && refused.error?.code === "UNSUPPORTED" && !existsSync(limited.env.CURL_CALLS!), `an app whose agents can't start here is not installed: ${JSON.stringify(refused)}`);
+    // The service's own PATH has neither program. Only the app whose agents can start here is a reason to start the service again.
+    const saved = Object.fromEntries(["HOME", "XDG_CONFIG_HOME", "PATH"].map(name => [name, process.env[name]]));
+    Object.assign(process.env, { HOME: limited.home, XDG_CONFIG_HOME: limited.env.XDG_CONFIG_HOME, PATH: sys });
+    try {
+      const looked = await agentAppRequest({ op: "agent-apps", refresh: true }, "service", () => {});
+      check("apps" in looked && looked.apps.find(app => app.name === "terminal")?.state === "installed" && JSON.stringify(looked.serviceAppDirs) === JSON.stringify([second]), `the service takes up only an app it can use: ${JSON.stringify(looked)}`);
+      // Both are installed, and both would be updated by the maker's installer.
+      const updated = (name: string) => agentAppRequest({ op: "agent-app-update", name }, "service", () => {}, { paths: daemonPaths(limited.env, limited.env.COTAL_HOME) }).then(() => undefined, (error: unknown) => isCommandFailure(error) ? [error.outcome, error.code, error.message] : error);
+      const [here, there] = [await updated("terminal"), await updated("elsewhere")];
+      check(JSON.stringify(here) === JSON.stringify(["refused", "UNSUPPORTED", "Cotal doesn't update terminal on this operating system"]) && JSON.stringify(there) === JSON.stringify(["failed", "OPERATION_FAILED", "elsewhere update could not finish."]),
+        `an app whose agents can't start here is not updated either, and the other one gets as far as its installer: ${JSON.stringify([here, there])}`);
+    } finally { for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+  }
+  // Cell 6c: only the Claude desktop app is on this computer. Its own copy of Claude Code is listed, signed in and used.
+  {
+    const only = isolated("claude-desktop-app");
+    const store = join(process.platform === "darwin" ? join(only.home, "Library", "Application Support", "Claude") : join(only.env.XDG_CONFIG_HOME!, "Claude"), "claude-code");
+    const folder = join(store, "2.1.340", "0123456789ab"), copy = join(folder, ...(process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"]));
+    mkdirSync(dirname(copy), { recursive: true });
+    writeFileSync(join(folder, ".verified"), "");
+    // The app replaces its copy while the person signs in.
+    const next = copy.replace("2.1.340", "2.1.341");
+    const replaced = `mkdir -p "${dirname(next)}"; cat "$0" > "${next}"; chmod 755 "${next}"; touch "${folder.replace("2.1.340", "2.1.341")}/.verified"; rm -r "${join(store, "2.1.340")}"`;
+    writeFileSync(copy, `#!/bin/sh\n${claudeStub.replace("9.8.7", "2.1.340").replace('touch "$HOME/.signed-in"', `touch "$HOME/.signed-in" "$HOME/.signed-in-by-copy"; ${replaced}`)}\n`, { mode: 0o700 });
+    const listed = async () => appsOf(await request(only, { op: "agent-apps" })).find(app => app.name === "claude");
+    const seen = (row: App | undefined) => ({ state: row?.state, version: row?.version, missing: row?.missing, desktopApp: row?.desktopApp, unread: row?.unread });
+    const row = { state: "signed-out", version: "2.1.340", missing: undefined, desktopApp: "Claude", unread: undefined };
+    assert.deepEqual(seen(await listed()), row, "the row is about the desktop app's copy"); checks++;
+    // What a space is told about the versions here. The Manager may refuse the copy, and this look can't tell.
+    const before = Object.keys(only.env).map(name => [name, process.env[name]] as const);
+    const version = async () => (await agentAppVersions(() => {})).apps.find(app => app.name === "claude");
+    let copyOnly: unknown, neither: unknown;
+    try {
+      Object.assign(process.env, only.env);
+      copyOnly = await version();
+      renameSync(store, `${store}-aside`);
+      neither = await version();
+    } finally {
+      for (const [name, value] of before) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    }
+    assert.deepEqual([copyOnly, neither], [{ name: "claude", state: "unreported" }, { name: "claude", state: "missing" }], "the copy's version is not reported to a space"); checks++;
+    symlinkSync(store, store);
+    const unread = await listed();
+    rmSync(store);
+    renameSync(`${store}-aside`, store);
+    assert.deepEqual(seen(unread), { state: "missing", version: undefined, missing: ["claude"], desktopApp: "Claude", unread: `${store} can't be read (ELOOP)` }, "an app's folder that can't be read is said, not passed over"); checks++;
+    // Another package's connector may use the same name. The copy is not for it, so it runs only what PATH finds.
+    const manifest = join(only.dir, "config", "cotal", "extensions", "extensions.json");
+    mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+    writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "@elsewhere/claude", version: "1.0.0", spec: "file:/work/claude", commands: [], provides: [{ kind: "connector", name: "claude" }], connectors: [{ name: "claude", requires: ["claude"], eventPlane: false }] }] }), { mode: 0o600 });
+    const elsewhere = await listed();
+    rmSync(manifest);
+    assert.deepEqual(seen(elsewhere), { state: "missing", version: undefined, missing: ["claude"], desktopApp: undefined, unread: undefined }, "another package's connector of that name doesn't get the copy"); checks++;
+    const signedIn = resultOf(await request(only, { op: "agent-app-sign-in", name: "claude" }));
+    assert.deepEqual([seen(signedIn.result?.app as App | undefined), existsSync(join(only.home, ".signed-in-by-copy"))], [{ ...row, state: "signed-in" }, true], `the sign-in runs the desktop app's copy, and the row is about the one that the app put in its place meanwhile: ${JSON.stringify(signedIn)}`); checks++;
+    assert.deepEqual([existsSync(copy), existsSync(next)], [false, true], "control: the app replaced it"); checks++;
+    installer(only, "claude.ai", "claude", claudeStub);
+    const own = resultOf(await request(only, { op: "agent-app-install", name: "claude" }));
+    assert.deepEqual(seen(own.result?.app as App | undefined), { state: "signed-in", version: "9.8.7", missing: undefined, desktopApp: undefined, unread: undefined }, `an installed Claude Code is used instead: ${JSON.stringify(own)}`); checks++;
+  }
+  // Cell 6d: only the ChatGPT desktop app is on this computer. Its folder is the system's, so a stand-in answers for it, and its Codex runs.
+  {
+    const only = isolated("chatgpt-desktop-app"), app = join(realpathSync.native(only.dir), "ChatGPT"), codex = join(app, CHATGPT.codex.slice(CHATGPT.folder.length + 1));
+    mkdirSync(dirname(codex), { recursive: true });
+    writeFileSync(codex, `#!/bin/sh\ncase "$1 $2" in\n  "--version ") echo "codex-cli 0.180.0";;\n  "login status") echo "Not logged in" >&2; exit 1;;\n  *) exit 1;;\nesac\n`, { mode: 0o700 });
+    // The caller's own choice of a Codex and of its folder is not this computer's.
+    const chosen = ["COTAL_CODEX_BIN", "CODEX_HOME"], before = [...Object.keys(only.env), ...chosen].map(name => [name, process.env[name]] as const);
+    const listed = async () => {
+      const row = (await agentApps()).find(item => item.name === "codex");
+      return { state: row?.state, version: row?.version, missing: row?.missing, desktopApp: row?.desktopApp, unread: row?.unread, reported: (await agentAppVersions(() => {})).apps.find(item => item.name === "codex") };
+    };
+    try {
+      Object.assign(process.env, only.env);
+      for (const name of chosen) delete process.env[name];
+      await placed(CHATGPT.folder, app, async () => {
+        assert.deepEqual(await listed(), { state: "signed-out", version: "0.180.0", missing: undefined, desktopApp: "ChatGPT", unread: undefined, reported: { name: "codex", state: "unreported" } }, "the row is about the ChatGPT app's Codex"); checks++;
+        rmSync(codex);
+        symlinkSync(codex, codex);
+        assert.deepEqual(await listed(), { state: "missing", version: undefined, missing: ["codex"], desktopApp: "ChatGPT", unread: `${CHATGPT.codex} can't be read (ELOOP)`, reported: { name: "codex", state: "unreported" } }, "a Codex that can't be looked at is said, not passed over"); checks++;
+      });
+    } finally {
+      for (const [name, value] of before) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    }
+  }
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
   {
     writeFileSync(join(target.home, ".local", "bin", "codex"), `#!/bin/sh\ncase "$1 $2" in\n  "--version ") echo "codex-cli 0.1.0";;\n  "login status") exit 1;;\n  "login ") echo "Starting local login server"; exec sleep 600;;\nesac\n`, { mode: 0o700 });
@@ -2328,8 +2586,10 @@ async function standardCells() {
     await stopBeforeExitSeen();
     await stopDecidedWhenItComes();
     await foreignOwnerCells();
+    await startedByHand();
     await ownedInstall();
     await checkAgainAfterSeat();
+    await serviceForRemoval();
     await startupDuringInstall();
     await bridgeDeathDuringInstall();
     await managerLaunchDropsProviderNames();
@@ -2345,13 +2605,23 @@ async function routingCells(target: Isolated) {
     const systemctlCalls = join(target.dir, "systemctl.calls");
     const nativeState = join(target.dir, "native-state");
     writeFileSync(nativeState, "activating\n");
-    writeFileSync(join(target.dir, "native", "systemctl"), `#!/bin/sh\nif [ "$*" = "--user show-environment" ]; then printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME"; exit 0; fi\nif [ "$*" = "--user show --no-pager --property=ActiveState --value cotal-daemon.service" ]; then cat "${nativeState}"; exit $?; fi\nprintf '%s\\n' "$*" >> "${systemctlCalls}"\nexit 99\n`, { mode: 0o700 });
+    const slow = join(target.dir, "native-slow"), asked = join(target.dir, "native-asked");
+    writeFileSync(join(target.dir, "native", "systemctl"), `#!/bin/sh\nif [ "$*" = "--user show-environment" ]; then printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME"; exit 0; fi\nif [ "$*" = "--user show --no-pager --property=ActiveState --value cotal-daemon.service" ]; then if [ -e "${slow}" ]; then : > "${asked}"; while [ -e "${slow}" ]; do sleep 0.05; done; fi; cat "${nativeState}"; exit $?; fi\nprintf '%s\\n' "$*" >> "${systemctlCalls}"\nexit 99\n`, { mode: 0o700 });
     const identity = spawnSync(node, ["--input-type=module", "-e", `import { installedDaemonIdentity } from ${JSON.stringify(new URL("../dist/daemon/install.js", import.meta.url).href)}; installedDaemonIdentity({ state: process.argv[1] }, undefined, process.argv.slice(2));`, paths.state, node, cli, "daemon", "serve"], { env: smokeTelemetryEnv(target.env), encoding: "utf8" });
     check(identity.status === 0, `fixture identity is readable: ${identity.stderr}`);
     await installsAnyway(target, "checking");
     writeFileSync(nativeState, "inactive\n");
     const stopped = resultOf(await request(target, { op: "agent-apps" }));
     check(stopped.ok && stopped.result?.management === "local", "a verified stopped service permits local discovery without starting it");
+    // The system takes its time to say that the service is stopped, and the service starts meanwhile.
+    writeFileSync(slow, "");
+    const listing = request(target, { op: "agent-apps" });
+    await waitFor(() => existsSync(asked), "the list to ask the system about the service");
+    const starting = holdLifetime(paths.lock);
+    rmSync(slow);
+    const meanwhile = resultOf(await listing);
+    starting.release();
+    check(meanwhile.ok && meanwhile.result?.management === "checking", `the list leaves the lock to a service that starts, and sees that it did: ${JSON.stringify(meanwhile).slice(0, 300)}`);
     // While the service is being changed, an install and a second service change wait for it, and both can be stopped.
     const downloaded = () => readFileSync(target.env.CURL_CALLS!, "utf8").trim().split("\n").length;
     const before = downloaded();
@@ -2441,7 +2711,7 @@ async function routingCells(target: Isolated) {
       await installsAnyway(target, "older-service");
       refusal = { code: "CONFLICT", message: "This app and the background service have different versions." };
       await installsAnyway(target, "version-conflict");
-      assert.deepEqual(ops.slice(5), Array(6).fill("agent-apps"), "a service that refuses the app's requests is only ever read"); checks++;
+      assert.deepEqual(ops.slice(5), Array(3).fill("agent-apps"), "a service that refuses the app's requests is only ever read"); checks++;
       check(downloaded() === downloads + 4, "each install ran its maker's installer once");
       check(readFileSync(unitPath, "utf8") === unit && readFileSync(receiptFile, "utf8") === receipt, "the unit and its receipt are unchanged");
       check(!existsSync(systemctlCalls), `the service was never reloaded or restarted: ${existsSync(systemctlCalls) ? readFileSync(systemctlCalls, "utf8") : ""}`);

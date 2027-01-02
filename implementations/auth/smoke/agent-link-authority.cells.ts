@@ -355,7 +355,7 @@ async function committedWinnerRow(f: Fixture, agentUid: string) {
 }
 
 async function winnerAuthorityCells(f: Fixture, check: Check, rejects: Rejects) {
-  // No shipped path reaches the commit while the link switch is off, so these cells call it directly.
+  // These cells call the commit directly: a sign-in reads the winner only through it.
   const accepted = await committedLink(f, "winnerauth");
   const { agentUid } = accepted.target;
   const { key, row: real, revision } = await committedWinnerRow(f, agentUid);

@@ -7,13 +7,16 @@ audience: Workflow authors and runtime implementers
 
 ## Personal native participants [#participant]
 
-A run started by an approved personal native conversation may bind that same session as a durable
-turn target:
+A running managed OpenCode v2 seat can use `participant()` to bind itself and take a `turn` in its
+own conversation through the Manager that admitted the run. The same calls work for an approved
+personal native conversation, whose admission and lease are described below:
 
 ```js
 const session = await participant({ name: "native-session" })
 await turn(session, { name: "review", deadline: "30m" })
 ```
+
+A turn whose deadline passes while the Manager is down is not delivered.
 
 The program cannot name an actor or lifecycle. `participant()` reads the immutable run admission,
 pins the exact personal lifecycle in the journal, and refuses if that lifecycle is not live. Before
@@ -215,14 +218,27 @@ step and carries the rendered run context, plus any pending notices addressed to
 turn consumes. The seat yields through `cotal_yield` (`done`, `blocked`, or `handoff` with an
 addressee), and ending its host turn yields `done` for every ordinary turn it was shown. Ending a
 host turn does not yield `done` on a turn that carries an open `ask` or `checkpoint` token, so the
-pending relay stays valid until answered or until its deadline expires. A host turn
-that its connector reports as failed, as Claude Code's does on `StopFailure`, yields `blocked`
-instead, with the harness's error as the note. A
+pending relay stays valid until answered or until its deadline expires. A Claude Code, OpenCode 2 or
+Jcode agent can also end its host turn while a command or subagent it started still runs in the
+background, and goes on by itself when that work ends. The turn then stays open for its result, and
+the agent is asked once whether the turn waits for it. An agent that means to leave the work running,
+such as a development server, ends the turn with `cotal_yield`. If the agent leaves the question and the
+work goes on, the turn's deadline ends it. The next host turn that leaves no such work yields `done`. If the
+work ended while the agent answered something else, the turn stays open for one more host turn, in which
+the agent can read the result. In OpenCode 2 that host turn has two seconds to start. After that the
+turn yields `done`. Jcode counts only commands started with `wake`. Codex, Hermes, OpenCode 1 and pi
+agents, and Claude Code agents in structured mode, yield `done` as before. A host turn
+that its connector reports as failed, as the Claude Code, Codex, Hermes, OpenCode and Jcode connectors do
+when the model provider refuses the request, yields `blocked` instead, with the reason as the note. A
 `cotal_status` call changes presence only, including when it sets `idle`. It does not yield a turn.
-If a yield times out with an unknown outcome, it may already be recorded. After reconnecting,
-retry the same turn id and intended status. An already-settled reply confirms a terminal turn,
-not which attempt settled it. Success records a still-active turn, so this retry is not a
-read-only check.
+A seat that is still in another host turn when the run's turn arrives may not have been shown it. A yield
+is then refused, and the refusal names the waiting turn and says that it is shown once that host turn ends.
+A host turn can also end while the seat's connection to the mesh is away. The seat then keeps the turn's result,
+or what its agent said with `cotal_yield`, and yields it once the connection is back, if the turn is still open.
+If a yield times out with an unknown outcome, it may already be recorded. The seat sends it again by
+itself while the turn is open. The agent can also retry with the same turn id and intended status. An
+already-settled reply confirms a terminal turn, not which attempt settled it. Success records a
+still-active turn, so this retry is not a read-only check.
 A `handoff` names another seat the same run spawned: the next `turn` in the same scope to that seat records the
 link, a handoff to a name the run never spawned is the catchable L4005, and one to a seat bound
 to a different worktree is L4004. The deadline elapsing before any yield is the catchable L4003:
@@ -242,28 +258,50 @@ a turn under the same id. A seat yields by goal id alone, so the manager refuses
 a second caller's turn under an id it already holds. On an auth mesh the relay needs no extra grant: every spawned seat's baseline
 credential carries its own pull, yield, and caller-bound answer rows, the run driver's operator instrument carries the
 turn request and the `inspect` read that confirms a lapse, and the manager arms the deadline hold over its own serve grant and expires it
-itself once due. An accept the manager cannot finish is unwound to a failed terminal on the goal
-it bound, and a retry of that submission is refused naming the terminal rather than accepted a
-second time.
+itself once due. If acceptance fails after binding the goal, the manager tries to record a failed
+terminal. If that terminal exists, the manager refuses a retry and names it. On restart, if a
+workflow turn is still unsettled and is missing either deadline checkpoint record, the manager
+logs the reason once and leaves the goal unsettled.
 
 While a turn waits, a NATS client timeout reading its result, deadline or presence is retried
 with bounded backoff. The diagnostic names `readGoalResult`, `expired` or `presenceDeath`.
 Six unanswered attempts fail with L4026. Six attempts affected by measured host starvation
 fail with L4025. The counters are separate and neither resets during a read's retries.
+A read made while the run's host has no connection to the broker does not count until the turn's
+deadline has passed, so a turn waits out a broker restart or a network break. A `sleep`, a
+`checkpoint` and an `ask` wait the same way until theirs. The broker keeps presence in memory only.
+While presence is missing after a restart, the turn goes on waiting too, and the 30 seconds of a
+[lapse](#presence-and-down-waits) start over.
 Other read errors are not retried. A turn that fails on a read claims its primary timer and
 withdraws its relay before returning, so a later yield cannot report that it continued an
 abandoned turn. A cleanup failure reports both errors without replacing L4025 or L4026 with
 L4000. Withdrawal must finish before the failure returns and can wait until the relay's
 deadline if the manager is unreachable.
+If that attempt of the run ends before it records the failure, the next attempt finds the turn
+withdrawn and fails the step with L4000. The program can catch it.
+
+When the broker goes away under a step of any kind, the step stays where it is. The request that got no
+answer waits until the broker answers again and is made once more. The run says once per outage in the
+Manager's log that it waits. A record that was written before the answer got lost is not written a second
+time. A turn, a question, an escalation or a spawn is submitted again under the same goal id with the same
+content. A manager that had accepted it answers from its record, so
+the agent gets one turn. A manager that refuses because it could not do its own work, as when it had
+not reached the broker again, is asked again too. The step fails on such an error only if the failures
+go on 30 seconds after the broker is back. Deadlines go on in the meantime. A pause, a question, a
+wait or a turn whose deadline passed ends by its deadline, and a turn whose agent has used up its
+`wallClock` permit is not submitted any more.
 
 For every effect kind, the host reads the run's journal before it hands the effect to its handler,
 and reads it again after the handler records a binding, to check that the binding landed. A
 NATS client timeout on either read is retried the same way: with bounded backoff, six unanswered
 attempts fail the step with L4026, six attempts affected by measured host starvation fail it with
-L4025, and the two counters are separate. Other errors from that read are not retried. The fetch
-that reads the journal's records ends with a client timeout 20 seconds after it starts, which is the
-broker's 15 second expiry plus 5 seconds, so a broker link that drops during the fetch is reported
-after at most that time. The other requests in the read keep their 5 second client timeout. A step
+L4025, and the two counters are separate. Apart from a broker that went away, as above, other errors
+from that read are not retried. The read
+of the journal's records waits up to 20 seconds for each new record. After that it asks the broker what it
+has delivered, which can take 5 seconds more, and ends. If at least one record arrived and none is
+outstanding, the error says that records are missing, and names the first one where it can tell.
+Otherwise the read ends with a client timeout, or as incomplete when the journal is known to have a hole.
+The other requests in the read keep their 5 second client timeout. A step
 that fails on the read after its binding fails with the work already submitted, so a spawn that fails
 this way can leave its seat up.
 
@@ -334,14 +372,31 @@ are separate trips through the same anycast queue, so a run's call can reach an 
 not resolve against, and that instance refuses ahead of any effect. The run drops its resolved
 handle, re-describes and re-issues, for a bounded number of attempts; after them the refusal
 surfaces as the effect's own failure and still states that nothing ran. A spawn that names a
-`placement` addresses one instance by name, so a refusal from it is that incarnation answering
-about itself and is never re-issued. When the spawn also names `cwd`, that manager resolves the
+`placement` addresses one instance by name and needs no class routing repair.
+
+Only the Manager that started an agent can pass it a turn, a question or an escalated checkpoint. When
+the spawn names no `placement`, the run sends the request on the shared queue until that Manager has
+answered. If the agent is gone there, or the Manager stays silent, the step fails with the catchable
+L4002, and the message names the Manager.
+
+When a helper's name is still reserved for retirement, the workflow repeats the spawn only if the
+Manager's refusal says `blockedOp=retirement`, `remedy=retry` and `not-executed`. The Manager checks
+the rights again for each request. The workflow waits 500 milliseconds before the first retry and
+doubles the pause each time, up to 4 seconds. It stops retrying a held name 30 seconds after the
+first retirement refusal. If the hold lasts that long, the step reports the refusal and the time it waited.
+A class-queue bind refusal from another Manager counts toward that same wait. If the Manager
+restarts or stops answering, the workflow can describe the same instance again within the wait.
+If the helper's file permission is refused after the name frees, the workflow asks again with less
+file permission. That request gets a wait of the same length. Other refusals end the step with their own reason.
+An older Manager that does not report `not-executed` on the name refusal gets no retry.
+Cancelling the run ends the wait immediately.
+
+When the spawn also names `cwd`, that manager resolves the
 existing absolute directory to its canonical host path before accepting the spawn. If the directory
 lookup times out without an answer, the run repeats that lookup once on the same manager. The
 lookup has up to two 30-second waits, after up to 10 seconds to describe the manager. Cancellation
-stops an in-flight directory wait without submitting the spawn. The run does not repeat the spawn
-submission. A missing, relative or non-directory path refuses with no seat and never falls back to
-the manager workspace.
+stops an in-flight directory wait without submitting the spawn. A missing, relative or non-directory
+path refuses with no seat and never falls back to the manager workspace.
 One hosted run may name one placement instance; a program naming several is refused instead of
 widening one run credential across hosts. The run's spawn names its run, so on a static mesh the
 placed manager reads the run's admission and revocation marker and bounds the helper as the hosting

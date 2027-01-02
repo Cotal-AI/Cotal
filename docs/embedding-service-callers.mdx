@@ -63,6 +63,11 @@ Responder refusals and calls whose outcome is `executed` or `unknown` do not tri
 Low-level `invokeCommand` callers own their connection and must reconnect themselves after a late grant.
 The callout rechecks grantee lifecycle, named ancestor grants, current name, assignment, root, activation,
 approval and ceiling, then checks the policy evidence again after signing and native-key recording.
+A retired parent lifecycle or a missing or revoked named parent grant removes the dependent endpoint
+grant from new credentials. Other current endpoint grants and the agent's channel rights remain
+available if the agent still qualifies for a connection. A new parent grant does not restore an old
+child grant. To give the child access again, append a grant backed by the new chain. An unreadable
+policy or a change to the grantee's policy during issuance refuses the connection.
 The original connection expiry is at most 60 seconds from issuance, and capped by root and approval
 expiry. These are fresh leader reads,
 not a linearized revoke fence. Existing issued connections keep their original expiry, and caller
@@ -74,6 +79,19 @@ grant's source owner, its grantee owner and an operator. It answers `pending` wi
 cutoff marker. It never answers `revoked`, and the result parser refuses that arm.
 `caller-policy-read` gives an owner its own grantees, and another owner's grantee only filtered to a
 service it holds; `caller-policy-list` needs a service selector.
+
+## Checked requests
+
+Hosts can opt into checked calls for a managed agent admitted to the dedicated request account.
+The host must prove the connection was issued that route. Opening a route does not grant any
+endpoint command. With a known service instance, `cotal_describe` reads its current visible checked
+commands and `cotal_invoke` calls one untargeted, ephemeral command. Pass `checked: true` and the instance to select the checked route on the agent's existing connection; omission selects the direct route.
+The service must opt in to checked handoffs and check current authority just
+before each effect. The host keeps a durable one-use dispatch claim.
+
+A checked call has a maximum deadline of 30 seconds. If the result is unknown, the call may have
+run. Keep its request ID for diagnosis; there is no outcome lookup or automatic retry. Checked
+requests are off by default. Existing direct calls keep their existing admission rules.
 
 ## Broker payload limits [#broker-payload-limits]
 

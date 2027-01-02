@@ -21,7 +21,7 @@ function hold() {
 }
 
 const KINDS = ["console", "web", "cli"] as const;
-const SHARED_PARTIAL = "Display labels: cleared before the removal; the clearing after it did not run. History: 1 retained messages purged. Channel metadata removal was not confirmed.";
+const SHARED_PARTIAL = "Display labels: cleared before the removal; the clearing after it did not run. History: 1 retained messages purged. Channel metadata removal was not confirmed: timeout";
 const receipts = (count: number) => `Confirmed changes\n  ${count} change receipt(s) retained. Choose structured output before the operation to retain their data; do not repeat a mutation merely to view its receipt.\n`;
 /** The command line's whole output for each outcome, as it printed before the web and the console shared its text. */
 const GOLDEN: Record<string, (name: string, space: string) => string> = {
@@ -128,7 +128,7 @@ export async function checkPurgeCallers(f: Fixture) {
         (kind === "cli" ? final.answer === GOLDEN.final!(final.name, space) : final.answer === `History and any saved channel metadata were removed. The final display label clearing was not confirmed. ${look(final.name)}`) && await retained(final.name) === 0,
         { answer: final.answer });
       const registry = await run("registry", async name => { fault.arm(name); return async () => fault.disarm(); });
-      check(`${kind}: labels cleared, history purged and the registry delete failing say so in the command line's words`,
+      check(`${kind}: the partial purge reports the registry delete timeout after clearing labels and history`,
         (kind === "cli" ? registry.answer.startsWith("exit 4\n") && registry.answer.includes(SHARED_PARTIAL) : registry.answer === SHARED_PARTIAL) &&
         await retained(registry.name) === 0 && (await row(registry.name))?.labels.length === 0 &&
         (await f.cliWith({}, "channel", "show", registry.name, "--space", space, "--json")).out.includes("Caller fixture"), { answer: registry.answer });

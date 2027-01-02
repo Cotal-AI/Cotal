@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, registry } from "@cotal-ai/core";
+import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial, registry } from "@cotal-ai/core";
 import { configFromEnv, controlFromEnv, cotalToolSpecs, DeltaMergedSource, EventWal } from "@cotal-ai/connector-core";
 import { ARTIFACT_FETCH_IMAGE_MAX_BYTES } from "../../connector-core/src/tool-specs-artifacts.js";
 import { relayedResult } from "../src/host-support.js";
 import { z } from "zod";
 import { jcodeConnector, listJcodeModels, JCODE_READINESS_TIMEOUT_MS } from "../src/index.js";
 import { JCODE_NODE_ENGINES, jcodeNodeRefusal } from "../src/node-floor.js";
+import { jcodeSeatHome } from "../src/session-fork.js";
 import { createJcodeMapper } from "../src/agui-map.js";
 /** The unit a record mapped to, or `null`: a turn the mapper opens no run for maps to none. */
 const unitOf = <U extends { runId: string }>(r: U | { turn: true } | null): U | null => (r !== null && "runId" in r ? r : null);
@@ -27,7 +28,12 @@ const check = (name: string, condition: boolean, actual?: unknown): void => {
     console.error(`  ✗ ${name}: ${(error as Error).message}`);
   }
 };
-const launch = (opts: import("@cotal-ai/core").LaunchOpts) => jcodeConnector.buildLaunch({ events: false, ...opts });
+const launchArtifacts: string[] = [];
+const launch = (opts: import("@cotal-ai/core").LaunchOpts) => {
+  const spec = jcodeConnector.buildLaunch({ events: false, ...opts });
+  launchArtifacts.push(...(spec.artifacts ?? []));
+  return spec;
+};
 const throws = (name: string, fn: () => unknown, match: RegExp): void => {
   try {
     assert.throws(fn, match, name);
@@ -54,8 +60,10 @@ try {
     // The refusal below is the FIRST buildLaunch on this platform: every later probe in this file
     // assumes a Unix host, so the Windows arm must run before any of them can throw unlabelled.
     throws("refuses unsupported Windows host", () => launch({ space: "s", name: "n" }), /not supported on Windows/);
+    check("does not advertise Windows restart or sleep", !jcodeConnector.supportsSessionContinuation &&
+      !jcodeConnector.supportsSessionReopen && !jcodeConnector.supportsSleep);
     console.log(`\nJCODE ARGS SMOKE PASSED (${pass} checks)`);
-    process.exit(0);
+    process.exit(fail === 0 ? 0 : 1);
   }
   const base = launch({ space: "space", name: "seat", events: false });
   check(
@@ -212,7 +220,37 @@ try {
 
   throws("refuses empty prompt", () => launch({ space: "s", name: "n", prompt: "  " }), /empty/);
   throws("refuses resume of a session with no readable transcript", () => launch({ space: "s", name: "n", resume: "old" }), /cannot resume session old: no readable transcript/);
-  throws("refuses exact-session continuation", () => launch({ space: "s", name: "n", continueSession: "old" }), /continuation/);
+  {
+    const managed = { name: "managed", space: "space", workspaceRoot: dir, lifecycleUid: "managed-life" };
+    const target = "session_saved";
+    const initial = launch(managed);
+    const state = initial.sessionStatePath;
+    assert(state);
+    const home = jcodeSeatHome(dir, managed.space, managed.name);
+    check("advertises continuation, reopen and sleep on Unix", jcodeConnector.supportsSessionContinuation === true &&
+      jcodeConnector.supportsSessionReopen === true && jcodeConnector.supportsSleep === true);
+    check("pins the checkpoint inside the seat's private home", dirname(state) === home && initial.env?.COTAL_JCODE_SESSION_STATE === state);
+    check("no checkpoint without a lifecycle uid or for a once seat", !base.sessionStatePath && !base.env?.COTAL_JCODE_SESSION_STATE &&
+      !launch({ ...managed, once: true }).sessionStatePath && !launch({ ...managed, once: true }).env?.COTAL_JCODE_SESSION_STATE);
+    mkdirSync(home, { recursive: true });
+    writeFileSync(state, "stale");
+    launch({ ...managed, reopenSession: target, validateOnly: true });
+    for (const pair of [{ resume: target, continueSession: target }, { resume: target, reopenSession: target }, { continueSession: target, reopenSession: target }])
+      throws("conflicting session selectors refuse before launch", () => launch({ ...managed, ...pair }), /mutually exclusive/);
+    for (const bad of ["", "../outside", " session", "session/path"])
+      throws(`refuses invalid session id ${JSON.stringify(bad)}`, () => launch({ ...managed, continueSession: bad }), /expected a Jcode session id/);
+    throws("once cannot reopen a conversation", () => launch({ ...managed, once: true, reopenSession: target }), /once seat cannot/);
+    check("validation and refusals leave the prior checkpoint alone", readFileSync(state, "utf8") === "stale");
+    check("a successor lifecycle has a different checkpoint", launch({ ...managed, lifecycleUid: "successor" }).sessionStatePath !== state);
+    check("launching another lifecycle leaves the prior checkpoint alone", existsSync(state));
+    const continued = launch({ ...managed, continueSession: target, prompt: "stale kickoff" });
+    check("continue clears stale proof and passes only the continue target", continued.sessionStatePath === state && !existsSync(state) &&
+      continued.env?.COTAL_JCODE_CONTINUE_SESSION === target && continued.env.COTAL_JCODE_REOPEN_SESSION === undefined &&
+      continued.env.COTAL_JCODE_RESUME_HOME === undefined && continued.env.COTAL_JCODE_PROMPT === undefined);
+    const reopened = launch({ ...managed, reopenSession: target });
+    check("reopen passes only the reopen target", reopened.env?.COTAL_JCODE_REOPEN_SESSION === target &&
+      reopened.env.COTAL_JCODE_CONTINUE_SESSION === undefined && reopened.env.COTAL_JCODE_RESUME_HOME === undefined);
+  }
   throws("refuses tool sharing", () => launch({ space: "s", name: "n", mcpServers: { extra: { command: "x" } } }), /tool-sharing/);
   throws("refuses askPermissions", () => launch({ space: "s", name: "n", askPermissions: true }), /askPermissions is not supported/);
   throws("refuses modes", () => launch({ space: "s", name: "n", modes: { fast: true } }), /modes are not supported/);
@@ -331,5 +369,6 @@ try {
   if (fail) process.exitCode = 1;
 } finally {
   delete process.env.UNRELATED_JCODE_ENV_CANARY;
+  discardLaunchArtifacts(launchArtifacts);
   rmSync(dir, { recursive: true, force: true });
 }

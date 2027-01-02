@@ -1,12 +1,13 @@
-import { chmodSync, existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { claimGlobalNpmUpdateLock, readUpdateRecovery } from "@cotal-ai/workspace";
+import { claimGlobalNpmUpdateLock, connectorSetHeld, readUpdateRecovery } from "@cotal-ai/workspace";
 import { executionDescriptorPath, executionRecord, executionStore, type ExecutionDescriptor } from "./cotal.js";
 import { writeExecutionDescriptor } from "./execution-store.js";
 
 const ID = /^[a-f0-9]{32}$/;
 
-function removeOwned(path: string): void {
+/** Delete an entry with all that is in it. Everything must belong to this account, and no link is followed. */
+export function removeOwned(path: string): void {
   const writable = (entry: string): void => {
     const info = lstatSync(entry);
     if (info.uid !== process.getuid?.()) throw new Error(`not an owned update entry: ${entry}`);
@@ -16,6 +17,14 @@ function removeOwned(path: string): void {
   };
   writable(path);
   rmSync(path, { recursive: true, force: true });
+}
+
+/** The version in a generation's own package file, or undefined when it cannot be read as one. */
+function generationVersion(container: string): string | undefined {
+  try {
+    const { version } = JSON.parse(readFileSync(join(container, "cotal-ai", "package.json"), "utf8")) as { version?: unknown };
+    return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) ? version : undefined;
+  } catch { return undefined; }
 }
 
 /** The generation ids an unfinished update transaction still needs, or undefined when one cannot be read. */
@@ -32,7 +41,8 @@ function transactionIds(store: string): Set<string> | undefined {
   return ids;
 }
 
-/** Once a release has answered, the store keeps the generation that is selected and the one it replaced.
+/** Once a release has answered, the store keeps the generation that is selected, the one it replaced, and any other
+ *  whose Manager or agents still run: an agent started there can name files of that folder for as long as it lives.
  *  A generation the guard left is retired first: the descriptor names what it fell back to, and the
  *  failed release's directory goes with the rest. Never runs beside an update, and never waits for one. */
 export function retireSupersededGenerations(installed: string, report: (line: string) => void = line => process.stderr.write(`${line}\n`)): string[] {
@@ -67,6 +77,12 @@ export function retireSupersededGenerations(installed: string, report: (line: st
     if (descriptor && existsSync(join(store, `.left-${descriptor.generation.id}.json`)) && !descriptor.previous) keep.delete(descriptor.generation.id);
     for (const name of readdirSync(store)) {
       if (!ID.test(name) || keep.has(name)) continue;
+      const version = generationVersion(join(store, name));
+      if (version === undefined || connectorSetHeld(join(installed, "dist", "cotal.js"), version)) {
+        report(version === undefined ? `kept the generation ${name}: its version could not be read`
+          : `kept Cotal ${version}: a Manager or an agent started under it still runs, or its end could not be shown`);
+        continue;
+      }
       removeOwned(join(store, name));
       removed.push(name);
     }

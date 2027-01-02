@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { runInNewContext } from 'node:vm';
@@ -96,6 +97,18 @@ test('welcome page comes forward when the app window is already open', () => {
   assert.equal(source.split('MUI_PAGE_CUSTOMFUNCTION_SHOW').length, 3);
 });
 
+test('setup says in Cotal\'s own words that the app is running, and every text the pinned template reads is there', () => {
+  const texts = new Map([...readText('English.nsh').matchAll(/^LangString (\w+) \$\{LANG_ENGLISH\} "(.+)"$/gm)].map(([, name, text]) => [name, text]));
+  // Tauri's utils.nsh reads the three about the running app. The template itself sets the empty one with the old spelling.
+  const read = new Set([...readText('tauri-2.12.4.nsi').matchAll(/\$\((\w+)\)/g)].map(([, name]) => name!).filter(name => !/^\^|^MUI_|^choow/.test(name)));
+  assert.ok(read.size > 15, `the template reads ${read.size} texts`);
+  assert.deepEqual([...read, 'appRunning', 'appRunningOkKill', 'failedToKillApp'].filter(name => !texts.has(name)), []);
+  assert.equal(texts.get('appRunningOkKill'), '{{product_name}} is running.$\\nChoose OK to quit it and continue.');
+  assert.deepEqual([...texts.values()].filter(text => /\bkill\b/i.test(text)), []);
+  const { nsis } = JSON.parse(readText('../tauri.conf.json')).bundle.windows;
+  assert.deepEqual([nsis.languages, nsis.customLanguageFiles], [['English'], { English: 'installers/English.nsh' }]);
+});
+
 test('pinned installer guard precedes the old uninstaller without changing update mode', () => {
   execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/prepare-installer.mjs', import.meta.url))]);
   const source = readText('installer.nsi');
@@ -109,6 +122,31 @@ test('pinned installer guard precedes the old uninstaller without changing updat
   assert.ok(source.indexOf('StrCpy $CotalCopying 1') > source.indexOf('!insertmacro CheckIfAppIsRunning', pre));
   assert.ok(pre < source.indexOf('File "${MAINBINARYSRCPATH}"'));
 });
+test('the installed app carries the last step of setup, and gives it the time that it needs without going back', () => {
+  const { resources } = JSON.parse(readText('../tauri.windows.conf.json')).bundle;
+  assert.equal(resources['installers/service-update.mjs'], 'setup/service-update.mjs');
+  for (const name of ['service-task.ps1', 'previous-version.mjs']) assert.equal(resources[`installers/${name}`], `setup/${name}`, 'the helper looks for it beside itself');
+  const finish = readText('../src/setup_finish.rs');
+  assert.match(finish, /directory\.join\("setup"\)\.join\("service-update\.mjs"\)\)\n\s*\.args\(\[mode, folder, version\]\)/);
+  assert.ok(finish.includes('step(directory, "finish", folder, version, LIMIT)') && finish.includes('step(&before, "resume", &handover.folder, target, RESUME_LIMIT)'));
+  // Windows runs this line after a restart, and the program knows it.
+  assert.ok(readText('service-update.mjs').includes("join(root, previous.FOLDER, 'cotal-desktop.exe')}\" --finish-setup") && readText('../src/main.rs').includes('Some("--finish-setup")'));
+  const limit = /const LIMIT: Duration = Duration::from_secs\((\d+)\)/.exec(finish);
+  const setups = /TIMEOUT=(\d+) '"\$PLUGINSDIR\\node\.exe" "\$PLUGINSDIR\\service-update\.mjs" finish/.exec(readText('hooks.nsh'));
+  assert.ok(limit && setups, 'both limits are found');
+  // The check of the files, the wait for the service, and a few looks at the task of thirty seconds at most each.
+  assert.ok(Number(limit[1]) * 1000 >= 120_000 + 60_000 + 5 * 30_000 && Number(limit[1]) * 1000 < Number(setups[1]));
+  assert.equal(Number(/const RESUME_LIMIT: Duration = Duration::from_secs\((\d+)\)/.exec(finish)?.[1]) * 1000, Number(setups[1]), 'the version before gets as long as setup');
+  assert.match(readText('service-update.mjs'), /const byApp = dirname\(script\)\.toLowerCase\(\) === join\(root, 'setup'\)\.toLowerCase\(\);[\s\S]*const kept = rollback \|\| byApp \|\| /);
+  assert.ok(finish.includes('w!("Local\\\\CotalDesktopSetup")') && readText('hooks.nsh').includes('w "Local\\CotalDesktopSetup"'), 'both hold the same mutex');
+  const app = readText('../src/app.rs'), setup = app.indexOf('.setup(|app| {'), begin = app.indexOf('crate::setup_finish::begin(', setup);
+  assert.ok(setup > 0 && begin > setup && begin < app.indexOf('crate::updater::load(', setup), 'before the updater reads the result');
+  const taken = finish.indexOf('SetupMutex::take()'), away = finish.indexOf('std::thread::spawn(');
+  assert.ok(taken > 0 && away > taken, 'the mutex is held before the window goes on');
+  const helper = readText('service-update.mjs'), body = helper.slice(helper.indexOf('async function finish('), helper.indexOf("\ntry {\n  if (mode === 'drain')"));
+  const reopened = body.indexOf("if (!rollback) { state.phase = 'copying'; state.copied ||= mode === 'finish'; write(stateFile, state); }"), looked = body.search(/task\(|join\(root/);
+  assert.ok(reopened > 0 && looked > reopened, 'files that an earlier run checked are closed again before anything about them is read');
+});
 test('setup owns task suppression without task termination and persists caller-readable results', () => {
   const hooks = readText('hooks.nsh');
   const task = readText('service-task.ps1');
@@ -120,6 +158,8 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.ok(task.indexOf("Write-SetupStep 'start'") < task.indexOf("$ErrorActionPreference = 'Stop'"));
   assert.ok(task.indexOf("Write-SetupStep 'scheduler-connect'") < task.indexOf('$scheduler.Connect()'));
   assert.ok(task.indexOf("Write-SetupStep 'module-management'") < task.indexOf('  Import-Module'));
+  const start = task.slice(0, task.indexOf("Write-SetupStep 'module-management'")).replace(/^function [\s\S]*?^\}/gm, '').replace(/^#.*$/gm, '');
+  assert.deepEqual([...new Set(start.match(/\b[A-Z][a-z]+-[A-Z]\w+/g))], ['Write-SetupStep'], 'PowerShell searches every module for a command that runs before its module is loaded');
   assert.match(hooks, /TIMEOUT=120000[^\n]*-Action recover/);
   assert.match(hooks, /Function CotalSetupMessage\n  ClearErrors\n  FileOpen/);
   assert.match(task, /parent \$\(\$row\.ParentProcessId\), created \$created/);
@@ -143,15 +183,22 @@ test('setup owns task suppression without task termination and persists caller-r
   // One stop request serves both paths: the plain stop, and the one that keeps live seats' Managers running.
   const stop = "await request(retaining ? 'daemon-retain-stop' : 'daemon-stop')";
   assert.ok(helper.indexOf('census(status.pid)') < helper.indexOf(stop));
-  assert.ok(helper.indexOf("await request('managers-prepare-restart')") < helper.indexOf("task('disable')"));
+  // The pause for the copy stands below the last step, which pauses the service only to go back to the version before.
+  const paused = helper.lastIndexOf("task('disable')");
+  assert.equal(helper.split("task('disable')").length, 3);
+  assert.ok(helper.indexOf("await request('managers-prepare-restart')") < paused);
   assert.match(helper, /if \(prepared && !committed && socket && !keeping\) await request\('managers-abort-restart'\)/);
   const commit = "await request(retaining ? 'daemon-retain-stop' : 'daemon-stop', true)";
-  assert.ok(helper.indexOf("task('disable')") < helper.indexOf(commit));
-  assert.match(helper, /rmSync\(stateFile\);\n    outcome\(23/);
+  assert.ok(paused < helper.indexOf(commit));
+  // Both places that leave the new version without a confirmed service end the handover first.
+  for (const place of ['async function goBack(', 'async function finish(']) {
+    const from = helper.indexOf(place), ended = helper.indexOf('rmSync(stateFile);', from), told = helper.indexOf('outcome(23', from);
+    assert.ok(from > 0 && ended > from && told > ended && told < helper.indexOf('\n}\n', from), place);
+  }
   assert.doesNotMatch(helper, /outcome\(0,.*'prepared'/);
   const app = readText('../src/app.rs');
-  assert.ok(app.indexOf('setup_state::interrupted') < app.indexOf('.sidecar(NODE_SIDECAR)'));
-  assert.match(app, /SETUP_INTERRUPTED/);
+  const closed = app.indexOf('setup_state::closed(');
+  assert.ok(closed > 0 && closed < app.indexOf('.sidecar(NODE_SIDECAR)'), 'an unfinished setup is looked for before the runtime starts');
   const roots = helper.indexOf('// GUI launchers and their bounded bridge children');
   assert.ok(roots < helper.indexOf('  let changed;', roots));
   assert.match(task, /\$state.targetVersion=\$env:COTAL_SETUP_VERSION/);
@@ -164,7 +211,12 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.match(hooks, /Call CotalHelperExit/);
   for (const phase of ['recover', 'prepare', 'finish', 'abort']) assert.ok(hooks.includes(`StrCpy $CotalPhase "${phase}"`));
   for (const field of ['helperExit', 'phase']) assert.ok(hooks.includes(field));
-  assert.match(hooks, /TIMEOUT=360000[^\n]*finish/);
+  assert.match(hooks, /TIMEOUT=960000[^\n]*finish/);
+  // Each of the two long steps says what it does right before it begins.
+  assert.match(hooks, /DetailPrint "Waiting for Cotal to close before replacing its files\."\n(?: *;.*\n)* *nsExec::ExecToLog [^\n]* drain /);
+  assert.match(hooks, /DetailPrint "Checking the new files and the background service\."\n(?: *;.*\n)* *nsExec::ExecToLog [^\n]* finish /);
+  // An exit code of 0 counts only with the result that the helper leaves. Without one the last step runs once more, and then setup refuses.
+  assert.match(hooks, /finish "\$INSTDIR" "\$\{VERSION\}"'\n *Pop \$CotalCode\n(?: *;.*\n)* *\$\{IfNot\} \$\{FileExists\} "\$LOCALAPPDATA\\CotalSetup\\result\.json"\n *\$\{If\} \$CotalFinishRun < 2\n[^\n]*"timeout"\n *Goto cotal_finish\n *\$\{EndIf\}\n *\$\{If\} \$CotalCode == "0"\n *StrCpy \$CotalCode "0 without a result"\n *\$\{EndIf\}\n *\$\{EndIf\}\n *Call CotalHelperExit\n/);
   assert.match(task, /'preparing','copying','ready'/);
   assert.match(task, /An unreadable or invalid setup handover was repaired/);
   assert.match(task, /installation folder that no longer exists/);
@@ -200,7 +252,7 @@ test('helper exit diagnostics retain only 200 private-safe run summaries and pre
   let failWrite = false;
   runInNewContext(source.slice(start, end), {
     process: { on: (event: string, handler: (code: number) => void) => { assert.equal(event, 'exit'); exit = handler; } },
-    directory: 'handover', mode: 'prepare', lastStep: 'request:daemon-stop:true',
+    directory: 'handover', mode: 'finish', lastStep: 'outcome:0', checkedMs: 1234, performance: { now: () => 5678.9 },
     join: (directory: string, name: string) => `${directory}/${name}`,
     existsSync: () => true, readFileSync: () => log,
     writeFileSync: (path: string, text: string) => { if (failWrite) throw new Error('read-only diagnostic file'); assert.equal(path, 'handover/helper.log'); log = text; writes++; },
@@ -210,10 +262,56 @@ test('helper exit diagnostics retain only 200 private-safe run summaries and pre
   const rows = log.trimEnd().split('\n').map(line => JSON.parse(line));
   assert.equal(rows.length, 200);
   assert.equal(rows[0].code, 51);
-  assert.deepEqual(rows.at(-1), { mode: 'prepare', code: 13, step: 'request:daemon-stop:true' });
+  assert.deepEqual(rows.at(-1), { mode: 'finish', code: 13, step: 'outcome:0', ms: 5679, checkedMs: 1234 });
   assert.equal(writes, 1);
   failWrite = true;
   assert.doesNotThrow(() => exit!(13));
+});
+
+test('setup compares every new file with the list, four at a time, and the first problem ends it', async () => {
+  const source = readText('service-update.mjs');
+  const start = source.indexOf('async function checkFiles('), end = source.indexOf('async function bringUp(', start);
+  assert.ok(start > 0 && end > start);
+  assert.match(source.slice(end), /\n    await checkFiles\(manifest\.files\);\n/, 'the last step uses it');
+  const sha256 = (path: string) => createHash('sha256').update(path).digest('hex');
+  const list = Array.from({ length: 40 }, (_, i) => ({ path: `dist/${i}.js`, sha256: sha256(`dist/${i}.js`) }));
+  /** Runs the shipped function. A file holds its own path, except where `content` says something else. */
+  async function run(files: unknown[], content: Record<string, string> = {}, clock = () => 0) {
+    const read: string[] = [];
+    let open = 0, most = 0;
+    const checkFiles = runInNewContext(`let checkedMs;\n${source.slice(start, end)}\ncheckFiles;`, {
+      createHash, Date: { now: clock }, root: 'C:/Cotal', join: (...parts: string[]) => parts.join('/'),
+      readFile: async (path: string) => {
+        const name = path.slice('C:/Cotal/runtime/'.length);
+        read.push(name); most = Math.max(most, ++open);
+        await new Promise(resolve => setTimeout(resolve, 1));
+        open--;
+        return Buffer.from(content[name] ?? name);
+      },
+    }) as (files: unknown[]) => Promise<void>;
+    const problem = await checkFiles(files).then(() => undefined, (error: Error) => error.message);
+    // Reads that had begun may end; no other one may begin.
+    const began = read.length;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(read.length, began, 'nothing is read after the answer');
+    return { problem, read, most };
+  }
+  const all = await run(list);
+  assert.deepEqual([all.problem, all.most, [...all.read].sort()], [undefined, 4, list.map(file => file.path).sort()]);
+  assert.deepEqual((await run(list.slice(0, 2))).read, ['dist/0.js', 'dist/1.js'], 'a list shorter than four');
+  const last = await run(list, { 'dist/39.js': 'cut off' });
+  assert.equal(last.problem, 'The replacement runtime is incomplete at dist/39.js. Run the installer again.');
+  const early = await run(list, { 'dist/3.js': 'cut off' });
+  assert.equal(early.problem, 'The replacement runtime is incomplete at dist/3.js. Run the installer again.');
+  assert.ok(early.read.length <= 8, `${early.read.length} files were read`);
+  for (const wrong of [{ path: '../cotal.js', sha256: sha256('a') }, { path: 'dist\\..\\..\\a.js', sha256: sha256('a') }, { path: 5, sha256: sha256('a') }, { path: 'a.js', sha256: 'short' }]) {
+    const refused = await run([wrong]);
+    assert.deepEqual([refused.problem, refused.read], ['The replacement runtime inventory contains an invalid path or digest.', []]);
+  }
+  let now = 0;
+  const slow = await run(list, {}, () => now += 5_000);
+  assert.equal(slow.problem, 'Checking the new files took longer than 2 minutes. Run the installer again.');
+  assert.ok(slow.read.length > 4 && slow.read.length < list.length, `${slow.read.length} files were read`);
 });
 
 test('setup inventory skips service bookkeeping and names any other file that disappears', () => {
@@ -338,7 +436,7 @@ test('nothing from the installation runs when setup replaces files, and a copy e
   assert.doesNotMatch(hooks, /AllowSkipFiles/);
   assert.match(hooks, /\$\{AndIf\} \$CotalCode != "24"/);
   // Drain waits for the app tree prepare recorded, ends only those same lifetimes, and restores the service on refusal.
-  assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'abort'\]/);
+  assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'resume', 'abort'\]/);
   assert.match(helper, /state\.appBridges = appBridges\(rows, launcher\?\.pid\)/);
   assert.match(helper, /recorded\.get\(row\.pid\) === row\.birth/);
   assert.match(helper, /error\.code === 'STILL_RUNNING' \? 24 : 21/);
@@ -355,8 +453,13 @@ test('nothing from the installation runs when setup replaces files, and a copy e
 });
 test('the app ends its bridges with it on Windows', () => {
   const app = readText('../src/app.rs');
-  const spawn = app.indexOf('.args([entry.to_string_lossy().as_ref(), "daemon", "desktop"])');
+  // The program behind the question about Full access is given to the same job. This holds the order in the source, not that Windows takes it.
+  assert.match(readText('../src/full_access.rs'), /\.spawn\(\)[^\n]*\n[^\n]*map_err[^\n]*\n *#\[cfg\(windows\)\]\n *app::bridge_job::adopt\(program\.pid\(\)\);\n[\s\S]*frame\(&mut says\)/);
+  // The program that gets the request: one that was loaded before, or one that starts now.
+  const spawn = app.indexOf('let Bridge { mut events, mut child } = match waiting {');
   const adopt = app.indexOf('bridge_job::adopt(watch_pid);', spawn);
+  const started = app.indexOf('command.args(bridge_words(&runtime)).spawn()', spawn);
+  assert.ok(started > spawn && started < adopt);
   const contained = app.indexOf('let (read, cancelled)', spawn);
   const installerBinding = app.indexOf('let _installer_job = {', contained);
   const installer = app.indexOf('bridge_job::installer(watch_pid)', installerBinding);
@@ -370,7 +473,7 @@ test('the app ends its bridges with it on Windows', () => {
   assert.match(app.slice(installer, input), /if read\.is_none\(\) \{ bridge_job::adopt\(watch_pid\)/);
   assert.match(app.slice(installer, input + 19), /read\.while_live\(\|\| child\.write\(&input\)/);
   assert.match(app.slice(installer, adopt), /child\.kill\(\)[\s\S]*return Ok\(serde_json::json!\([\s\S]*"ok":false[\s\S]*"message":"Cotal couldn’t start a Windows process group for the Codex installer\. Choose Check again\."[\s\S]*"native":\{"code":"CODEX_REPLACE_FAILED","detail":\{"recovery":"check-again"\}\}[\s\S]*Some\(job\)/);
-  const job = app.slice(app.indexOf('mod bridge_job'), app.indexOf('pub(crate) fn stop_watch'));
+  const job = app.slice(app.indexOf('mod bridge_job'), app.indexOf('pub(crate) fn end_own_programs'));
   assert.match(job, /LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/);
   assert.match(job, /if allow_breakaway \{[^}]*JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK/);
   assert.match(job, /BRIDGE_JOB\.get_or_init\(\|\| new_job\(true\)\)/);
@@ -411,7 +514,7 @@ test('drain may end only the app window\'s own bridge children, never the servic
   // as a bridge. That branch refuses before recording whenever a native instance exists, and with none
   // the service is not running, so no service node can be in the census to be recorded.
   assert.equal(JSON.stringify(appBridges(rows, undefined).map(row => row.pid)), '[11,12,21]');
-  assert.match(helper, /census\(\);\n        if \(native\.instances !== 0\) throw new Error/);
+  assert.match(helper, /census\(\)\);\n        if \(native\.instances !== 0\) throw new Error/);
   // Reopened app windows: every installed cotal-desktop.exe except the launcher recorded by lifetime.
   const reopenedStart = helper.indexOf('function reopenedApps(');
   const reopenedApps = runInNewContext(`${helper.slice(reopenedStart, helper.indexOf('\n}\n', reopenedStart) + 2)}\nreopenedApps;`, { root, join }) as (rows: unknown[], launcher?: { pid: number; birth: string }) => { pid: number }[];
@@ -424,11 +527,12 @@ test('drain may end only the app window\'s own bridge children, never the servic
   assert.match(helper, /if \(state && launcher\) state\.launcher = \{ pid: launcher\.pid, birth: launcher\.birth \};/);
   // Drain ends a process only when both its pid and its start time match what prepare recorded.
   assert.match(helper, /try \{ endOwned\(running\.filter\(row => recorded\.get\(row\.pid\) === row\.birth\)\); \}/);
-  // Setup ends processes in two places only, both through the owned task's end action: recorded bridges in
-  // drain, and reopened app windows. The helper never ends a process by id itself.
+  // Setup ends processes in three places only, all through the owned task's end action: recorded bridges in drain,
+  // reopened app windows, and what the new version started when setup goes back to the one before. The helper never
+  // ends a process by id itself.
   assert.equal(helper.split('process.kill(').length, 1);
   assert.equal(helper.split("task('end'").length, 2);
-  assert.equal(helper.split('endOwned(').length, 4, 'defined once, called for windows and for recorded bridges');
+  assert.equal(helper.split('endOwned(').length, 5, 'defined once, called for windows, for recorded bridges and on the way back');
   assert.match(helper, /function endReopenedApps\(rows\) \{\n  return endOwned\(reopenedApps\(rows, state\.launcher\)\);\n\}/);
   // The end action checks and ends through one handle, as the uninstaller's pass in main.rs does: opened
   // once with query, terminate and synchronize rights, the same handle confirms the start time and the
@@ -441,7 +545,7 @@ test('drain may end only the app window\'s own bridge children, never the servic
   const order = ['GetExitCodeProcess($handle', 'GetProcessTimes($handle', 'QueryFullProcessImageNameW($handle', 'TerminateProcess($handle', 'WaitForSingleObject($handle', 'CloseHandle($handle)'].map(call => endBody.indexOf(call));
   assert.ok(order.every((at, index) => at > 0 && (index === 0 || at > order[index - 1])), `checks, then end, then wait, on one handle: ${order}`);
   assert.match(endBody, /\$creationTime\.ToString\(\) -cne \[string\]\$target\.birth\) \{ \$left \+= \[int\]\$target\.pid; continue \}/);
-  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','recover'\)/);
+  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','watch','recover'\)/);
 });
 
 test('setup goes on when either the service record or its task is gone', () => {
@@ -507,7 +611,7 @@ test('a stop partway (code 25) records which files were held and by what, and ne
   const clear = hooks.slice(hooks.indexOf('Function CotalClearPhaseResult'), hooks.indexOf('FunctionEnd', hooks.indexOf('Function CotalClearPhaseResult')));
   assert.match(clear, /Delete "\$LOCALAPPDATA\\CotalSetup\\stopped-partway\.txt"/);
   // The helper's held mode leaves setup's result in place: only the other modes clear it on start.
-  assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'abort'\]/);
+  assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'resume', 'abort'\]/);
   assert.match(helper, /if \(mode !== 'held'\) \{\n  rmSync\(resultFile, \{ force: true \}\);\n  rmSync\(messageFile, \{ force: true \}\);\n\}/);
   assert.doesNotMatch(helper.slice(helper.indexOf('function recordHeld'), helper.indexOf('\n}\n', helper.indexOf('function recordHeld'))), /outcome\(|messageFile/);
   // The record's lines, run in isolation: one per held file, or one that says none or why it could not be read.
@@ -564,7 +668,7 @@ test('a stop partway (code 25) records which files were held and by what, and ne
   // The task's held action reads only: Restart Manager's list, one session per batch and per narrowed file,
   // and nothing that ends, restarts or changes a process.
   const action = task.slice(task.indexOf("if ($Action -eq 'held')"), task.indexOf('$owned = Get-OwnedTask'));
-  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','recover'\)/);
+  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','watch','recover'\)/);
   assert.match(action, /RmGetList/);
   assert.doesNotMatch(action, /RmShutdown|RmRestart|TerminateProcess|Stop-Process|\.Kill\(/);
   assert.match(action, /function Get-HeldInSession\(\[string\[\]\]\$paths\) \{\n      \$session = \[uint32\]0\n      if \(\[HeldFiles\]::RmStartSession/);

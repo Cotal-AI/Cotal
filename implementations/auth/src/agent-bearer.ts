@@ -4,20 +4,13 @@
 // `runAgentBearerEntry` before it loads anything else.
 import { readFileSync } from "node:fs";
 import { parseCommandArgs, type Command, type ParsedArgs } from "@cotal-ai/core/command";
-import { isCredentialTransportUrl } from "@cotal-ai/core/loopback";
 import { writePrivateRecord } from "@cotal-ai/core/secret-fs";
 import { assertLifecycleToken } from "@cotal-ai/core/subjects";
 import type { AgentAuthHealth } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, conversationDeviceKeyPath, conversationResumeToken } from "@cotal-ai/workspace/conversation-resume";
 import { probeLiveness } from "@cotal-ai/workspace/liveness";
-import { exchangeWithRetry, type ExchangeLimits } from "./exchange-retry.js";
-import { exchangeRateLimit, readAuthResponseJson } from "./response-json.js";
+import { agentExchangeUrl, exchangeAgentToken, exchangeServiceCheckedAgentToken, type AgentExchangeFailure } from "./agent-exchange.js";
 import { loadAuthServiceInfo } from "./store-file.js";
-
-// Callers kill this command after 30 s by default, so both attempts and the pause fit inside 28.
-const EXCHANGE_LIMITS: ExchangeLimits = {
-  attemptMs: 15_000, budgetMs: 28_000, minLeftMs: 5_000, waitMs: () => 1_000 + Math.random() * 1_000, retryAfterCapSeconds: 10,
-};
 
 /** Record one `agent-bearer` attempt in the manager-composed health file, 0o600 and never through a
  *  symlink ({@link writePrivateRecord}). */
@@ -25,25 +18,18 @@ export function writeAgentAuthHealth(path: string, state: "ok" | "failed", reaso
   writePrivateRecord(path, JSON.stringify({ state, at: new Date().toISOString(), ...(reason ? { reason } : {}) } satisfies AgentAuthHealth));
 }
 
-// Keep the diagnosis from both current and older authorities, without their operator instructions.
-function missingSpawnerDiagnosis(reason: string | undefined, actor: string, space: string): string | undefined {
-  const missing = /^agent "([A-Za-z0-9_]+)": spawner "[A-Za-z0-9_]+\.[A-Za-z0-9_]+"(?: \(an ancestor\))? is no longer granted(?=[. ]|$)/.exec(reason ?? "");
-  if (missing?.[1] !== actor) return reason;
-  return `${missing[0]}. Renewal requires that spawner's grant in space ${JSON.stringify(space)}.`;
-}
-
 /** `cotal agent-bearer` — the ONE thing a spawned user-mode agent execs to refresh its auth: read
  *  its spawn-time secret from the 0600 token file, exchange it at the space's auth service (agent
- *  grant type), print the fresh bearer to STDOUT, exit. Machine-facing: stdout carries the bearer
- *  and NOTHING else; every failure is a stderr sentence + exit 1 (the endpoint surfaces it as a
- *  loud "error" event and retries). A rate-limited exchange is the one exception: stdout carries
+ *  grant type), print the fresh bearer to STDOUT, exit. Failures report a stderr sentence and exit 1;
+ *  an exchange with no HTTP response also prints `exchange-unanswered`. A rate-limited exchange prints
  *  `retry-after <seconds>`, the exit is 2, and the endpoint waits that long before it runs this
  *  again. The secret rides a file, never argv (ps-visible) or env. */
 async function runAgentBearer(args: ParsedArgs): Promise<void> {
   const v = args.values as {
     dir?: string; space?: string; owner?: string; actor?: string;
     "token-file"?: string; "health-file"?: string; "exchange-url"?: string;
-    "manager-call"?: boolean; "manager-instance"?: string;
+    "manager-call"?: boolean; "manager-instance"?: string; "service-checked-channels"?: boolean;
+    "channel-access-material"?: boolean;
   };
   const { dir, space, owner, actor } = v;
   const tokenFile = v["token-file"];
@@ -53,13 +39,15 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
   // the `ps` window into a detached agent's bearer life. Best-effort: health reporting must never
   // turn a successful exchange into a failure.
   const managerCall = v["manager-call"] === true;
+  const accessMaterial = v["channel-access-material"] === true;
+  if (accessMaterial && managerCall) throw new Error("agent-bearer: choose channel access material or a manager bearer");
   if (v["manager-instance"] !== undefined && !managerCall)
     throw new Error("agent-bearer: --manager-instance requires --manager-call");
   const managerInstance = v["manager-instance"] === undefined
     ? undefined
     : assertLifecycleToken(v["manager-instance"], "manager instance");
   const health = (state: "ok" | "failed", reason?: string) => {
-    if (managerCall) return;
+    if (managerCall || accessMaterial) return;
     const path = v["health-file"];
     if (!path) return;
     try {
@@ -74,25 +62,15 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
       throw new Error(`agent-bearer: can't read the actor token file at ${tokenFile} (${e instanceof Error ? e.message : String(e)}) - respawn this agent to re-provision it`);
     }
     if (actorToken.startsWith(CONVERSATION_RESUME_PREFIX)) {
+      if (accessMaterial) { process.stdout.write("unsupported\n"); return; }
       try { actorToken = conversationResumeToken(JSON.parse(actorToken.slice(CONVERSATION_RESUME_PREFIX.length))); }
       catch { throw new Error(`The conversation proof could not be used with the device key at ${JSON.stringify(conversationDeviceKeyPath())}. Reconnect with \`cotal_connect\`.`); }
     }
     const remote = v["exchange-url"];
     let exchangeUrl: string;
-    let headers: Record<string, string> = { "content-type": "application/json" };
+    let headers: Record<string, string> | undefined;
     if (remote) {
-      let u: URL;
-      try { u = new URL(remote); }
-      catch { throw new Error(`agent-bearer: --exchange-url is not a URL (got ${JSON.stringify(remote)})`); }
-      // Match the remote-registration and enrollment transport rule: HTTPS, except a loopback HTTP
-      // literal where the actor token never leaves this machine. Names such as localhost get no
-      // exception because name resolution chooses where the credential goes.
-      if (!isCredentialTransportUrl(u))
-        throw new Error(`agent-bearer: --exchange-url must be https://, except for a loopback HTTP literal (got ${u.protocol}//) - the actor token must never cross plaintext off this machine`);
-      u.pathname = `${u.pathname.replace(/\/$/, "")}/exchange`;
-      u.search = "";
-      u.hash = "";
-      exchangeUrl = u.toString();
+      exchangeUrl = agentExchangeUrl(remote, "--exchange-url");
     } else {
       const info = loadAuthServiceInfo(dir!);
       // Proof required: only `alive` counts as running. The old two-state probe called EPERM dead, so
@@ -108,42 +86,27 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
       if (svc !== "alive" || info === undefined)
         throw new Error(`agent-bearer: the user-auth service for space "${space}" is not running - restart it with \`cotal up\``);
       exchangeUrl = `${info.url}/exchange`;
-      headers = { ...headers, authorization: `Bearer ${info.cap}` };
+      headers = { authorization: `Bearer ${info.cap}` };
     }
-    const requestBody = JSON.stringify({
-      owner,
-      actor,
-      actorToken,
-      ...(managerCall ? { view: "manager-caller", ...(managerInstance !== undefined ? { managerInstanceId: managerInstance } : {}) } : {}),
+    if (accessMaterial) {
+      // This output is read from the connector's private child-process pipe, not an operator log.
+      process.stdout.write(`${JSON.stringify({ url: `${exchangeUrl}/access`, headers: { "content-type": "application/json", ...headers }, proof: { owner, actor, actorToken } })}\n`);
+      return;
+    }
+    const exchange = v["service-checked-channels"] === true ? exchangeServiceCheckedAgentToken : exchangeAgentToken;
+    const token = await exchange({
+      exchangeUrl, headers, space, ...(remote ? {} : { local: true as const }),
+      body: { owner, actor, actorToken, ...(managerCall ? { view: "manager-caller", ...(managerInstance !== undefined ? { managerInstanceId: managerInstance } : {}) } : {}) },
+    }).catch(async (e: Error & AgentExchangeFailure) => {
+      // The endpoint that runs this reads the wait here and does not run it again before then.
+      const line = e.unanswered ? "exchange-unanswered" : e.retryAfterSeconds !== undefined ? `retry-after ${e.retryAfterSeconds}` : undefined;
+      if (line !== undefined) await new Promise<void>((resolve, reject) => {
+        process.stdout.write(`${line}\n`, error => error ? reject(error) : resolve());
+      });
+      throw e;
     });
-    let res: Response;
-    try {
-      res = await exchangeWithRetry((signal) => fetch(exchangeUrl, { method: "POST", headers, redirect: "manual", body: requestBody, signal }), EXCHANGE_LIMITS);
-    } catch (e) {
-      throw new Error(
-        remote
-          ? `agent-bearer: the pinned exchange did not answer at ${exchangeUrl} (${e instanceof Error ? e.message : String(e)})`
-          : `agent-bearer: the user-auth service did not answer at ${exchangeUrl.replace(/\/exchange$/, "")} (${e instanceof Error ? e.message : String(e)}) - restart it with \`cotal up\``,
-      );
-    }
-    if (res.status >= 300 && res.status < 400)
-      throw new Error(`agent-bearer: the pinned exchange answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so an HTTPS pin cannot walk the actor token onto plaintext or another host`);
-    if (!res.ok) {
-      const body = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { error?: string };
-      const limited = exchangeRateLimit(res.status, body, actor);
-      if (limited) {
-        // The endpoint that runs this reads the wait here and does not run it again before then.
-        process.stdout.write(`retry-after ${limited.retryAfterSeconds}\n`);
-        throw Object.assign(new Error(`agent-bearer: ${limited.message}; ${limited.remedy}`), { exitCode: 2 });
-      }
-      const detail = res.status === 401 ? missingSpawnerDiagnosis(body.error, actor, space) : body.error;
-      throw new Error(`agent-bearer: exchange refused: ${detail ?? `HTTP ${res.status}`}`);
-    }
-    const out = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { token?: string };
-    if (typeof out.token !== "string" || !out.token)
-      throw new Error("agent-bearer: the auth service's exchange returned no token - its build may be stale; restart it with `cotal up`");
     health("ok");
-    process.stdout.write(`${out.token}\n`);
+    process.stdout.write(`${token}\n`);
   } catch (e) {
     health("failed", e instanceof Error ? e.message : String(e));
     throw e;
@@ -169,6 +132,8 @@ export const agentBearerCommand: Command = {
     { name: "health-file", type: "string", value: "<path>", description: "write each attempt's outcome here (read by the manager's ps)" },
     { name: "manager-call", type: "boolean", description: "mint a token bound to one manager instance" },
     { name: "manager-instance", type: "string", value: "<id>", description: "select the manager instance for --manager-call" },
+    { name: "service-checked-channels", type: "boolean", description: "require issuer confirmation of the enrolled channel profile" },
+    { name: "channel-access-material", type: "boolean", description: "return private channel access request material to the connector" },
   ],
   // Every failure is one stderr sentence, never a stack: the seat surfaces the sentence. It exits 1,
   // or 2 for a rate limit.

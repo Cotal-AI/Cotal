@@ -216,7 +216,8 @@ if (isWin) {
   writeFileSync(join(dir, "shim.cmd"), '@echo off\r\nnode "%~dp0argv.cjs" %*\r\n');
   writeFileSync(join(dir, "argv.cjs"), 'process.stdout.write("__ARGV__"+JSON.stringify(process.argv.slice(2))+"__END__")\n');
   const shim = join(dir, "shim.cmd");
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH ?? ""}` };
+  // Windows calls it `Path`, and an environment that names one variable twice is refused.
+  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "PATH")), PATH: `${dir}${delimiter}${process.env.PATH ?? ""}` };
 
   for (const arg of PRESERVE_MATRIX) {
     const out = await launchCapture(shim, [arg], env, dir);

@@ -2,10 +2,14 @@ import { rmSync } from "node:fs";
 import {
   AgentGrantConflictError,
   deprovisionAgent,
+  assertSubscribeWithin,
+  eventChannel,
+  eventChannelPrincipal,
   firstFreeName,
   mintCreds,
   newIdentity,
   principalKey,
+  patternInAllow,
   provisionAgentDurables,
   resolveAuthProvider,
   runAgentBearer,
@@ -19,6 +23,7 @@ import {
   rejectionText,
   type CleanupFailure,
   isDelegableCapability,
+  type AuthProvider,
 } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -26,9 +31,11 @@ import {
   agentSecretFilePaths,
   agentSentinelCredsKey,
   authDir,
+  bearerEntryArgv,
   getSpaceAuth,
   materializeSecretToFile,
   provenance,
+  readScopedPluginChannelState,
   spaceAccountPath,
   userAuthStateDir,
   workspaceSecretStore,
@@ -36,8 +43,8 @@ import {
 } from "@cotal-ai/workspace";
 import { c, stderrLine } from "../ui.js";
 import { liveMeshNames } from "../lib/live-names.js";
+import { teamFilePermission } from "../lib/manifest/apply.js";
 import { withProvisioner } from "../lib/provisioner.js";
-import { entryScript } from "../seed/paths.js";
 import { AgentAlreadyRunning, heldAnswer, settleHeldName } from "../lib/held-name.js";
 import { scrubEnrollmentEnv, HANDOFF_REFUSALS, type RemoteAgentMaterial, checkRemoteAgentMaterial, shredAgentMaterial, noExchangeEndpoint } from "./spawn-enrollment.js";
 import { meshRelease } from "./spawn-managed-launch.js";
@@ -194,12 +201,9 @@ export async function provisionRemoteUserForeground(
     provenance.wrote(`remote actor material ${material.owner}.${name} (user mode)`, tokenPath);
     // The bearer preflight — the same one-shot proof the local path runs, pointed at the pinned
     // exchange instead of a local service. A dead auth chain stops the spawn here. The agent runs
-    // this command for every renewal, so it names the resolved entry: an install can replace the
-    // bin link meanwhile (get.cotal.ai writes a shell launcher over `~/.local/bin/cotal`).
+    // this command for every renewal.
     const bearerCmd = [
-      process.execPath,
-      ...process.execArgv,
-      entryScript(),
+      ...bearerEntryArgv(),
       provider.agentBearerCommand,
       "--exchange-url", exchangeUrl,
       "--space", space,
@@ -245,9 +249,9 @@ export async function provisionRemoteUserForeground(
 export async function provisionUserForeground(
   target: MeshTarget,
   name: string,
-  ref: string,
-  opts: { eventPayloads?: boolean; subscribe?: string[]; allowSubscribe: string[]; allowPublish?: string[]; role?: string; capabilities?: string[]; lifecycleUid: string; liveOnly?: boolean; eventChannel?: (p: { owner: string; actor: string }) => string },
-): Promise<{ userAuth: NonNullable<LaunchOpts["userAuth"]>; cleanup: () => Promise<void>; eventChannel?: string }> {
+  label: string,
+  opts: { eventPayloads?: boolean; subscribe?: string[]; allowSubscribe?: string[]; allowPublish?: string[]; starterAccess?: boolean; starterFiles?: boolean; role?: string; capabilities?: string[]; lifecycleUid: string; liveOnly?: boolean; requireEvents?: boolean; eventChannel?: (p: { owner: string; actor: string }) => string },
+): Promise<{ userAuth: NonNullable<LaunchOpts["userAuth"]>; cleanup: () => Promise<void>; allowSubscribe: string[]; allowPublish: string[]; capabilities?: string[]; events: boolean }> {
   const { space, server } = target;
   const dir = userAuthStateDir(target.root, space);
   const store = workspaceSecretStore(target.root);
@@ -269,10 +273,12 @@ export async function provisionUserForeground(
   // The event grant, derived HERE because this is the first point at which the owner exists: in
   // user mode the principal is (resolved owner, actor name), and neither half is known to the
   // caller before `ownerForLogin` answers.
-  const eventGrant = opts.eventChannel?.({ owner, actor: name });
-  const publish = eventGrant ? [...(opts.allowPublish ?? []), eventGrant] : (opts.allowPublish ?? []);
   const infra = await getSpaceAuth(store, space); // cross-check the bundle names the space we resolved this root for
   if (!infra) return fail(`space "${space}" has user-auth state but no trust record under ${authDir(target.root)} (expected ${spaceAccountPath(authDir(target.root), space)} or the legacy auth.json) - re-run \`cotal up --user-auth\` here`);
+  let channels: Awaited<ReturnType<typeof foregroundUserChannels>>;
+  try { channels = await foregroundUserChannels(provider, dir, owner, name, opts, { space, servers: server, auth: infra, tlsRequired: target.tlsRequired }); }
+  catch (error) { return fail(rejectionText(error)); }
+  const { read, publish, events, pluginChannelsEnabled } = channels;
   const paths = agentSecretFilePaths(target.root, space, name);
   const { actorToken: tokenPath, sentinelCreds: sentinelPath, health: healthPath } = paths;
   const materialClaim = acquireLock(`${tokenPath}.launch.lock`, {
@@ -306,6 +312,7 @@ export async function provisionUserForeground(
     return failed;
   };
   try {
+    const capabilities = await foregroundUserCapabilities(provider, dir, owner, opts);
     // The GRANT first — it is the envelope-rule enforcement point (a delegation must sit within
     // the spawner's own grant), so a refused delegation exits here with zero broker footprint —
     // the same ordering as Manager.provisionUserAgent, for the same reason.
@@ -316,13 +323,13 @@ export async function provisionUserForeground(
       broker: { server, ...(target.tlsRequired ? { tlsRequired: true } : {}) },
       owner,
       actor: name,
-      scope: (opts.capabilities ?? []).filter(isDelegableCapability),
-      allowSubscribe: opts.allowSubscribe,
+      scope: (capabilities ?? []).filter(isDelegableCapability),
+      allowSubscribe: read,
       allowPublish: publish,
       ...(opts.eventPayloads === false ? { eventPayloads: false as const } : {}),
       role: opts.role,
       parent: `${owner}.cli`,
-      label: ref,
+      label,
       lifecycleUid: opts.lifecycleUid,
       fresh: true,
       // A foreground launch has no manager; its row says so.
@@ -334,8 +341,9 @@ export async function provisionUserForeground(
       // delivery daemon authorize this agent's durable joins. `--live-only` opts out.
       provisionAgentDurables(prov, { owner, actor: name, lifecycleUid: opts.lifecycleUid }, {
         subscribe: opts.subscribe,
-        allowSubscribe: opts.allowSubscribe,
+        allowSubscribe: read,
         role: opts.role,
+        ...(opts.starterAccess ? { pluginChannelsEnabled } : {}),
         ...(opts.liveOnly ? { durableMembership: false } : {}),
       }));
     // The store holds the source of truth; the bearer re-exec (`--token-file`) and the launch's
@@ -347,11 +355,8 @@ export async function provisionUserForeground(
     await materializeSecretToFile(store, agentSentinelCredsKey(space, name, composition), sentinelPath);
     rmSync(healthPath, { force: true });
     provenance.wrote(`actor grant ${owner}.${name} (user mode)`, tokenPath);
-    // The resolved entry, for the same reason as the remote arm above.
     const bearerCmd = [
-      process.execPath,
-      ...process.execArgv,
-      entryScript(),
+      ...bearerEntryArgv(),
       provider.agentBearerCommand,
       "--dir", dir,
       "--space", space,
@@ -361,9 +366,14 @@ export async function provisionUserForeground(
       "--health-file", healthPath,
     ];
     await runBearerPreflight(bearerCmd);
+    if (grant.activityOnlySubscribe?.length)
+      stderrLine("! ", `${name} reads the activity of ${grant.activityOnlySubscribe.join(", ")}, not the tool details: everyone who started it needs that exact channel in their own grant.`, c.yellow);
     return {
       userAuth: { owner, actor: name, sentinelCredsPath: sentinelPath, bearerCmd },
-      ...(eventGrant ? { eventChannel: eventGrant } : {}),
+      allowSubscribe: read,
+      allowPublish: publish,
+      capabilities,
+      events,
       // The foreground departure's half of the runtime-grant invariant: the caller runs this when
       // the agent process exits, the same teardown the rollback below runs on a failed preflight.
       cleanup: async () => {
@@ -381,6 +391,45 @@ export async function provisionUserForeground(
     const leftover = failed.length ? `; cleanup failed: ${describeCleanupFailures(failed)}` : "";
     return fail(`agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}`);
   }
+}
+
+/** What the agent of a person's foreground start holds: its own capabilities and, with `starterFiles`, the file permission
+ *  in that person's current grant. A person without the right, or whose grant cannot be read here, starts it without files. */
+async function foregroundUserCapabilities(provider: AuthProvider, dir: string, owner: string, opts: { starterFiles?: boolean; capabilities?: string[] }): Promise<string[] | undefined> {
+  const files = opts.starterFiles ? await teamFilePermission("user", { provider, dir, owner }) : undefined;
+  return files === undefined ? opts.capabilities : [...new Set([...(opts.capabilities ?? []), files.permission])];
+}
+
+async function foregroundUserChannels(provider: AuthProvider, dir: string, owner: string, name: string, opts: {
+  starterAccess?: boolean;
+  subscribe?: string[];
+  allowSubscribe?: string[];
+  allowPublish?: string[];
+  requireEvents?: boolean;
+  eventChannel?: (p: { owner: string; actor: string }) => string;
+}, target: Parameters<typeof readScopedPluginChannelState>[0]): Promise<{ read: string[]; publish: string[]; events: boolean; pluginChannelsEnabled: boolean }> {
+  const parent = { owner, actor: "cli" };
+  const starter = opts.starterAccess ? await provider.actorGrant({ dir, ...parent }) : undefined;
+  if (opts.starterAccess && !starter)
+    throw new Error(`channelAccess: starter needs the current channel grant for ${owner}.cli. Sign in with an actor granted in this space.`);
+  const read = opts.allowSubscribe ?? starter?.allowSubscribe.filter(ch => eventChannelPrincipal(ch) === null) ?? [];
+  const post = opts.allowPublish ?? starter?.allowPublish.filter(ch => eventChannelPrincipal(ch) === null) ?? [];
+  const pluginChannelsEnabled = starter !== undefined && (await readScopedPluginChannelState(target)).state.enabled;
+  if (starter) {
+    assertSubscribeWithin(opts.subscribe ?? [], read, pluginChannelsEnabled);
+    for (const [field, list] of [["allowSubscribe", read], ["allowPublish", post]] as const) {
+      const outside = list.find(ch => eventChannelPrincipal(ch) !== null || !patternInAllow(starter[field], ch, pluginChannelsEnabled));
+      if (outside !== undefined)
+        throw new Error(`channelAccess: starter cannot grant ${field} ${JSON.stringify(outside)} outside ${owner}.cli's channel grant.`);
+    }
+  }
+  const canArm = starter === undefined || patternInAllow(starter.allowPublish, eventChannel(parent), pluginChannelsEnabled);
+  if (opts.eventChannel && !canArm && opts.requireEvents)
+    throw new Error(`channelAccess: starter cannot arm events because ${owner}.cli cannot post its own events.`);
+  if (opts.eventChannel && !canArm)
+    stderrLine("! ", "Event streaming is off because the starter cannot post its own events.", c.yellow);
+  const eventGrant = canArm ? opts.eventChannel?.({ owner, actor: name }) : undefined;
+  return { read, publish: eventGrant ? [...post, eventGrant] : post, events: eventGrant !== undefined, pluginChannelsEnabled };
 }
 
 /** Run the one-shot bearer proof with an explicit credential-scrubbed environment. The enrollment

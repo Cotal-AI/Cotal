@@ -15,13 +15,14 @@ import { meshes, meshesComplete, meshesFlags } from "./commands/meshes.js";
 import { space, spaceComplete, spaceFlags, validateSpaceArguments } from "./commands/space.js";
 import { setup, setupFlags, validateSetupArguments } from "./commands/setup.js";
 import { setupStartEntry } from "./commands/setup-start.js";
-import { join } from "./commands/join.js";
+import { join, validateJoinArguments } from "./commands/join.js";
 import { console_ } from "./commands/console.js";
 import { spawn, spawnComplete, spawnFlags, spawnRequiredExtensions, validateSpawnArguments } from "./commands/spawn.js";
 import { refuseRemovedStart } from "./commands/removed-start.js";
 import { appIdentity, appIdentityFlags } from "./commands/app-identity.js";
 import { registerConversationSignOut } from "./lib/conversation-sign-out.js";
 import { attach, attachFlags, managedAgentComplete, managedTarget } from "./commands/agents.js";
+import { sleepWakeCommands } from "./commands/sleep-wake.js";
 import { models, modelsComplete, modelsFlags, validateModelsArguments } from "./commands/models.js";
 import { watch, watchComplete, watchFlags, validateWatchArguments } from "./commands/watch.js";
 import { persona, personaComplete, personaFlags, validatePersonaArguments } from "./commands/persona.js";
@@ -52,6 +53,8 @@ import { update, updateFlags, validateUpdateArguments } from "./commands/update.
 import { service, serviceComplete, serviceFlags, validateServiceArguments } from "./commands/service-registry.js";
 import { sync, syncFlags, validateSyncArguments } from "./commands/sync.js";
 import { historyCommand, inputCommand, psCommand, sendCommand, statusCommand, stopCommand, whoamiCommand, whoCommand } from "./repeated-commands.js";
+import { agentSelectionCommand } from "./commands/agent-selection.js";
+import { libraryCommand } from "./commands/library.js";
 
 /** The minimal mesh CLI: thin NATS clients (up/join/console), plus `spawn` — an agent launch
  *  (foreground or --detach) that reuses the connector's launch recipe. Self-registers on import;
@@ -112,6 +115,7 @@ const baseCommands: Command[] = [
       { name: "seed", flagNames: ["repair", "reset", "force"], summary: "reconcile the built-in connectors", examples: [{ command: "cotal ext seed", note: "install or update the built-in connectors" }, { command: "cotal ext seed --repair", note: "recover the seed record from its backup" }], usage: "cotal ext seed [--repair|--reset|--force]" },
       { name: "__update-add", summary: "re-add one extension for a running update", hidden: true },
       { name: "__stage-verify", summary: "verify one extension in its parent's staged prefix", hidden: true },
+      { name: "__refresh-owed", summary: "refresh the agent apps whose copy of Cotal is behind", hidden: true },
     ],
     flags: extFlags,
     flagNames: ["json", "plain"],
@@ -238,12 +242,12 @@ const baseCommands: Command[] = [
     kind: "command",
     name: "host",
     group: "Manager",
-    summary: "this computer's consent to MCP servers from Cloud: read it, or allow or deny it (off until allowed)",
-    usage: "cotal host mcp [allow | deny] [--json|--plain]",
-    positionals: "mcp [allow | deny]",
+    summary: "what this computer allows for remote skills, MCP servers, agent apps, and Full access",
+    usage: "cotal host skills [allow | deny] [--json|--plain]\ncotal host mcp [allow | deny | reset] [--json|--plain]\ncotal host apps [allow | deny] [--json|--plain]\ncotal host full-access [allow | never | reset] [--json|--plain]",
+    positionals: "<skills | mcp | apps | full-access> [<choice>]",
     flags: hostFlags,
     outputs: ["json", "plain"],
-    examples: [{ command: "cotal host mcp", note: "read the setting" }, { command: "cotal host mcp allow", note: "let Cloud add MCP servers to agents started from now on" }, { command: "cotal host mcp deny", note: "turn it off again" }],
+    examples: [{ command: "cotal host skills deny", note: "block adding and changing skills from Cloud" }, { command: "cotal host mcp", note: "read the setting" }, { command: "cotal host mcp allow", note: "let Cloud add MCP servers to all agents started from now on" }, { command: "cotal host mcp deny", note: "switch it off, for your own agents too" }, { command: "cotal host mcp reset", note: "back to your own agents only" }, { command: "cotal host apps deny", note: "block changing agent apps from Cloud" }, { command: "cotal host full-access allow", note: "read the warning and let Claude Code run without asking" }],
     run: host,
   },
   {
@@ -446,14 +450,15 @@ const baseCommands: Command[] = [
     name: "doctor",
     group: "Mesh",
     summary: "credential-health diagnosis + repair - `doctor auth [--fix]` lists every local cred's state (healthy, near-expiry, expired or unbounded) and the native guidance for each finding",
-    examples: [{ command: "cotal doctor", note: "check the health of every local credential" }, { command: "cotal doctor auth --fix", note: "also ask the daemon to repair what it can" }],
-    positionals: "[auth]",
+    examples: [{ command: "cotal doctor", note: "check the health of every local credential" }, { command: "cotal doctor auth --fix", note: "also ask the daemon to repair what it can" }, { command: "cotal doctor broker", note: "see the broker's connections and storage" }],
+    positionals: "[auth|broker]",
     flagNames: ["space", "json", "plain"],
     flags: doctorFlags,
     outputs: ["json", "plain"],
     reads: true,
     prepareMeshTarget: false,
-    subcommands: [{ name: "auth", flagNames: ["space", "fix", "json", "plain"], summary: "inspect local credential claims; --fix requests guarded native daemon repair", examples: [{ command: "cotal doctor auth", note: "check the health of every local credential" }, { command: "cotal doctor auth --fix", note: "also ask the daemon to repair what it can" }], usage: "cotal doctor auth [--fix] [--space <s>] [--json|--plain]", reads: true, outputs: ["json", "plain"], prepareMeshTarget: false }],
+    subcommands: [{ name: "auth", flagNames: ["space", "fix", "json", "plain"], summary: "inspect local credential claims; --fix requests guarded native daemon repair", examples: [{ command: "cotal doctor auth", note: "check the health of every local credential" }, { command: "cotal doctor auth --fix", note: "also ask the daemon to repair what it can" }], usage: "cotal doctor auth [--fix] [--space <s>] [--json|--plain]", reads: true, outputs: ["json", "plain"], prepareMeshTarget: false },
+      { name: "broker", flagNames: ["space", "json", "plain"], summary: "show the broker's open and closed connections, with its reason for each end, and its storage", examples: [{ command: "cotal doctor broker", note: "see which connections hang behind or were cut, and why" }], usage: "cotal doctor broker [--space <s>] [--json|--plain]", reads: true, outputs: ["json", "plain"], prepareMeshTarget: false }],
     validate: validateDoctorArguments,
     run: doctor,
   },
@@ -490,6 +495,7 @@ const baseCommands: Command[] = [
       { name: "expires-in", type: "string", value: "<seconds>", description: "static mesh, bare join: end this session's credential after this many seconds; omitted, it has no expiry and ends when you leave" },
       { name: "expires-at", type: "string", value: "<unix-seconds>", description: "static mesh, bare join: end this session's credential at this time; never with --expires-in" },
     ],
+    validate: validateJoinArguments,
     run: join,
   },
   {
@@ -589,6 +595,8 @@ const baseCommands: Command[] = [
     run: feedback,
   },
   // ---- Agents -------------------------------------------------------------------------------
+  libraryCommand,
+  agentSelectionCommand,
   {
     kind: "command",
     name: "spawn",
@@ -647,6 +655,7 @@ const baseCommands: Command[] = [
     run: async (args) => refuseRemovedStart(args),
   },
   stopCommand,
+  ...sleepWakeCommands,
   psCommand,
   {
     kind: "command",

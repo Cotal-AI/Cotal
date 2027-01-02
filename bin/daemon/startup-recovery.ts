@@ -55,11 +55,13 @@ import {
 import { queryDaemon } from "./client.js";
 import { checkDir, DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { nativeRun } from "./install-native-run.js";
-import { unitReceiptFile } from "./install-receipt.js";
+import { readReceipt, unitReceiptFile } from "./install-receipt.js";
+import { brokenServiceNode } from "./install-service-node.js";
 import type { NativeRun } from "./install.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { observeSystemdStart } from "./systemd-start-observer.js";
 import { workerStartupSilenceMs } from "./systemd-notify.js";
+import { toldStartFailure } from "./worker-startup-report.js";
 
 /** `TimeoutStartSec` in the rendered systemd user unit, and the post-recovery readiness bound. */
 export const DAEMON_SYSTEMD_START_TIMEOUT_SEC = 60;
@@ -735,6 +737,7 @@ export async function startSystemdDaemonUnit(
   const remainingBudgetMs = () => Math.max(0, budgetDeadline - Date.now());
 
   const runStartAndWait = async (): Promise<{ readonly recoveredVersion?: string }> => {
+    const began = Date.now();
     let startFailed = false;
     let startDetail = "";
     if (!deps.run) {
@@ -759,7 +762,7 @@ export async function startSystemdDaemonUnit(
     }
 
     if (!startFailed) return {};
-    const unconfirmed = () => unconfirmedStartFailure(style, unit, startDetail);
+    const unconfirmed = () => brokenServiceNode(paths.state, readReceipt(paths), daemonHome) ?? toldStartFailure(paths, unit, began) ?? unconfirmedStartFailure(style, unit, startDetail);
     if (!preProof || !hasPostStartClearedTombstone(preProof.recoveryPath)) throw unconfirmed();
 
     const pollMs = deps.pollMs ?? 200;

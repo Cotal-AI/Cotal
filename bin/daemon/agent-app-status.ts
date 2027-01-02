@@ -6,11 +6,14 @@ import type { Socket } from "node:net";
 import { win32 } from "node:path";
 import { cmdSpawnSpec, resolveOnPath } from "@cotal-ai/workspace";
 import { providerKeysFor } from "./agent-app-provider-keys.js";
+import type { AppUse } from "./remote-agent-app-account-contract.js";
 
 type Reading = "in" | "out" | "unknown";
-/** The reading, and for a signed-in Claude Code with a usable config folder, a digest of the method and that folder. No other key. */
+/** The reading, for a signed-in Codex that names it an account or a key, and for a signed-in Claude Code with a usable config folder, a digest
+ *  of the method and that folder. No other key. */
 export interface AccountReading {
   readonly reading: Reading;
+  readonly use?: AppUse;
   readonly accountDigest?: string;
 }
 const DIGEST_METHODS: ReadonlySet<string> = new Set(["claude.ai", "oauth_token", "api_key", "api_key_helper", "third_party"]);
@@ -19,8 +22,11 @@ const ABSOLUTE_FOLDER = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
 const STATUS_TIMEOUT_MS = 15_000;
 const STATUS_OUTPUT_GRACE_MS = 1_000;
 const STDOUT_MAX = 8192;
-const STDERR_MAX = 16;
+const STDERR_MAX = 18;
 const NO_LOGIN_TEXT = /^Not logged in(?:\r?\n)?$/;
+/** Codex names a key by its first and last characters. Its line is cut before those. */
+const USE_TEXT_BYTES = "API key configured".length;
+const USES: readonly (readonly [string, AppUse])[] = [["Logged in using Ch", "account"], ["Logged in using an", "key"], ["API key configured", "key"]];
 
 interface StatusRun {
   readonly code: number | null;
@@ -47,7 +53,7 @@ function sink(limit: number) {
   };
 }
 
-function stopTree(pid: number | undefined): void {
+export function stopTree(pid: number | undefined): void {
   if (pid === undefined) return;
   const root = process.env.SystemRoot ?? process.env.SYSTEMROOT;
   try {
@@ -125,10 +131,13 @@ export async function installedVersion(name: string, executable: string, path: s
   return match[2];
 }
 
-function codexStatus(run: StatusRun): Reading {
-  if (run.code === 0) return "in";
+function codexStatus(run: StatusRun): AccountReading {
+  if (run.code === 0) {
+    const said = (run.errBytes ? run.err : run.out).subarray(0, USE_TEXT_BYTES).toString("latin1"), use = USES.find(([text]) => text === said)?.[1];
+    return use ? { reading: "in", use } : { reading: "in" };
+  }
   const positive = run.code === 1 && run.outBytes === 0 && run.errBytes === run.err.length && NO_LOGIN_TEXT.test(run.err.toString("utf8"));
-  return positive ? "out" : "unknown";
+  return { reading: positive ? "out" : "unknown" };
 }
 
 /** A name for a signed-in Claude Code state: the method and the config folder, hashed so neither value leaves this module. */
@@ -154,15 +163,20 @@ function claudeStatus(run: StatusRun): AccountReading {
 
 /** Keyed by the declared status argv. A connector with no entry has no approved signed-out reading, so only exit 0 reads signed in. */
 const READINGS: Readonly<Record<string, (run: StatusRun) => AccountReading>> = {
-  "codex login status": run => ({ reading: codexStatus(run) }),
+  "codex login status": codexStatus,
   "claude auth status": claudeStatus,
 };
 
 /** A connector whose status command must not inherit provider names reads unknown, with nothing started, when its list cannot be trusted. */
-export async function statusReading(declared: readonly string[], command: string, path: string): Promise<AccountReading> {
+export async function statusReading(declared: readonly string[], command: string, path: string, codexHome?: string): Promise<AccountReading> {
   let remove: readonly string[];
   try { remove = providerKeysFor(declared); } catch { return { reading: "unknown" }; }
-  const run = await statusRun(command, declared.slice(1), childEnv(path, remove));
+  const env = childEnv(path, remove);
+  if (codexHome !== undefined) {
+    for (const key of Object.keys(env)) if (key.toUpperCase() === "CODEX_HOME") delete env[key];
+    env.CODEX_HOME = codexHome;
+  }
+  const run = await statusRun(command, declared.slice(1), env);
   if (run.code === null) return { reading: "unknown" };
   return (READINGS[declared.join(" ")] ?? ((plain: StatusRun): AccountReading => ({ reading: plain.code === 0 ? "in" : "unknown" })))(run);
 }

@@ -5,7 +5,7 @@
  * returned `bash <path>` command. Exercises paneCommand directly, so it needs no cmux CLI and runs in
  * CI. Run: pnpm smoke:cmux
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -173,6 +173,44 @@ process.stdout.write("OK");
     await handle.waitForExit!();
     ok("cmux stop -> waitForExit proves workspace disappearance", handle.status() === "exited");
     ok("stub workspace was closed", !existsSync(state));
+
+    // A later manager has only the handle's reference. It takes the agent back by its process, whatever cmux says of the tab.
+    writeFileSync(
+      stub,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const state = ${JSON.stringify(state)};
+if (args.includes("new-workspace")) {
+  fs.writeFileSync(state, "open");
+  const { command } = JSON.parse(args[args.indexOf("--layout") + 1]).pane.surfaces[0];
+  require("node:child_process").spawn("sh", ["-c", command], { detached: true, stdio: "ignore" }).unref();
+  process.stdout.write("OK workspace:77");
+} else if (args.includes("list-workspaces")) process.stdout.write(fs.existsSync(state) ? "workspace:77 11111111-1111-4111-8111-111111111111 cotal-kept-agent" : "");
+else if (args.includes("close-workspace")) fs.rmSync(state, { force: true });
+`,
+      { mode: 0o700 },
+    );
+    // An ended program stays listed until its parent collects it, and signal 0 still reaches it then. So its state is read.
+    const lives = (pid: number): boolean => /^[^ZX]/.test(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim());
+    const keptSeat = async () => {
+      const seat = new CmuxRuntime().spawn("kept-agent", { command: "sleep", args: ["300"], env: { PATH: process.env.PATH ?? "" } }, "/tmp");
+      await seat.referenceReady!();
+      return { seat, pid: Number(seat.reference!.id.split(".").at(-4)) };
+    };
+    const closing = await keptSeat();
+    ok("the reference names the tab by its lasting id and the agent's own process",
+      closing.seat.reference!.id.startsWith(`11111111-1111-4111-8111-111111111111.${closing.pid}.`) && execFileSync("ps", ["-o", "args=", "-p", String(closing.pid)], { encoding: "utf8" }).trim() === "sleep 300");
+    const taken = new CmuxRuntime().adopt(closing.seat.reference!);
+    taken.stop({ graceful: false });
+    await taken.waitForExit!();
+    ok("another runtime takes the agent back by it, and a stop there ends the agent and closes its tab", !lives(closing.pid) && !existsSync(state) && closing.seat.status() === "exited");
+    const moved = await keptSeat();
+    rmSync(state);
+    ok("an agent whose tab cmux no longer lists is taken back while its process runs", new CmuxRuntime().adopt(moved.seat.reference!).status() === "running");
+    process.env.CMUX_BUNDLED_CLI_PATH = join(stubDir, "missing-cmux");
+    const ended = await new CmuxRuntime().reap(moved.seat.reference!);
+    ok("and it is ended by its reference when cmux does not answer", ended.outcome === "reaped" && ended.detail.includes("its tab could not be closed") && !lives(moved.pid));
   } finally {
     if (previousBin === undefined) delete process.env.CMUX_BUNDLED_CLI_PATH;
     else process.env.CMUX_BUNDLED_CLI_PATH = previousBin;

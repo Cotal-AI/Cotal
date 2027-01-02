@@ -19,7 +19,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect } from "@nats-io/transport-node";
+import { connect, headers, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
   CotalEndpoint, isReachable, EpEnvelopeError, registryReadFailed, unansweredRequest,
@@ -33,17 +33,18 @@ import {
   serveEndpoint,
   compileContract, contractDigest, VOID_SCHEMA,
   parseClusterDocument, verifyClusterManifest, verifyClusterRoot,
-  epRequestSubject, epCallerReplyFilter, parseEpSubject, recordSpecKey, recordStatusKey, RECORD_KINDS,
+  epRequestSubject, epReplySubject, epCallerReplyFilter, parseEpSubject, recordSpecKey, recordStatusKey, RECORD_KINDS, spacePrefix,
   epCallerGrantRows, ensureContractStore, epcStreamName, contractStoreContext, publishContractArtifact,
   contractArtifactCanonicalBytes, singleDocumentClosure,
   type ServiceSpec, type ServiceNameAuthority, type EpCaller, type EndpointReply,
   type EpCommandDef, type DescribeAnswer, type EpServeGrant, type CompiledContract,
   type EpIssuanceBarrier, type EpVerbOp,
 } from "../src/index.js";
+import { isNoRespondersMsg, noRespondersReplyTo, replySubjectFor } from "../src/endpoint-call.js";
 import { makeIssuanceGate, type IssuanceGate } from "./_issuance-gate.js";
 import type { KV } from "@nats-io/kv";
 import { pickFreePort } from "./_free-port.js";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 /** READING THIS SUITE'S OUTPUT — the reporting is INVERTED and the inversion is a trap.
  *
@@ -81,6 +82,8 @@ const IID_F = "j".repeat(26);
 const IID_G = "k".repeat(26);
 const IID_H = "m".repeat(26);
 const IID_I = "n".repeat(26);
+const IID_DIRECT = "p".repeat(26);
+const IID_LATE = "w".repeat(26);
 const UID = "c".repeat(26);
 const T_UID = "d".repeat(26);
 const OTHER_UID = "e".repeat(26);
@@ -276,6 +279,93 @@ const freezeErr = async (jsmStub: unknown): Promise<{ code?: string; message: st
     { refused: refused.message.slice(0, 70), empty: empty.message.slice(0, 70) });
 }
 
+const NO_RESPONDER_DEADLINE_MS = 600;
+
+async function observeBrokerSentinel(reader: NatsConnection, publisher: NatsConnection, subjects: {
+  request: string; filter: string; denied: string; allowed: string;
+}) {
+  const { request, filter, denied, allowed } = subjects;
+  let allowedArrived = false, deniedArrived = false;
+  let subscriptionError: Error | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let report503!: () => void;
+  const received503 = new Promise<true>(resolve => { report503 = () => resolve(true); });
+  const sub = reader.subscribe(filter, { callback: (err, msg) => {
+    if (err) { subscriptionError = err; return; }
+    if (msg.subject === allowed && msg.data[0] === 1) allowedArrived = true;
+    if (msg.subject === denied && msg.data[0] === 2) deniedArrived = true;
+    if (msg.subject === denied && isNoRespondersMsg(msg)) report503();
+  } });
+  try {
+    await reader.flush();
+    publisher.publish(denied, Uint8Array.of(2));
+    publisher.publish(allowed, Uint8Array.of(1));
+    await publisher.flush();
+    const started = performance.now();
+    reader.publish(request, new Uint8Array(), { reply: denied });
+    const deadline = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), NO_RESPONDER_DEADLINE_MS); });
+    const saw503 = await Promise.race([received503, deadline]);
+    const elapsed = Math.round(performance.now() - started);
+    await reader.flush();
+    const version = reader.info?.version ?? "unknown";
+    console.log(`EP-NO-RESPONDERS broker-acl code=${saw503 ? "503" : "no-503"} outcome=none ms=${elapsed} broker=${version} denied-ordinary=${deniedArrived ? "received" : "absent"} allowed-ordinary=${allowedArrived ? "received" : "absent"}`);
+    c("broker-acl: one wildcard subscription receives the allowed message and filters the denied message",
+      !subscriptionError && allowedArrived && !deniedArrived, subscriptionError ?? { allowedArrived, deniedArrived });
+    c("broker-acl: broker reported its version", version !== "unknown");
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    sub.unsubscribe();
+  }
+}
+
+async function observeBrokerSentinelWithDeny(): Promise<void> {
+  const port = await pickFreePort();
+  const servers = `nats://127.0.0.1:${port}`;
+  const space = "epbrokerprobe";
+  const principal: EpCaller = { owner: "local", actor: "probe_reader", uid: "s".repeat(26) };
+  const nonce = "b".repeat(26);
+  const request = epRequestSubject(space, { route: { mode: "one" }, endpoint: "probe", command: "describe", caller: principal, nonce });
+  const filter = replySubjectFor(space, principal, nonce);
+  const denied = noRespondersReplyTo(space, principal, nonce);
+  const allowed = epReplySubject(space, { endpoint: "probe", instanceId: IID_A, epoch: 1, caller: principal, nonce });
+  const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+  const config = join(dir, "server.conf");
+  writeFileSync(config, `listen: 127.0.0.1:${port}
+authorization { users: [
+  { user: reader, password: probe, permissions: {
+    publish: ${JSON.stringify([request])},
+    subscribe: { allow: ${JSON.stringify([epCallerReplyFilter(space, principal)])}, deny: ${JSON.stringify([denied])} }
+  } },
+  { user: publisher, password: probe, permissions: { publish: ${JSON.stringify([denied, allowed])}, subscribe: { deny: [">"] } } }
+] }
+`);
+  const broker = spawn("nats-server", ["-c", config], { stdio: "ignore" });
+  const release = teardownOnSignal(broker, dir);
+  let reader: NatsConnection | undefined;
+  let publisher: NatsConnection | undefined;
+  try {
+    for (let i = 0; ; i++) {
+      if (await isReachable(servers)) break;
+      if (i === 49) throw new Error("sentinel probe broker did not come up");
+      await wait(100);
+    }
+    reader = await connect({ servers, user: "reader", pass: "probe" });
+    publisher = await connect({ servers, user: "publisher", pass: "probe" });
+    await observeBrokerSentinel(reader, publisher, { request, filter, denied, allowed });
+  } finally {
+    try { await Promise.all([reader?.close(), publisher?.close()]); }
+    finally {
+      await killAndAwaitExit(broker);
+      if (broker.exitCode === null && broker.signalCode === null) throw new Error("sentinel probe broker exit unproven; storage preserved");
+      rmSync(dir, { recursive: true, force: true });
+      release();
+    }
+  }
+}
+
+try { await observeBrokerSentinelWithDeny(); }
+catch (err) { c("broker-acl: observation completed", false, err); }
+
 // ── live broker ──
 const PORT = await pickFreePort();
 const servers = `nats://127.0.0.1:${PORT}`;
@@ -283,6 +373,24 @@ const sd = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const confPath = join(sd, "server.conf");
 const replacementCaller = { ...caller, actor: "replacement_caller" };
 const replacementEndpoint = "replacement";
+const directCaller = { ...caller, actor: "direct_caller", uid: "q".repeat(26) };
+const noSentinelCaller = { ...caller, actor: "no_sentinel_caller", uid: "r".repeat(26) };
+function directCallerConfig(principal: EpCaller, denySentinel: boolean): string {
+  const rows = epCallerGrantRows(SPACE, ["describe", "poke"].flatMap(command => [
+    { endpoint: replacementEndpoint, command, instanceId: IID_DIRECT },
+    ...(!denySentinel ? [
+      { endpoint: replacementEndpoint, command, instanceId: IID_LATE, instanceOnly: true },
+      { endpoint: "manager", command },
+    ] : []),
+  ]), principal);
+  const subscribe = JSON.stringify([...rows.sub, `_INBOX_${principal.actor}.>`]);
+  // Keep the normal reply subscription and deny only the reserved sentinel subject.
+  const deny = rows.sub.map(row => row.replace(".reply.*.*.*.", ".reply._nr._nr._nr."));
+  return `{ user: ${principal.actor}, password: caller, permissions: {
+    publish: ${JSON.stringify([...rows.pub, `$JS.API.DIRECT.GET.${epcStreamName(SPACE)}.>`])},
+    subscribe: { allow: ${subscribe}${denySentinel ? `, deny: ${JSON.stringify(deny)}` : ""} }
+  } }`;
+}
 function writeBrokerConfig(instances: string[]): void {
   const rows = epCallerGrantRows(SPACE, [
     { endpoint: replacementEndpoint, command: "describe" },
@@ -295,7 +403,9 @@ authorization { users: [
   { user: caller, password: caller, permissions: {
     publish: ${JSON.stringify([...rows.pub, `$JS.API.DIRECT.GET.${epcStreamName(SPACE)}.>`])},
     subscribe: ${JSON.stringify([...rows.sub, "_INBOX_replacement_caller.>"])}
-  } }
+  } },
+  ${directCallerConfig(directCaller, false)},
+  ${directCallerConfig(noSentinelCaller, true)}
 ] }
 `);
 }
@@ -305,6 +415,50 @@ const broker = spawn("nats-server", ["-c", confPath], { stdio: ["ignore", "ignor
 broker.stderr.resume();
 const releaseBroker = teardownOnSignal(broker, sd);
 const connectFixture = () => connect({ servers, user: "fixture", pass: "fixture" });
+
+async function observeDirectCall(ep: CotalEndpoint, kind: string, instanceId?: string, deadlineMs = NO_RESPONDER_DEADLINE_MS, endpoint = replacementEndpoint) {
+  const started = performance.now();
+  const result = await ep.invokeService(endpoint, "poke", { name: "test" }, {
+    deadlineMs,
+    ...(instanceId !== undefined ? { instanceId } : {}),
+  }).catch((e: unknown) => e instanceof Error ? e : new Error(String(e)));
+  const elapsed = performance.now() - started;
+  const error: { code: string; outcome?: string } | undefined = result instanceof EpEnvelopeError ? result
+    : result instanceof Error ? { code: "unexpected-error" } : result.reply.error;
+  console.log(`EP-NO-RESPONDERS ${kind} code=${error?.code ?? "ok"} outcome=${error?.outcome ?? "none"} ms=${Math.round(elapsed)}`);
+  return { result, elapsed };
+}
+
+function answeredBy(result: Awaited<ReturnType<typeof observeDirectCall>>["result"], instanceId: string): boolean {
+  return !(result instanceof Error) && result.reply.ok && result.responder.instanceId === instanceId
+    && (result.reply.data as { which?: string } | undefined)?.which === instanceId;
+}
+
+async function checkOrdinary503(nc: NatsConnection, ep: CotalEndpoint): Promise<void> {
+  let observed = false;
+  const rail = `${spacePrefix(SPACE)}.ep`;
+  const responses = nc.subscribe(epCallerReplyFilter(SPACE, directCaller), { callback: (err, msg) => {
+    if (!err && isNoRespondersMsg(msg) && parseEpSubject(msg.subject)?.plane === "reply") observed = true;
+  } });
+  // There is a listener, but its only frame claiming 503 is empty and on an attributed reply subject.
+  const requests = nc.subscribe(`${rail}.inst.${replacementEndpoint}.${IID_DIRECT}.describe.>`, { callback: (err, msg) => {
+    if (err) return;
+    const request = parseEpSubject(msg.subject);
+    if (request?.plane !== "request") return;
+    const subject = epReplySubject(SPACE, { endpoint: replacementEndpoint, instanceId: IID_DIRECT, epoch: 1,
+      caller: request.caller, nonce: request.nonce });
+    nc.publish(subject, new Uint8Array(), { headers: headers(503, "No Responders") });
+  } });
+  try {
+    await nc.flush();
+    const { result, elapsed } = await observeDirectCall(ep, "ordinary-503", IID_DIRECT);
+    c("ordinary-503: a responder's 503 on its reply subject is not broker evidence",
+      observed && result instanceof EpEnvelopeError && result.code === "deadline-exceeded" && result.outcome === "not-executed"
+      && unansweredRequest(result) && elapsed >= NO_RESPONDER_DEADLINE_MS - 25, result);
+  } finally {
+    await Promise.all([requests.drain(), responses.drain()]);
+  }
+}
 
 try {
   let up = false;
@@ -1097,6 +1251,8 @@ try {
   const contractStore = await contractStoreContext(nc, SPACE);
   for (const artifact of [input.manifest, argsRoot, output.manifest, outRoot, replacementDoc])
     await publishContractArtifact(contractStore, contractArtifactCanonicalBytes(artifact));
+  for (const digest of [DC_MAIN, MANIFEST_MAIN.root])
+    await publishContractArtifact(contractStore, contractArtifactCanonicalBytes(store.get(digest)));
   const replacementDigest = register(replacementDoc);
   await publishContractArtifact(contractStore, contractArtifactCanonicalBytes(store.get(replacementDigest)));
   const replacementSpec: ServiceSpec = { ...spec, endpoint: replacementEndpoint, clusterDigests: [replacementDigest] };
@@ -1116,6 +1272,119 @@ try {
       status: { epoch, state: SERVICE_READY, observedSpecRevision: registration.registrationRevision } });
     return { serving, registration };
   };
+  const retireInstance = async (instance: Awaited<ReturnType<typeof startInstance>>, instanceId: string) => {
+    await instance.serving.stop();
+    await deregisterServiceInstance(kv, { endpoint: replacementEndpoint, instanceId,
+      registrationRevision: instance.registration.registrationRevision,
+      observeGeneration: () => gateStates.get(`${replacementEndpoint}/${instanceId}`)!.coord().generation });
+  };
+
+  const checkLateInstance = async (ep: CotalEndpoint, kind: string, instanceId?: string) => {
+    const before = executions.length;
+    const call = observeDirectCall(ep, kind, instanceId, 10_000);
+    await wait(4000);
+    const late = await startInstance(IID_LATE);
+    try {
+      const { result, elapsed } = await call;
+      c(`${kind}: an instance starting after four seconds answers once`,
+        answeredBy(result, IID_LATE) && elapsed >= 3975 && elapsed < 10_000
+        && executions.length === before + 1 && executions[before] === IID_LATE, result);
+    } finally { await retireInstance(late, IID_LATE); }
+  };
+
+  const checkMissingReport = async (ep: CotalEndpoint) => {
+    let received = 0;
+    const before = executions.length;
+    // Let the first describe reach a silent subscriber, so the broker has no 503 for that attempt.
+    const first = nc.subscribe(`${spacePrefix(SPACE)}.ep.inst.${replacementEndpoint}.${IID_DIRECT}.describe.>`, {
+      max: 1, callback: (err) => { if (!err) received++; },
+    });
+    try {
+      await nc.flush();
+      const { result, elapsed } = await observeDirectCall(ep, "missing-report", IID_DIRECT);
+      c("missing-report: one describe reached a silent subscriber and the call returns deadline-exceeded",
+        received === 1 && result instanceof EpEnvelopeError && result.code === "deadline-exceeded"
+        && result.outcome === "not-executed" && unansweredRequest(result)
+        && elapsed >= NO_RESPONDER_DEADLINE_MS - 25 && executions.length === before, { result, received });
+    } finally { first.unsubscribe(); }
+  };
+
+  {
+    const callerErrors: Error[] = [];
+    const makeCaller = (principal: EpCaller) => {
+      const ep = new CotalEndpoint({ servers, space: SPACE, user: principal.actor, pass: "caller",
+        card: { name: principal.actor, id: principal.actor, owner: principal.owner, kind: "endpoint" },
+        lifecycleUid: principal.uid, consume: false, registerPresence: false, watchPresence: false });
+      ep.on("error", (error: Error) => callerErrors.push(error));
+      return ep;
+    };
+    const full = makeCaller(directCaller);
+    const narrowed = makeCaller(noSentinelCaller);
+    const lateAnycast = makeCaller(directCaller);
+    const solo = await startInstance(IID_DIRECT);
+    try {
+      await full.start();
+      await narrowed.start();
+      const live = await observeDirectCall(narrowed, "serving", IID_DIRECT);
+      c("serving instance answers a pinned call with the sentinel denied",
+        answeredBy(live.result, IID_DIRECT) && executions.join() === IID_DIRECT, live.result);
+
+      await solo.serving.stop();
+      const ran = executions.length;
+      // The full caller is cold and an explicit pin never uses the class cache.
+      for (const [kind, instanceId] of [["anycast", undefined], ["pinned", IID_DIRECT]] as const) {
+        const { result, elapsed } = await observeDirectCall(full, kind, instanceId);
+        c(`${kind}: every describe got no responders and the call reports absence at the deadline`,
+          result instanceof EpEnvelopeError && result.code === "unavailable" && result.outcome === "not-executed"
+          && elapsed >= NO_RESPONDER_DEADLINE_MS - 25 && elapsed < NO_RESPONDER_DEADLINE_MS + 500
+          && executions.length === ran, result);
+      }
+      const { result, elapsed } = await observeDirectCall(narrowed, "sentinel-denied", IID_DIRECT);
+      c("sentinel-denied: a stopped instance still takes the describe deadline and sends no command",
+        result instanceof EpEnvelopeError && result.code === "deadline-exceeded" && result.outcome === "not-executed"
+        && unansweredRequest(result) && elapsed >= NO_RESPONDER_DEADLINE_MS - 25 && executions.length === ran
+        && callerErrors.length === 0, { result, callerErrors });
+      await checkOrdinary503(nc, full);
+
+      await checkMissingReport(full);
+
+      let managerRuns = 0;
+      const managerCall = observeDirectCall(full, "late-manager", undefined, 8000, "manager");
+      await wait(2300);
+      const manager = serveEndpoint(nc, SPACE, grantD, fullDefs().map(command => command.command === "poke" ? {
+        ...command, handler: () => { managerRuns++; return { which: IID_A }; },
+      } : command), { public: true });
+      try {
+        await manager.bound();
+        const { result, elapsed } = await managerCall;
+        c("late-manager: a reserved class still answers once after a gap",
+          answeredBy(result, IID_A) && elapsed >= 2275 && managerRuns === 1, result);
+      } finally { await manager.stop(); }
+
+      const stoppedId = "t".repeat(26);
+      const stopped = await startInstance(stoppedId);
+      const survivorId = "v".repeat(26);
+      try {
+        const survivor = await startInstance(survivorId);
+        try {
+          await stopped.serving.stop();
+          const before = executions.length;
+          const partial = await observeDirectCall(full, "one-of-two-stopped");
+          c("one-of-two-stopped: class anycast runs once on the surviving instance",
+            answeredBy(partial.result, survivorId) && executions.length === before + 1 && executions[before] === survivorId,
+            partial.result);
+        } finally { await retireInstance(survivor, survivorId); }
+      } finally { await retireInstance(stopped, stoppedId); }
+
+      await checkLateInstance(full, "late-pinned", IID_LATE);
+      await lateAnycast.start();
+      await checkLateInstance(lateAnycast, "late-anycast");
+    } finally {
+      try { await retireInstance(solo, IID_DIRECT); }
+      finally { await Promise.all([full.stop(), narrowed.stop(), lateAnycast.stop()]); }
+    }
+  }
+
   const reloadBroker = () => {
     const reloaded = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("broker did not reload its configuration")), 3000);
@@ -1189,12 +1458,6 @@ try {
       card: { name: replacementCaller.actor, id: replacementCaller.actor, owner: replacementCaller.owner, kind: "endpoint" },
       lifecycleUid: replacementCaller.uid, consume: false, registerPresence: false, watchPresence: false });
     ep.on("error", () => {});
-    const retire = async (instance: Awaited<ReturnType<typeof startInstance>>, instanceId: string) => {
-      await instance.serving.stop();
-      await deregisterServiceInstance(kv, { endpoint: replacementEndpoint, instanceId,
-        registrationRevision: instance.registration.registrationRevision,
-        observeGeneration: () => gateStates.get(`${replacementEndpoint}/${instanceId}`)!.coord().generation });
-    };
     let successor: Awaited<ReturnType<typeof startInstance>> | undefined;
     try {
       await ep.start();
@@ -1203,8 +1466,8 @@ try {
       const first = await startInstance(IID_G);
       const second = await startInstance(IID_H);
       c("none: an unaddressed call runs on a live instance", !((await call()) instanceof Error) && executions.length === 1);
-      await retire(first, IID_G);
-      await retire(second, IID_H);
+      await retireInstance(first, IID_G);
+      await retireInstance(second, IID_H);
       const ran = executions.length;
       const started = Date.now();
       const none = await call();

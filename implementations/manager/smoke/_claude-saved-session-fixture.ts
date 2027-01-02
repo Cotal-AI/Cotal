@@ -60,7 +60,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
   const freshToken = "CLAUDE-OWNER-FRESH";
   await mkdir(profile);
   const childEnv = { HOME: profile, PATH: process.env.PATH, DO_NOT_TRACK: "1" };
-  assert.match((await exec(bin, ["--version"], { cwd, env: childEnv, timeout: 10_000 })).stdout.trim(), /^2\.1\.33[23] \(Claude Code\)$/);
+  assert.match((await exec(bin, ["--version"], { cwd, env: childEnv, timeout: 10_000 })).stdout.trim(), /^\d+\.\d+\.\d+ \(Claude Code\)$/);
   await writeFile(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true,
     projects: { [cwd]: { hasTrustDialogAccepted: true } },
     mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } } }), { mode: 0o600 });
@@ -121,8 +121,8 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
       model, profile, source, sourceToken, forkToken, freshToken, close,
       installHandoffProbe(connector: Connector): () => void {
         const build = connector.buildLaunch;
-        connector.buildLaunch = (opts) => {
-          const spec = build.call(connector, opts);
+        const managed = connector.buildManagedLaunch;
+        const atHandoff = (opts: Parameters<Connector["buildLaunch"]>[0], spec: ReturnType<Connector["buildLaunch"]>) => {
           if (moveAtHandoff && opts.resumeFromHandle && !opts.validateOnly) {
             moveAtHandoff = false;
             const current = readFileSync(sourcePath, "utf8");
@@ -135,7 +135,12 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
           }
           return spec;
         };
-        return () => { connector.buildLaunch = build; };
+        connector.buildLaunch = (opts) => atHandoff(opts, build.call(connector, opts));
+        if (managed) connector.buildManagedLaunch = async (opts) => atHandoff(opts, await managed.call(connector, opts));
+        return () => {
+          connector.buildLaunch = build;
+          connector.buildManagedLaunch = managed;
+        };
       },
       replaceAfterBuild() { moveAtHandoff = true; },
       handoffReplaced: () => sourceAtHandoff !== before,
@@ -177,8 +182,8 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
         return dirs.every((names) => names.filter((name) => name.endsWith(".jsonl")).join() === `${source}.jsonl`)
           && await hash(sourcePath) === before && await hash(otherSourcePath) === before;
       },
-      async withGroupWritableProject<T>(run: () => Promise<T>): Promise<T> {
-        await chmod(project, 0o770);
+      async withWorldWritableProject<T>(run: () => Promise<T>): Promise<T> {
+        await chmod(project, 0o777);
         try { return await run(); }
         finally { await chmod(project, 0o700); }
       },

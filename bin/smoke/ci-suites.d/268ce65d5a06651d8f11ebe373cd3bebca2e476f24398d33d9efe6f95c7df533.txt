@@ -1,0 +1,2 @@
+# An owner's private agent folder: its name, the record of whose it is, and the seat record that names it.
+smoke:owner-seat-home

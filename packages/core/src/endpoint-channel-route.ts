@@ -4,6 +4,10 @@ import { chatStream, chatSubject, spacePrefix } from "./subjects.js";
 /** History recovery uses the same freshness boundary as stored channel copies. */
 export const PLUGIN_CHANNEL_CATCHUP_AGE_MS = 5 * 60_000;
 
+/** `backlog` for a post the broker stored more than {@link PLUGIN_CHANNEL_CATCHUP_AGE_MS} ago: its timestamp against this computer's clock. */
+export const storedLongAgo = (row: { time: Date }): { backlog?: true } =>
+  (Date.now() - row.time.getTime() > PLUGIN_CHANNEL_CATCHUP_AGE_MS ? { backlog: true } : {});
+
 /** A literal reserved root selects the plugin rail only while the space has switched on. */
 export function isRoutedPluginChannel(enabled: boolean | undefined, channel: string): boolean {
   return enabled === true && (channel === PLUGIN_CHANNEL_ROOT || channel.startsWith(`${PLUGIN_CHANNEL_ROOT}.`));

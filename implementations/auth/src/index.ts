@@ -1,4 +1,6 @@
 /** @module index */
+export { checkRecordedReads, readChatRights, type CheckRecordedReadsOptions, type RecordedReadResult, type RecordedReadsPage,
+  type ReadChatRightsOptions, type ChatRightsObservation } from "./recorded-reads.js";
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
 export { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 export { foldManagerAuthorityRoute, ManagerAuthorityTransportError, preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
@@ -88,6 +90,9 @@ export {
   signedInMachineAccounts,
   knownMachineAccounts,
   requestAccountMachine,
+  askAccountMachineWatch,
+  sendAccountMachineVitals,
+  AccountMachineLiveRefused,
   requireIdpSession,
   normalizeIdpUrl,
   probeIdpJwks,
@@ -96,7 +101,9 @@ export {
   IdpLoginCancelled,
   IdpUnreachableError,
   IdpDeviceAuthorizationRefusedError,
+  isNotCotal,
   IdpSessionRejectedError,
+  SavedAccountsUnreadableError,
   IdpRateLimitedError,
   IdpTokenServerError,
   type IdpSession,
@@ -146,7 +153,15 @@ export {
   findManagedActor,
   findActorUnified,
   grantActor,
+  widenInteractiveGrant,
+  InteractiveGrantNotWidened,
+  grantOccurrenceConfirmed,
+  confirmGrantOccurrence,
   grantManagedActor,
+  narrowManagedActor,
+  narrowAttestedManagedChild,
+  restoreAttestedManagedChannels,
+  StoredGrantChanged,
   ledgerAclResolver,
   ledgerActorSourceIsLive,
   ledgerAuthorizeConnect,
@@ -162,6 +177,16 @@ export {
   type ActorKind,
   type ActorRow,
 } from "./ledger.js";
+export type { AttestedGrantRestriction } from "./managed-attested-restriction.js";
+export { unsupportedEventReads } from "./managed-event-reads.js";
+export { askLiveRights, decideLiveRights, editLiveRights, grantLiveRights, narrowLiveRights, revokeLiveRights, readLiveCapability, readLiveChannel, readLiveRights, readLiveRightsAsk, readLiveRightsRestrictions, reviewLiveRights,
+  type LiveRightsEdit, type LiveRightsEditResult, type LiveRightsAskStatus, type LiveChannelDecision, type LiveRightsView } from "./live-rights.js";
+export type { LiveRightsAuthority, LiveRightsPerson, LiveRightsPolicy } from "./live-rights-policy.js";
+export type { LiveRight, LiveCapability, LiveChannelRight, LiveRightsTarget } from "./live-rights-records.js";
+export { liveChannelAuthority, type LiveRightsChannelPolicy, type ServiceLiveRights } from "./service-live-rights.js";
+export type { LiveChannelAdmissionPolicy } from "./live-channel-admission.js";
+export { LIVE_MANAGER_INGRESS_COMMANDS, observeLiveManagerIngress, type LiveManagerAdmissionSource } from "./live-manager-admission.js";
+export { liveArtifactAuthority } from "./service-live-rights.js";
 export {
   snapshotManagedGrantSubtree,
   commitManagedGrantSubtreeRevoke,
@@ -169,6 +194,7 @@ export {
   type ManagedGrantCoordinate,
   type ManagedGrantSubtreeSnapshot,
 } from "./managed-grant-subtree.js";
+export { eraseRemovedAgents } from "./removed-agents.js";
 export { runAuthService, startAuthService, type AuthServiceHandle, type PlatformControlInput } from "./service-host.js";
 export { authBrowserContractSource } from "./auth-service-contract.js";
 export { parseAuthHostManifest, type AuthHostEntry, type AuthServiceRuntimeOptions, type OpenAuthAuthorityPlaneOptions, type AuthAuthorityPlaneHandle, type PublicFaceInput, openAuthAuthorityPlane, dispatchManagerAuthorityRequest, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx, handleToolResultHumanProof, type ToolResultHumanProofCtx, TOOL_RESULT_HUMAN_PROOF_PATH, handleToolResultConsent, TOOL_RESULT_CONSENT_PATH, JWKS_MAX_AGE_SEC, INTERACTIVE_RETIRE_PATH, CHAT_SESSION_PATHS, MANAGED_ACTIVATE_PATH, MANAGED_RETIRE_PATH, VERIFY_ENROLLMENT_PATH, composeUserBundle, finalizeUserBundleEndpoint, checkAdvertisedServer, checkAgentProvisioningUrl, type ManagedLifecycleActivationRequest, type ManagedLifecycleActivationResult, type AuthAuthorityPlane } from "./service.js";
@@ -184,6 +210,8 @@ export {
 } from "./connect-reader.js";
 export { revokeRemoteRun, parseRemoteRunRevokeRequest, admitRemoteRun, authorizeRemoteRunAttempt, parseRemoteRunAttemptRequest, type RemoteRunAttemptGrant, parseRemoteRunAdmissionRequest, authorizeRemoteManagerRenewal, issueRemoteManagerAuthority, parseRemoteManagerAuthorityRequest, type IssueRemoteManagerAuthorityArgs, type ObserveManagerRun } from "./manager-authority.js";
 export { parseRemoteManagerMaintenanceRequest, authorizeRemoteManagerMaintenance, completeRemoteManagerMaintenance } from "./manager-maintenance.js";
+export { endOwnManagers, ownManagerInstances, type EndOwnManagersArgs, type EndedManagers, type OwnManagersArgs } from "./manager-end.js";
+export { forgetManagerKeysSince } from "./manager-keys.js";
 export {
   parseRemoteRetainedAgentValidationRequest,
   authorizeRemoteRetainedAgentValidation,
@@ -196,6 +224,8 @@ export {
   type ReadRetainedLifecycleHead,
 } from "./retained-manager-validation.js";
 export { parseRemoteManagerAdminAuthorizationRequest, authorizeRemoteManagerAdmin } from "./manager-admin-authorization.js";
+export { verifyManagerCapabilityRequest, type HostedManagerCapabilityAuthority, type HostedManagerGrantReader } from "./manager-capability-authorization.js";
+export { decideCurrentCapabilityGrant, projectCurrentManagerGrant } from "./current-capability-grant.js";
 export { parseRemoteManagerParticipationAuthorizationRequest, authorizeRemoteManagerParticipation } from "./manager-participation-authorization.js";
 export {
   authorizeRemoteManagedAgentEnrollment,
@@ -227,6 +257,7 @@ export { cotalAuthProvider, closeRemoteServiceRegistration } from "./provider.js
 export { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "./service-registration-repair.js";
 import "./service-adapter.js"; // self-registers the native auth service preset and child
 export { chooseAccount, chooseAccountChoice, type DaemonLogoutCoordinator } from "./commands.js";
+export { mcpAfterSignIn } from "./kept-sign-ins.js";
 import "./commands.js"; // self-registers `login` / `logout` / `actor` / `auth-service` into the core Registry
 // NB: writeEndpointGate (the D14 endpoint-registration stand-in) is deliberately NOT
 // re-exported here (import it directly from the module in smokes/provisioning). The public

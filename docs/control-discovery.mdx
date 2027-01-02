@@ -85,7 +85,10 @@ recorded for the caller's credential and does not check that the ceiling's sourc
 so the broker or the endpoint can still refuse a listed command. The answer says this with
 `source: "recorded-ceiling"`. On an open mesh every registered endpoint is listed and `source` is
 `no-permission-system`. Each endpoint row also lists its registered instances, the state each one
-recorded, and whether its command declarations verified. A page holds up to 100 endpoints. When
+recorded, and whether its command declarations verified. A page holds up to 100 endpoints. With
+`query` the tool reads the pages itself and shows the endpoints where every word occurs in the
+endpoint's name or in a command's name. It searches only what this listing shows the agent, and says
+when it did not reach the last page. When
 the registry does not answer, the tool says so and lists nothing; it does not build a list from
 `describe` or presence. A listing drops the session's cached `describe` of every endpoint it lists.
 On a user-auth mesh manager commands ride a separate manager-call credential, so
@@ -169,14 +172,18 @@ See [SPEC §13.20](../SPEC.md#1320-registry) and [SPEC §15.7](../SPEC.md#157-en
 
 ## Machine vitals [#machine-vitals]
 
-The manager's `vitals` command reports one invocation-time sample of host CPU count and load,
-available and total memory, and bounded local filesystem capacity. It is untargeted but resolves to
+The Manager's `vitals` command reports one invocation-time sample of host CPU utilisation over
+`cpu.intervalMs`, logical CPU count, load averages, available and total memory, and local filesystem capacity.
+It is untargeted but resolves to
 one exact Manager instance. The separate `manager.vitals` capability is issued only when the actor
 scope contains `machine-vitals`; `spawn`, `run` and `admin` do not imply it. On a static mesh a
 spawner cannot hand it on, because no agent mint carries it. The response contains
 mount points and aggregate byte counts, never device paths, remote endpoints, process data, command
-lines, environment values or persisted history. Unsupported measurement refuses without a partial
-or zero-valued fallback.
+lines, environment values or persisted history. Windows omits load averages and reports them as
+`unsupported` in `unavailable`. It measures capacity on local fixed system and home volumes.
+Windows reports other unavailable measurements separately. An invalid CPU counter reading omits
+utilisation and reports `unmeasurable`; zero means measured idle time. If the logical CPU count
+also cannot be read, the reply marks it separately.
 
 ## Host directory resolution [#host-directory-resolution]
 
@@ -237,7 +244,7 @@ on the new agent reads how far it got. What each harness lists is in the
 ## Saved sessions before launch [#harness-sessions]
 
 The Manager's `harness-sessions` command lists the saved sessions a harness keeps for a directory
-on its host and the seat modes its launch offers. On Linux, Claude Code 2.1.332 and 2.1.333 list saved sessions for the exact directory in their local
+on its host and the seat modes its launch offers. On Linux, Claude Code 2.1.332 or later lists saved sessions for the exact directory in its local
 interactive launch profile. It uses a generic title instead of prompt or transcript text. A
 supported profile with no matching sessions returns an empty list. A connector that does not list
 sessions returns `supported: false` and can still list its seat modes.
@@ -324,6 +331,169 @@ provisioned. It also refuses any value but the default on a runtime that does no
 the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved
 Manager's resume checks each seat's mode at preflight and again just before that seat launches.
 
+## A saved session from another computer [#session-transfer]
+
+`chat-receive` and `chat-send` start a fork of a saved session on another of your computers. Both
+Managers are registered for you in one signed-in space, and the session travels through the space's
+file service. The source session is only read. This works between Linux hosts, for the saved sessions
+that Claude Code keeps there.
+
+1. List the sessions on the source with [`harness-sessions`](#harness-sessions) and pick one.
+2. Ask the source how large it is, with `measure`. The answer is `{ size }`. A session that can't be
+   sent is refused here with the reason. The handle stays good.
+3. Ask the target to receive that many bytes. The answer carries `transfer` and `receiver`.
+4. Ask the source to send it, with that handle, `transfer` and `receiver`. Ask again with `transfer`
+   alone until the state is `sent`. The answer then carries `file`.
+5. Give `file` to the target. Ask again until the state is `ready`. The answer then carries a handle.
+6. Pass that handle as `spawn`'s `resume` on the target, with the same `agent` and `cwd`.
+
+```sh
+cotal invoke manager chat-send --on <source> --args '{"handle":"<handle>","measure":true}'
+cotal invoke manager chat-receive --on <target> --args '{"agent":"claude","cwd":"/abs/project","size":<bytes>,"source":{"instanceId":"<source>"}}'
+cotal invoke manager chat-send --on <source> --args '{"handle":"<handle>","transfer":"<transfer>","target":{"instanceId":"<target>"},"receiver":<receiver>}'
+cotal invoke manager chat-send --on <source> --args '{"transfer":"<transfer>"}'
+cotal invoke manager chat-receive --on <target> --args '{"transfer":"<transfer>","file":<file>}'
+```
+
+The whole session goes along, every line, and nothing else. The new agent takes its permissions, mode,
+tools and folder from the `spawn` on the target. The target checks size and SHA-256 and that the file is
+a whole session before it offers the handle. A file that differs in any of these ends the transfer.
+
+Only a person's own view holds the two commands, where it holds `harness-sessions`. Your grant in the
+space also needs the file permission: `artifacts` to send and `artifacts-read` to receive. A target
+receives one session at a time, and a source sends at most four. A second request is refused
+`resource-exhausted`. When the running transfer is your own, the refusal's details name it. End either
+side with `{"transfer":"<transfer>","end":true}`.
+
+A transfer lasts at most two hours. When it ends, the target removes its copy, and the file service
+removes the stored file at its next cleanup, within minutes. If a Manager stops in the middle and does
+not come back, the space's host ends the transfer after two hours at the latest, and the file goes then.
+What a cut upload of more than 256 MiB left opens for nobody and goes a little over an hour later. That
+hour starts again when the file service does. At the latest it goes at the first cleanup after the upload's
+own time is over: an hour from its start and one second for every 256 KiB of its size. A part that
+reaches the store only after that goes within about four days, or later when the file service was down
+in that time.
+A Manager that restarts ends its transfers. Start again from the list then.
+
+## Agent app changes [#agent-app-changes]
+
+`agent-app-manage` installs, updates or removes one agent app on the computer that the Manager runs on. It
+needs the [`agent-apps-manage` scope](identity-user-auth.mdx) on the owner's own signed-in view, and it asks
+the sign-in service at each request, again right before it changes anything, and once more before it answers.
+The computer's background service does the work, and
+[`cotal host apps deny`](cli-agents-reference.mdx#host-apps) switches it off there.
+
+| Request | What it does |
+| --- | --- |
+| `{ op: "start", action, name, operationId, precondition }` | Begins `install`, `update` or `remove`. `precondition` is the state you saw: `{ state: "missing" }` or `{ state: "installed", version }`. |
+| `{ op: "confirm", operationId, confirmation }` | Says yes to a removal, or to an installation that replaces a copy. |
+| `{ op: "read", operationId }` | Tells how it stands. It never starts anything. |
+
+`operationId` is the time in milliseconds, a hyphen and 32 random hexadecimal digits. Make a new one for each
+change you want. The same id sent again never starts the change a second time, and the computer keeps each
+result for a day. An id older than that is refused.
+
+| `phase` | Meaning |
+| --- | --- |
+| `pending` | It is being prepared or it runs. Read it again. An installation can take several minutes. |
+| `needs-user` | Nothing was changed. Show what would be removed or replaced, then send `confirmation` within five minutes. It works once. |
+| `succeeded` | The computer looked again after the change. `app` is what it found. |
+| `refused` | This request changed nothing. `reason` says why. |
+| `unknown` | It may have changed something. Read the installed versions again before you ask for another change. |
+
+| `reason` | What it means |
+| --- | --- |
+| `not-available` | Cotal can't do this for this app on this system. |
+| `switched-off` | The computer's user blocked changes from Cloud. |
+| `not-authorized` | Your right, or the Manager's place on this computer, could not be confirmed before the change. |
+| `stale-id` | The id is too old. Make a new one. |
+| `conflict` | This id already stands for another change. |
+| `precondition-changed` | The app is not in the state you saw. |
+| `busy` | This app or the background service is being changed right now. |
+| `in-use` | Running agents or an open window use the app. |
+| `agents-unconfirmed` | The computer can't read all its running agents, for example because a Manager runs in a terminal. |
+| `not-installed-by-cotal` | Cotal removes only a copy that it installed. |
+| `requirements-missing` | The app's installer needs a program that the computer doesn't have. |
+| `state-unreadable` | The app's state or the computer's own record can't be read. A restart of the computer sets a damaged record aside. |
+| `confirmation-invalid`, `confirmation-expired` | The yes did not match or came too late. Start again. |
+| `interrupted` | It ended before anything was changed. |
+| `unconfirmed` | With `unknown`: nobody saw how it ended. |
+| `change-failed` | With `unknown`: the app's own installer stopped with an error. |
+
+While the end of a change is not known, the computer refuses another change of the same app as `busy`. That
+ends when the earlier installer has ended, at the latest when the computer restarts.
+
+## Agent app sign-in [#agent-app-sign-in]
+
+`agent-app-account` signs one agent app in or out on the computer that the Manager runs on, or gives it an API
+key. It needs the [`agent-apps-account` scope](identity-user-auth.mdx) on the owner's own signed-in view.
+Everything above about who may call, the checks, `operationId` and `cotal host apps deny` holds here too. An id
+counts for one of the two commands only.
+
+| Request | What it does |
+| --- | --- |
+| `{ op: "start", action, name, operationId }` | Begins `sign-in`, `sign-out` or `set-key`. |
+| `{ op: "confirm", operationId, confirmation }` | Says yes to a sign-out. |
+| `{ op: "seal", operationId, sealed }` | Gives the [sealed API key](#seal-an-api-key). |
+| `{ op: "cancel", operationId }` | Ends an open sign-in or a `set-key` that waits for its key, or takes back a question. It has no effect on a sign-out that has begun. |
+| `{ op: "read", operationId }` | Tells how it stands. |
+
+| `phase` | Meaning |
+| --- | --- |
+| `pending` | It is being prepared or it runs. Read it again. |
+| `needs-user`, `approval-required` | Show `approval.url` and `approval.userCode` to the person, with the name of the computer. They open the page themselves and enter the code there. Never store or log the two, and never open the page or approve for them. `expiresAt` is in milliseconds since 1970. |
+| `needs-user`, `key-required` | Ask the person for the API key, seal it with `seal.key` and send it before `seal.expiresAt`. |
+| `needs-user`, `confirmation-required` | Nothing was changed. `agents` is how many running agents a sign-out stops, in every space of the computer. `use` says whether the app uses an `account` or a `key`, if the app tells. Send `confirmation` within five minutes. |
+| `succeeded` | `result` is `signed-in`, `key-set` or `signed-out`, as the app itself reports it. `key-set` doesn't say that the key works. |
+| `incomplete` | The sign-out left something. `reasons` says what. |
+| `refused` | This request changed nothing. `reason` says why. |
+| `unknown` | It may have changed something. Read the app's state again. |
+
+| `reason` | What it means |
+| --- | --- |
+| `already-signed-in`, `already-signed-out`, `not-installed` | There is nothing to do, or no app to do it with. |
+| `already-has-key` | The app uses an API key. Sign it out first. |
+| `unsupported` | This app takes no API key from Cotal. It can be set on the computer itself. |
+| `app-update-needed` | This version of the app can't sign in this way. Update it first. |
+| `manager-update-needed` | A Manager on the computer is too old to keep new agents out during a sign-out. |
+| `device-approval-disabled` | The person has to allow device sign-in in their account at the provider first. |
+| `approval-invalid` | The app gave another address or code than Cotal expects, so it was not shown. |
+| `approval-expired`, `cancelled`, `sign-in-failed` | The sign-in ended without an approval or the app didn't take the key, and nobody was signed in. |
+| `key-not-received`, `key-invalid` | No key came in time, or it could not be opened or is no key. Nothing was changed. Start again. |
+| `other-owner` | An agent of another person uses the app. |
+| `agents-unconfirmed` | The running agents can't all be read, or it can't be told whose they are. Nothing was stopped. |
+| `agents-changed` | Another agent started after the question. Start again. |
+| `sign-in-changed` | The app went from an account to a key or back after the question. Start again. |
+
+The reasons `not-available`, `switched-off`, `not-authorized`, `stale-id`, `conflict`, `busy`,
+`state-unreadable`, `confirmation-invalid`, `confirmation-expired` and `interrupted` mean the same as above.
+
+An `incomplete` sign-out gives one or more of these: `agent-end-unconfirmed` (an agent was not seen to end, so
+the app is still signed in), `environment-sign-in` (a sign-in in the computer's environment, which Cotal can't
+remove), `agent-profile-copy` (another copy in an agent's own profile) and `state-unreadable`.
+
+### Seal an API key [#seal-an-api-key]
+
+Only Codex takes a key this way, and only while it is signed out. Seal the key in the person's own browser, as a
+compact JWE for `seal.key`, and send nothing else:
+
+```js
+import { CompactEncrypt, importJWK } from "jose";
+
+const text = new TextEncoder();
+const sealed = await new CompactEncrypt(text.encode(apiKey))
+  .setProtectedHeader({ alg: "ECDH-ES", enc: "A256GCM" })
+  .setKeyManagementParameters({ apu: text.encode(operationId), apv: text.encode(managerInstanceId) })
+  .encrypt(await importJWK(seal.key, "ECDH-ES"));
+```
+
+- `managerInstanceId` is the Manager that the request goes to. A key sealed for another Manager or operation is
+  refused.
+- The key is one line of at most 512 characters, without spaces.
+- Never store the key, log it, put it in a page address or send it anywhere else.
+- Sealing keeps the key out of what the services on the way store and log. It does not protect against a service
+  that replaces `seal.key`, or against a page that was changed. Don't tell people that it does.
+
 ## Spawn input resolution [#agent-selection-and-spawn-inputs]
 
 The manager's `resolve-agent` command is minted beside `spawn` in the spawn capability and the
@@ -386,10 +556,11 @@ the reads a launch needs, subject to the execution-mode limit above. It may also
 list the caller's own agents. An `admin` actor's view carries the operator reads there, `slots`
 included. A `run`-only or no-scope agent view gets none of them. A
 person's own view, minted from their sign-in, calls `inspect` and `ps` there whatever its scope,
-with owner-mode `despawn`, `attach`, `input` and `interrupt`
+with owner-mode `despawn`, `sleep`, `wake`, `attach`, `input` and `interrupt`
 ([your own agents](identity-user-auth.mdx#delegation)). When that person's grant holds `spawn`, their
-own view also calls [`harness-sessions`](#harness-sessions) there. No managed agent, static or
-operator view holds it. A user
+own view also calls [`harness-sessions`](#harness-sessions), `chat-receive` and `chat-send`
+([a saved session from another computer](#session-transfer)) there. No managed agent, static or
+operator view holds them. A user
 mesh's co-located manager answers every owner's view, so its `status` counts and its `ps` lists only
 the caller's own seats, unless the caller holds `admin`. An absent,
 ambiguous or unauthorized selection refuses before the command is sent. An ambiguous one lists the
@@ -416,8 +587,10 @@ checks the resolved instance and epoch, and never retries an ambiguous mutation 
 
 The reference `cotal_spawn` tool retains the published request id when its submission wait
 ends before acceptance is observed. That id is the manager's goal id if the submission is
-accepted later. The tool reports an unknown outcome with the id and a same-caller
-`goal-result` read, without claiming that acceptance occurred. Do not repeat the spawn.
+accepted later. The tool reports an unknown outcome with the id, without claiming that acceptance
+occurred. When the connection offers `cotal_invoke`, the result points to a same-caller `goal-result`
+read; otherwise, the roster can show the seat if it joins and the operator can check the manager.
+Do not repeat the spawn.
 An unanswered describe or a broker-attested no-responder refusal does not create a goal
 handle. A missing readback is inconclusive while the original submission may still arrive.
 
@@ -662,10 +835,14 @@ not distinguish the two states either. Each of these refusals carries
 `kind = ai.cotal.ep.foreign-slot-held` in `error.details[]` with the holder's instance id and the
 `condition` that refused: `in-flight` for a holder gate still at the stamp, or `no-seam`,
 `unreadable`, `garbled` or `behind` when the registration could not read that gate or read it below
-the stamp. A remote Manager briefly retries registration on `in-flight` using exponential backoff
-with jitter. Each attempt reads the governance head again. If the holder is still in flight when
-the retry budget runs out, the Manager can ask its host for a guarded gate reconciliation. A
-definite governance-slot CAS loss still reports a conflict.
+the stamp. A Manager retries registration on `in-flight` for up to 15 seconds, using exponential
+backoff with jitter. Each attempt reads the governance head again. If the holder is still in flight
+when that time runs out, a remote Manager can ask its host for a guarded gate reconciliation, and any
+other Manager stops with the refusal.
+
+A registration that loses the write of the slot to another one refuses with `conflict`, and core
+throws it as `GovernanceSlotCasLost`. A Manager that loses the slot before it publishes its spec reads
+the head again and retries within the same time.
 
 For the instance that cannot cooperate, an operator names it:
 `cotal endpoint deregister <endpoint> <full-instance-id>`

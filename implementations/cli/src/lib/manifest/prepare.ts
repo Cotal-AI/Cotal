@@ -8,8 +8,8 @@
  * `include` a persona's own grants are inherited **only for channels the manifest does not declare**
  * (one authority per channel), concrete-only (wildcards rejected), and surfaced loudly.
  */
-import { isConcreteChannel, resolveReadAcl, type AgentDef } from "@cotal-ai/core";
-import { mergeLaunchOptions } from "@cotal-ai/workspace";
+import { isConcreteChannel, resolveReadAcl, takesStarterFiles, type AgentDef } from "@cotal-ai/core";
+import { mergeLaunchOptions, personaSkillChoice } from "@cotal-ai/workspace";
 import type { AgentPolicy, ResolvedAgent } from "./model.js";
 import type { ManifestIssue } from "./errors.js";
 
@@ -45,6 +45,8 @@ export interface PreparedAgent {
   variant?: string;
   /** Effective opaque connector launch options (manifest merged per key over persona). */
   launchOptions?: Record<string, unknown>;
+  skills?: string[];
+  operatingModel?: AgentDef["operatingModel"];
   role?: string;
   description?: string;
   /** Effective persona body (manifest `instructions` REPLACES the file body; sole body for inline). */
@@ -56,6 +58,9 @@ export interface PreparedAgent {
   /** Effective merged capabilities. */
   capabilities: string[];
   capabilitySource: "manifest" | "persona" | "none";
+  /** Neither the manifest nor the persona names capabilities, so the agent takes the file permission of the person
+   *  who starts the team. `capabilities: []` in either turns that off. */
+  starterFiles: boolean;
   /** Effective merged per-channel ACLs (manifest + persona-undeclared under `include`). */
   policy: AgentPolicy;
   /** Persona grants outside manifest channels + inherited caps (empty under `reject`/inline). */
@@ -82,6 +87,7 @@ export function prepareAgent(agent: ResolvedAgent, persona: AgentDef | undefined
   const role = agent.role ?? persona?.role;
   const description = agent.description ?? persona?.description;
   const body = agent.instructions ?? persona?.persona;
+  const { skills, operatingModel } = personaSkillChoice(persona);
 
   // Capabilities: manifest wins; else inherited from the persona only under `include`.
   let capabilities: string[] = [];
@@ -98,6 +104,8 @@ export function prepareAgent(agent: ResolvedAgent, persona: AgentDef | undefined
   // lists them is refused by name rather than started without them, whatever personaPermissions says.
   if (persona?.endpoints !== undefined)
     issues.push({ message: `persona "${agent.persona}" lists \`endpoints\`, which a manifest launch does not hand on; start this agent with \`cotal spawn --detach\` instead`, path: at });
+  if (agent.personaPermissions === "include" && persona?.channelAccess === "starter")
+    issues.push({ message: `persona "${agent.persona}" uses channelAccess: starter; declare its channel permissions in the manifest without including persona permissions, or start it with cotal spawn`, path: at });
 
   // Access. Start from the manifest-inverted policy (all its channels are declared by construction).
   const policy: AgentPolicy = {
@@ -155,6 +163,8 @@ export function prepareAgent(agent: ResolvedAgent, persona: AgentDef | undefined
       model,
       variant,
       launchOptions,
+      ...(skills?.length ? { skills: [...skills] } : {}),
+      ...(operatingModel ? { operatingModel } : {}),
       role,
       description,
       body,
@@ -162,6 +172,8 @@ export function prepareAgent(agent: ResolvedAgent, persona: AgentDef | undefined
       events: agent.events,
       capabilities,
       capabilitySource,
+      // Under `reject` a persona hands on nothing, `fileAccess` included. A list it names still switches the default off.
+      starterFiles: agent.capabilities === undefined && takesStarterFiles(agent.personaPermissions === "include" ? persona ?? {} : { capabilities: persona?.capabilities }),
       policy,
       inherited,
     },

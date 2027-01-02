@@ -12,6 +12,7 @@ import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/
 import { acquireLock } from "@cotal-ai/workspace";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { holdLifetime } from "../daemon/lifetime.js";
+import { systemNode } from "../daemon/service-node.js";
 
 async function reclaimPreviousStages(prefix: string, entry: string, version: string, runUpdate: (...args: string[]) => Promise<string>): Promise<void> {
   const key = createHash("sha256").update(entry).digest("hex");
@@ -45,6 +46,11 @@ async function reclaimPreviousStages(prefix: string, entry: string, version: str
     writeFileSync(join(path, "package.json"), "{}");
     plantStages(root);
   }
+  // A plain update removes an older set once it has shown that no process uses it, so this one gets a holder.
+  const olderSet = dirname(previous);
+  mkdirSync(join(olderSet, "holders"), { mode: 0o700 });
+  writeFileSync(join(olderSet, "holders-v1.json"), '{"v":1}\n', { mode: 0o600 });
+  writeFileSync(join(olderSet, "holders/seat.json"), JSON.stringify({ v: 1, manager: "local", agent: "seat" }), { mode: 0o600 });
   const collectPaths = (dir: string): string[] => [dir, ...readdirSync(dir).sort().flatMap(name => {
     const child = join(dir, name);
     return lstatSync(child).isDirectory() ? collectPaths(child) : [child];
@@ -246,7 +252,7 @@ console.log('LEGACY_READS=' + legacyReads);
       assert.match(up.stdout, /Controller stack started/);
       const before = cli("update");
       assert.equal(before.status, 0, before.stdout + before.stderr);
-      assert.match(before.stdout, /Standalone Manager .* keeps its loaded execution generation/);
+      assert.doesNotMatch(before.stdout, /Manager .* (?:keeps|comes after)/, "a Manager that has the installed version is not named");
       const initial = cli("ps", "--json");
       assert.equal(initial.status, 0, initial.stdout + initial.stderr);
       const managerBefore = cli("manager", "status", "--json");
@@ -267,7 +273,7 @@ console.log('LEGACY_READS=' + legacyReads);
       assert.deepEqual(JSON.parse(status.stdout).result.managers ?? [], [], "daemon hosts no Managers");
       const after = cli("update");
       assert.equal(after.status, 0, after.stdout + after.stderr);
-      assert.match(after.stdout, /Standalone Manager .* keeps its loaded execution generation/);
+      assert.doesNotMatch(after.stdout, /Manager .* (?:keeps|comes after)/, "a Manager that has the installed version is not named");
       assert.match(after.stdout, /connectors reconciled/);
       assert.doesNotMatch(after.stdout + after.stderr, /legacy manager custody|Cannot determine this Manager/);
       const final = cli("ps", "--json");
@@ -574,8 +580,10 @@ console.log('LEGACY_READS=' + legacyReads);
       writeFileSync(join(paths.state, "service-unit.json"), JSON.stringify({ v: 1, unit, unitPath,
         unitSha256: createHash("sha256").update(unitSource).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
 
-      // The third status is best-effort connector set collection. Interrupt each required read.
-      for (const [dropAt, phase] of [[1, "admission"], [2, "continuity"], [4, "post-update status"], [5, "readiness"]] as const) {
+      // Two reads after continuity are best effort. One is for the service's own copy of its Node, unless the system
+      // looks after that Node. The other is for connector set collection. Interrupt each required read.
+      const optional = systemNode(process.execPath) ? 1 : 2;
+      for (const [dropAt, phase] of [[1, "admission"], [2, "continuity"], [3 + optional, "post-update status"], [4 + optional, "readiness"]] as const) {
         const lock = holdLifetime(paths.lock);
         const requests: string[] = [];
         const server = createServer(socket => {
@@ -599,7 +607,7 @@ console.log('LEGACY_READS=' + legacyReads);
           const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
           assert.equal(code, 0, `${phase}: ${output}`);
           assert.match(output, /connectors reconciled/);
-          assert.deepEqual(requests, Array(6).fill("status"), `${phase}: retry status without requesting another restart`);
+          assert.deepEqual(requests, Array(5 + optional).fill("status"), `${phase}: retry status without requesting another restart`);
           console.log(`installer reconciliation retries interrupted daemon ${phase}`);
         } finally {
           await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

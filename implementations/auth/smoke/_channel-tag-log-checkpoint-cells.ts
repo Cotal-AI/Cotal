@@ -10,7 +10,7 @@ import type { RequestLogLimits } from "../src/channel-tag-log-proof.js";
 import { recoverChannelTagEntries, type ChannelTagAppendResult, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
 import { decodeCheckpoint, encodeCheckpoint, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
-import { decide, fixture, openConnection, operationId, person, pin, policyModule, reply, type Fixture, type FixtureHead } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, openConnection, operationId, person, pin, policyModule, previousRevision, reply, revision, type Fixture, type FixtureHead } from "./_channel-tag-decision-fixture.js";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { eventHeader } from "./_channel-tag-saved-request.js";
@@ -231,7 +231,7 @@ async function continuingLog(broker: HostedAuthFixture, account: HostedAuthAccou
       return { results, first: await firstRetained(f), checkpoints: checkpoints.size };
     } finally { await f.close(); }
   };
-  const compact = await run(9), control = await run(64);
+  const compact = await run(10), control = await run(64);
   assert.deepEqual(compact.results, control.results);
   assert.equal(compact.first.kind, "checkpoint");
   assert(compact.checkpoints > 1);
@@ -240,7 +240,7 @@ async function continuingLog(broker: HostedAuthFixture, account: HostedAuthAccou
 }
 
 async function oneCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const f = await fixture(broker, account, { maxRetainedMessages: 5 });
+  const f = await fixture(broker, account, { maxRetainedMessages: 6 });
   try {
     assert(policyModule && f.pinnedStore);
     await appendControl(f.pinnedStore);
@@ -277,7 +277,7 @@ async function oneCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccou
 }
 
 async function checkpointRows(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 14, capacity: 8 });
+  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 15, capacity: 8 });
   try {
     assert(f.pinnedStore);
     await finishSave(f, 1);
@@ -300,7 +300,7 @@ async function checkpointRows(broker: HostedAuthFixture, account: HostedAuthAcco
 
 async function openRowSlots(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const mode of ["recovery", "marker-recovery", "lost-result"] as const) {
-    const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 14, capacity: 8 });
+    const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 15, capacity: 8 });
     try {
       assert(policyModule && f.pinnedStore);
       const original = await f.register(person, "7", "team:eng", operation(mode === "recovery" ? 21 : mode === "marker-recovery" ? 22 : 23));
@@ -327,7 +327,7 @@ async function openRowSlots(broker: HostedAuthFixture, account: HostedAuthAccoun
 }
 
 async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 9 });
+  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 10 });
   try {
     assert(policyModule && f.pinnedStore);
     const original = await f.register(person, "7");
@@ -354,7 +354,7 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
 
   await saveAfterCheckpoint(broker, account);
 
-  const excluded = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 10 });
+  const excluded = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 11 });
   try {
     const { f: overtaken } = excluded;
     assert(policyModule && overtaken.pinnedStore);
@@ -381,7 +381,7 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
   } finally { await excluded.f.close(); }
 
   for (const [compact, marked] of [[false, false], [false, true], [true, false], [true, true]] as const) {
-    const recovered = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: compact ? 12 : 64 });
+    const recovered = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: compact ? 13 : 64 });
     try {
       const { f: stopped } = recovered;
       assert(stopped.pinnedStore);
@@ -412,7 +412,7 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
 }
 
 async function saveAfterCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 9, capacity: 8 });
+  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 10, capacity: 8 });
   try {
     assert(policyModule && f.pinnedStore);
     await forceCheckpoint(f);
@@ -438,20 +438,20 @@ async function saveAfterCheckpoint(broker: HostedAuthFixture, account: HostedAut
 }
 
 async function retainedAccounting(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const f = await fixture(broker, account, { maxRetainedMessages: 5 });
+  const f = await fixture(broker, account, { maxRetainedMessages: 6 });
   try {
     assert(f.pinnedStore);
     for (let count = 0; count < 5; count++) await appendControl(f.pinnedStore);
     const { state, result } = await kinds(f);
     assert(state.first_seq > 1);
-    assert(state.messages <= 5);
+    assert(state.messages <= 6);
     assert(result.includes("checkpoint"));
     assert.equal((await f.pinnedStore.read())?.head.fence, 5);
   } finally { await f.close(); }
 }
 
 async function roomBound(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 9 });
+  const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 10 });
   try {
     const original = await f.register();
     const before = await f.read();
@@ -460,12 +460,12 @@ async function roomBound(broker: HostedAuthFixture, account: HostedAuthAccount) 
     assert.deepEqual(await f.read(), before);
     assert.equal(before.head.registrations[original.key]?.attempt, original.attempt);
   } finally { await f.close(); }
-  for (const maxRetainedMessages of [9, 8]) {
+  for (const maxRetainedMessages of [10, 9]) {
     const boundary = await fixture(broker, account, { capacity: 8, maxRetainedMessages });
     try {
       const before = (await boundary.manager.streams.info(boundary.stream)).state.last_seq;
-      const result = await boundary.call(person, "submit", `boundary-${maxRetainedMessages}`, operation(130), "9007199254740993");
-      if (maxRetainedMessages === 9) assert.equal(result.kind, "registered");
+      const result = await boundary.call(person, "submit", `boundary-${maxRetainedMessages}`, operation(130), revision);
+      if (maxRetainedMessages === 10) assert.equal(result.kind, "registered");
       else {
         assert.deepEqual(result, reply(`boundary-${maxRetainedMessages}`, "V"));
         assert.equal((await boundary.manager.streams.info(boundary.stream)).state.last_seq, before);
@@ -474,10 +474,10 @@ async function roomBound(broker: HostedAuthFixture, account: HostedAuthAccount) 
   }
   const firstFixture = await fixture(broker, account);
   try {
-    for (const maxMessages of [3, 4]) {
+    for (const maxMessages of [4, 5]) {
       const limits = { maxMessages, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 };
       const use = await firstUse(firstFixture, `a${maxMessages}`, limits);
-      if (maxMessages === 3) {
+      if (maxMessages === 4) {
         await assert.rejects(use.provision);
         assert.equal(use.authority.witness.snapshot().claimed, undefined);
         await assert.rejects(() => firstFixture.manager.streams.info(use.stream), /stream not found/i);
@@ -493,13 +493,23 @@ async function roomBound(broker: HostedAuthFixture, account: HostedAuthAccount) 
 }
 
 async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const missed of [0, 1, 2]) {
-    const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 14 });
+  for (const [missed, markerNeedsRoom] of [[0, false], [1, false], [1, true], [2, true]] as const) {
+    const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 15 });
     try {
       assert(f.pinnedStore);
-      const creators = [];
-      for (let index = 30; index < 32; index++) creators.push(await f.register(person, "7", "team:eng", operation(index)));
-      if (missed) await appendControl(f.pinnedStore);
+      const first = await f.register(person, "7", "team:eng", operation(30));
+      let successor = f;
+      if (markerNeedsRoom) {
+        assert(policyModule);
+        const owner = "fixture-successor";
+        const store = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.writer, withExclusiveSelection: run => run(() => owner) });
+        successor = { ...f, authority: { ...f.authority, owner, store } };
+      }
+      const secondCreator = markerNeedsRoom ? await submitAs(successor, "second-owner", operation(31), "7")
+        : await f.register(person, "7", "team:eng", operation(31));
+      assert(secondCreator.kind === "registered");
+      const creators = [first, secondCreator];
+      if (markerNeedsRoom) await appendControl(f.pinnedStore);
       const retained = missed ? await retainRemovedPrefix(f, missed) : undefined;
       try {
         let checkpointRequests = 0;
@@ -509,14 +519,42 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
             if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:")) checkpointRequests++;
             return request.call(this, subject, data, options);
           };
-          try { for (let count = 0; count < missed; count++) await forceCheckpoint(f); }
+          try {
+            if (!markerNeedsRoom) {
+              const log = await openRequestLog({ ...f.openOptions, ...f.writer }), basis = await readRequestLog(log);
+              const head = basis.snapshot?.head; assert(head);
+              assert.equal(await checkpointRequestLog(log, basis, { ...head, fence: head.fence + 1 }, { kind: "control", epoch: log.epoch }), "moved");
+              const afterCheckpoint = await readRequestLog(log);
+              assert.equal(afterCheckpoint.retained, 4, "one failed removal keeps the two registrations and the end berth");
+            } else {
+              for (let count = 0; count < missed; count++) await forceCheckpoint(f);
+            }
+          }
           finally { nc.request = request; }
           assert.equal(checkpointRequests, missed);
         }
-        if (missed === 2) {
+        if (markerNeedsRoom) {
           const history = await readRequestLog(await openRequestLog({ ...f.openOptions, ...f.writer }));
           const promised = [...history.rows.values()].reduce((sum, row) => sum + row.slots, 0);
-          assert.deepEqual({ retained: history.retained, promised, total: history.retained + promised }, { retained: 6, promised: 8, total: 14 });
+          assert.deepEqual([history.retained, promised, history.retained + 1 + (promised - 1) + 3], [4 + missed, 8, 15 + missed],
+            "the marker must leave two checkpoint places and one end place");
+          assert(history.retained + promised + 1 <= 15, "the checkpoint still fits alongside the promises");
+          const before = await f.read();
+          assert.equal((await decide(f, creators[0]!, await pin(f))).kind, "unresolved");
+          assert.deepEqual(await f.read(), { ...before, position: before.position + 1 }, "the checkpoint lands without writing the marker or result");
+          assert.deepEqual(await firstRetained(f), { kind: "checkpoint", position: before.position + 1 }, "the checkpoint removes the old prefix");
+          retained?.restore();
+          const ticket = f.abandoned.at(-1); assert(ticket);
+          assert.equal(await recoverChannelTagEntries(f.pinnedStore, ticket), "owed");
+          const other = creators[1]!;
+          const successorStore = successor.authority.store;
+          assert(policyModule);
+          assert.equal((await decide(successor, other, await policyModule.pinChannelTagSpace(successorStore))).kind, "stored");
+          const recovered = await secondHistory(f);
+          assert.equal(recovered.snapshot?.head.registrations[ticket.key]?.terminal?.kind, "stop");
+          assert.equal(recovered.snapshot?.head.registrations[other.key]?.terminal?.kind, "stored");
+          assert.deepEqual([recovered.rows.get(ticket.attempt)?.slots, recovered.rows.get(other.attempt)?.slots], [1, 0], "only the recovered attempt's cleanup remains owed");
+          continue;
         }
         for (const creator of creators) {
           const result = await decide(f, creator, await pin(f));
@@ -540,15 +578,15 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
     } finally { await f.close(); }
   }
 
-  const crowded = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 14 });
+  const crowded = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 15 });
   try {
     assert(crowded.pinnedStore);
-    for (let index = 40; index < 42; index++) await crowded.register(person, "7", "team:eng", operation(index));
+    for (let index = 40; index < 42; index++) await crowded.register(person, revision, "team:eng", operation(index));
     const before = await crowded.pinnedStore.read();
     assert(before);
     assert.equal(await crowded.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "landed");
     const sent = (await crowded.manager.streams.info(crowded.stream)).state;
-    assert.deepEqual(await crowded.call(person, "submit", "full", operation(42), "7"), reply("full", "V"));
+    assert.deepEqual(await crowded.call(person, "submit", "full", operation(42), revision), reply("full", "V"));
     const after = (await crowded.manager.streams.info(crowded.stream)).state;
     assert.deepEqual({ last_seq: after.last_seq, messages: after.messages }, { last_seq: sent.last_seq, messages: sent.messages });
     const snapshot = await crowded.pinnedStore.read();
@@ -559,7 +597,7 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
 }
 
 async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const controlLimits = [{ maxRetainedMessages: 6, maxHeadBytes: 8192 }, await measuredControlByteLimit(broker, account)];
+  const controlLimits = [{ maxRetainedMessages: 7, maxHeadBytes: 8192 }, await measuredControlByteLimit(broker, account)];
   for (const limit of controlLimits) {
     const f = await fixture(broker, account, limit);
     try {
@@ -580,12 +618,13 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
     } finally { await f.close(); }
   }
 
-  const full = await fixture(broker, account, { maxHeadBytes: 8192, maxRetainedMessages: 6 });
+  const full = await fixture(broker, account, { maxHeadBytes: 8192, maxRetainedMessages: 7 });
   try {
     assert(full.pinnedStore);
     await appendControl(full.pinnedStore);
     await appendControl(full.pinnedStore);
     await appendControl(full.pinnedStore);
+    await full.editFixtureHead(head => ({ ...head }));
     const first = await full.pinnedStore.read();
     assert(first);
     const retained = await retainRemovedPrefix(full, 2);
@@ -596,11 +635,13 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
       assert.equal(await full.pinnedStore.append(after, { ...after.head, fence: after.head.fence + 1 }), "moved");
       const blocked = await full.pinnedStore.read();
       assert(blocked);
+      assert.equal((await readRequestLog(await openRequestLog({ ...full.openOptions, ...full.writer }))).retained, 7,
+        "the two failed removals used all seven places");
       assert.equal(await full.pinnedStore.append(blocked, { ...blocked.head, fence: blocked.head.fence + 1 }), "unavailable");
     } finally { retained.restore(); }
   } finally { await full.close(); }
 
-  const registration = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 9 });
+  const registration = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 10 });
   try {
     assert(registration.pinnedStore);
     for (let count = 0; count < 6; count++) await appendControl(registration.pinnedStore);
@@ -613,7 +654,7 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
       return request.call(this, subject, data, options);
     };
     let result: Awaited<ReturnType<typeof submitAs>>;
-    try { result = await submitAs(registration, "after-missed-removal", operation(60), "9007199254740993"); }
+    try { result = await submitAs(registration, "after-missed-removal", operation(60), revision); }
     finally { nc.request = request; retained.restore(); }
     assert.equal(result.kind, "registered");
     assert.equal(checkpoints, 2);
@@ -627,17 +668,18 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
 
   await byteLimitedRegistration(broker, account);
 
-  const blocked = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 9 });
+  const blocked = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 10 });
   try {
     assert(blocked.pinnedStore);
     for (let count = 0; count < 6; count++) await appendControl(blocked.pinnedStore);
-    const retained = await retainRemovedPrefix(blocked, 2);
+    const retained = await retainRemovedPrefix(blocked, 3);
     try {
-      for (let count = 0; count < 2; count++) {
+      for (let count = 0; count < 3; count++) {
         const current = await blocked.pinnedStore.read();
         assert(current);
         assert.equal(await blocked.pinnedStore.append(current, { ...current.head, fence: current.head.fence + 1 }), "moved");
       }
+      assert.equal((await readRequestLog(await openRequestLog({ ...blocked.openOptions, ...blocked.writer }))).retained, 10);
       await assertFullRefusals(blocked);
     } finally { retained.restore(); }
   } finally { await blocked.close(); }
@@ -648,7 +690,7 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
 async function measuredFullByteLimit(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const measured = await measureRegistrationCharges(broker, account);
   // The margin covers longer decimal positions after repeated checkpoints.
-  return { maxHeadBytes: 8192, maxRetainedMessages: 64, maxRetainedBytes: measured.k + measured.r + 7 * measured.m + 64 };
+  return { maxHeadBytes: 8192, maxRetainedMessages: 64, maxRetainedBytes: measured.k + measured.r + 8 * measured.m + 64 };
 }
 
 async function assertFullRefusals(blocked: Fixture) {
@@ -667,7 +709,7 @@ async function assertFullRefusals(blocked: Fixture) {
     assert.equal(await blocked.pinnedStore.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 }), "unavailable");
     assert.equal(await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
       { kind: "control", epoch: bound.epoch }), "unavailable");
-    assert.deepEqual(await submitAs(blocked, "full", operation(61), "9007199254740993"), reply("full", "V"));
+    assert.deepEqual(await submitAs(blocked, "full", operation(61), revision), reply("full", "V"));
   } finally { nc.request = request; }
   assert.equal(publishes, 0);
   assert.equal((await blocked.manager.streams.info(blocked.stream)).state.last_seq, state.last_seq);
@@ -695,7 +737,7 @@ async function byteFullRefusals(broker: HostedAuthFixture, account: HostedAuthAc
       assert(history.retained + 1 <= 64);
       await assertFullRefusals(f);
     } finally { retained.restore(); }
-    const positive = await submitAs(f, "after-old-entries", operation(64), "9007199254740993");
+    const positive = await submitAs(f, "after-old-entries", operation(64), revision);
     assert.equal(positive.kind, "registered");
   } finally { await f.close(); }
 }
@@ -711,7 +753,7 @@ async function measureRegistrationCharges(broker: HostedAuthFixture, account: Ho
     assert.equal(await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
       { kind: "control", epoch: bound.epoch }), "moved");
     const checkpoint = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
-    const result = await submitAs(f, "measure", operation(62), "9007199254740993");
+    const result = await submitAs(f, "measure", operation(62), revision);
     const registration = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
     assert(checkpoint && registration && result.kind === "registered");
     return { k: storedCharge(f, checkpoint), r: storedCharge(f, registration), m: 8192 + Buffer.byteLength(f.subject) + 34 };
@@ -733,9 +775,9 @@ async function measuredControlByteLimit(broker: HostedAuthFixture, account: Host
     }
     const [a, b, d, c] = charges;
     assert(a && b && d && c);
-    const s = g + a + b + d, m = 4096 + Buffer.byteLength(f.subject) + 34, bytes = s + c + 2 * m - 1;
-    assert(s + c + 2 * m > bytes);
-    assert(g + 3 * m <= bytes);
+    const s = g + a + b + d, m = 4096 + Buffer.byteLength(f.subject) + 34, bytes = s + c + 3 * m - 1;
+    assert(s + c + 3 * m > bytes);
+    assert(g + 4 * m <= bytes);
     return { maxHeadBytes: 4096, maxRetainedMessages: 64, maxRetainedBytes: bytes };
   } finally { await f.close(); }
 }
@@ -761,18 +803,18 @@ async function byteLimitedRegistration(broker: HostedAuthFixture, account: Hoste
       { kind: "control", epoch: bound.epoch }), "moved");
     const checkpoint = await calibration.manager.streams.getMessage(calibration.stream, { last_by_subj: calibration.subject });
     assert(checkpoint);
-    const k = storedCharge(calibration, checkpoint), result = await submitAs(calibration, "calibration", operation(62), "9007199254740993");
+    const k = storedCharge(calibration, checkpoint), result = await submitAs(calibration, "calibration", operation(62), revision);
     assert.equal(result.kind, "registered");
     const registration = await calibration.manager.streams.getMessage(calibration.stream, { last_by_subj: calibration.subject });
     assert(registration);
     const r = storedCharge(calibration, registration), m = 8192 + Buffer.byteLength(calibration.subject) + 34;
     const c = charges[0];
     assert(c && charges[1]);
-    bytes = k + r + 7 * m;
+    bytes = k + r + 8 * m;
     assert(g + c + charges[1] > k);
-    assert(g + c + charges[1] + r + 7 * m > bytes);
+    assert(g + c + charges[1] + r + 8 * m > bytes);
     assert(g + c + charges[1] + 2 * k <= bytes);
-    assert(k + r + 7 * m <= bytes);
+    assert(k + r + 8 * m <= bytes);
   } finally { await calibration.close(); }
 
   const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 64, maxRetainedBytes: bytes });
@@ -787,21 +829,21 @@ async function byteLimitedRegistration(broker: HostedAuthFixture, account: Hoste
       return request.call(this, subject, data, options);
     };
     let result: Awaited<ReturnType<typeof submitAs>>;
-    try { result = await submitAs(f, "byte-after-missed-removal", operation(63), "9007199254740993"); }
+    try { result = await submitAs(f, "byte-after-missed-removal", operation(63), revision); }
     finally { nc.request = request; retained.restore(); }
     assert.equal(result.kind, "registered");
     assert.equal(checkpoints, 2);
     const history = await secondHistory(f);
     assert.equal(history.snapshot?.head.registrations[result.key]?.attempt, result.attempt);
     const real = await f.manager.streams.info(f.stream);
-    assert.equal(real.state.bytes + 7 * (8192 + Buffer.byteLength(f.subject) + 34), bytes);
+    assert.equal(real.state.bytes + 8 * (8192 + Buffer.byteLength(f.subject) + 34), bytes);
     const first = await f.manager.streams.getMessage(f.stream, { seq: real.state.first_seq });
     assert.equal(first?.header?.get(eventHeader)?.split(":", 1)[0], "checkpoint");
   } finally { await f.close(); }
 }
 
 async function exactCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const f = await fixture(broker, account, { maxRetainedMessages: 5 });
+  const f = await fixture(broker, account, { maxRetainedMessages: 6 });
   try {
     assert(f.pinnedStore);
     await appendControl(f.pinnedStore);
@@ -817,7 +859,7 @@ async function exactCheckpoint(broker: HostedAuthFixture, account: HostedAuthAcc
     assert.deepEqual(message.json(), { v: 1, before: { position: before.revision,
       id: point.id,
       digest: point.digest,
-      revision: "9007199254740993", floor: before.head.floor }, rows: [], head: before.head });
+      revision, floor: before.head.floor }, rows: [], head: before.head });
   } finally { await f.close(); }
 }
 
@@ -866,7 +908,7 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
       finally { nc.request = request; }
     } finally { await f.close(); }
   }
-  const purged = await fixture(broker, account, { maxRetainedMessages: 8 });
+  const purged = await fixture(broker, account, { maxRetainedMessages: 9 });
   try {
     assert(policyModule && purged.pinnedStore);
     const { openChannelTagPolicyStore } = policyModule;
@@ -879,7 +921,7 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
 
 async function checkpointRoomVariants(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const extra of [1, 2]) {
-    const f = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 9 });
+    const f = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 10 });
     try {
       assert(policyModule && f.pinnedStore);
       const { openChannelTagPolicyStore } = policyModule;
@@ -961,7 +1003,7 @@ async function checkpointDecoderTable(broker: HostedAuthFixture, account: Hosted
 async function refusedInfoTotals(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const shape of ["genesis", "later", "checkpoint"] as const) {
     for (const field of ["bytes", "messages"] as const) {
-      const f = await fixture(broker, account, { maxRetainedMessages: 8 });
+      const f = await fixture(broker, account, { maxRetainedMessages: 9 });
       try {
         assert(policyModule && f.pinnedStore);
         const { openChannelTagPolicyStore } = policyModule;
@@ -980,7 +1022,7 @@ async function refusedInfoTotals(broker: HostedAuthFixture, account: HostedAuthA
       } finally { await f.close(); }
     }
   }
-  const honest = await fixture(broker, account, { maxRetainedMessages: 6 });
+  const honest = await fixture(broker, account, { maxRetainedMessages: 7 });
   try {
     assert(policyModule && honest.pinnedStore);
     const { openChannelTagPolicyStore } = policyModule;
@@ -1018,10 +1060,10 @@ async function refusedInfoTotals(broker: HostedAuthFixture, account: HostedAuthA
 async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const kind of ["prepare", "prepare-save", "recovery"] as const) {
     for (const overtaken of [false, true]) {
-      const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 12 });
+      const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 13 });
       try {
         assert(policyModule && f.pinnedStore);
-        const expected = kind === "prepare" ? "9007199254740992" : "7";
+        const expected = kind === "prepare" ? previousRevision : "7";
         const original = await f.register(person, expected), basis = await pin(f);
         if (kind === "recovery") {
           f.loseOwner();
@@ -1065,7 +1107,7 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
     }
     await runningOpenMarker(broker, account, kind);
   }
-  const f = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 9 });
+  const f = await fixture(broker, account, { capacity: 8, maxRetainedMessages: 10 });
   try {
     assert(f.pinnedStore);
     const original = await f.register(person, "7");
@@ -1134,10 +1176,10 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
 async function runningOpenMarker(broker: HostedAuthFixture, account: HostedAuthAccount,
   kind: "prepare" | "prepare-save" | "recovery",
 ) {
-  const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 12 });
+  const { f } = await effectFixture(broker, account, neutralSave, { capacity: 8, maxRetainedMessages: 13 });
   try {
     assert(policyModule && f.pinnedStore);
-    const expected = kind === "prepare" ? "9007199254740992" : "7";
+    const expected = kind === "prepare" ? previousRevision : "7";
     const original = await f.register(person, expected), basis = await pin(f), owner = "fixture-running-successor";
     if (kind === "recovery") {
       f.loseOwner();
@@ -1196,7 +1238,7 @@ async function restoredCheckpoint() {
     assert(account);
     let f: Fixture | undefined;
     try {
-      const current = await fixture(broker, account, { maxRetainedMessages: 6 });
+      const current = await fixture(broker, account, { maxRetainedMessages: 7 });
       f = current;
       assert(policyModule && current.pinnedStore);
       const { openChannelTagPolicyStore } = policyModule;
@@ -1242,7 +1284,7 @@ async function restoredCheckpoint() {
 
 async function lostCheckpointAck(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const readable of [true, false]) {
-    const f = await fixture(broker, account, { maxRetainedMessages: 9 });
+    const f = await fixture(broker, account, { maxRetainedMessages: 10 });
     try {
       assert(f.pinnedStore);
       for (let count = 0; count < 6; count++) await appendControl(f.pinnedStore);
@@ -1259,7 +1301,7 @@ async function lostCheckpointAck(broker: HostedAuthFixture, account: HostedAuthA
         return reply;
       };
       try {
-        const result = await submitAs(f, readable ? "readable" : "unknown", operation(readable ? 90 : 91), "9007199254740993");
+        const result = await submitAs(f, readable ? "readable" : "unknown", operation(readable ? 90 : 91), revision);
         if (readable) assert.equal(result.kind, "registered");
         else assert.deepEqual(result, reply("unknown", "U"));
       } finally { nc.request = request; }
@@ -1283,7 +1325,7 @@ async function lostCheckpointAck(broker: HostedAuthFixture, account: HostedAuthA
 }
 
 async function checkpointRace(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const f = await fixture(broker, account, { maxRetainedMessages: 9 });
+  const f = await fixture(broker, account, { maxRetainedMessages: 10 });
   try {
     assert(policyModule && f.pinnedStore);
     for (let count = 0; count < 5; count++) await appendControl(f.pinnedStore);
@@ -1304,7 +1346,7 @@ async function checkpointRace(broker: HostedAuthFixture, account: HostedAuthAcco
       return reply;
     };
     let result: Awaited<ReturnType<typeof submitAs>>;
-    try { result = await submitAs(f, "race", operation(150), "9007199254740993"); }
+    try { result = await submitAs(f, "race", operation(150), revision); }
     finally { nc.request = request; f.placementAuthority.beforeAccept = undefined; }
     assert.equal(result.kind, "registered");
     assert([10070, 10071].includes(nativeError ?? 0));
@@ -1317,7 +1359,7 @@ async function checkpointRace(broker: HostedAuthFixture, account: HostedAuthAcco
 }
 
 async function checkpointNeverSent(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const f = await fixture(broker, account, { maxRetainedMessages: 9 });
+  const f = await fixture(broker, account, { maxRetainedMessages: 10 });
   try {
     assert(f.pinnedStore);
     for (let count = 0; count < 6; count++) await appendControl(f.pinnedStore);
@@ -1335,7 +1377,7 @@ async function checkpointNeverSent(broker: HostedAuthFixture, account: HostedAut
       }
       return request.call(this, subject, data, options);
     };
-    try { assert.deepEqual(await submitAs(f, "never-sent", operation(151), "9007199254740993"), { kind: "silent" }); }
+    try { assert.deepEqual(await submitAs(f, "never-sent", operation(151), revision), { kind: "silent" }); }
     finally { nc.request = request; f.authority.store.append = append; }
     assert.deepEqual(answers, ["unknown"]);
     assert.equal(withheld, 1);
@@ -1352,7 +1394,7 @@ async function checkpointNeverSent(broker: HostedAuthFixture, account: HostedAut
 }
 
 async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const expectedRevision = "9007199254740992";
+  const expectedRevision = previousRevision;
   const attempt = async (maxHeadBytes: number) => {
     const f = await fixture(broker, account, { maxHeadBytes, maxRetainedMessages: 12 });
     try {
@@ -1386,13 +1428,13 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
     assert(registered.head.audit);
     const widest = { ...registered.head, fence: largest, horizon: largest, floor: registered.head.now, lastTime: registered.head.now,
       audit: { ...registered.head.audit, last: largest } };
-    const body = JSON.stringify({ v: 1, before: { position: largest, id, digest: x(64), revision: "9007199254740993", floor: widest.floor },
+    const body = JSON.stringify({ v: 1, before: { position: largest, id, digest: x(64), revision, floor: widest.floor },
       rows: [{ attempt: x(36), key: entry[0], epoch: largest, slots: 4, marker: mark,
         recovery: { ...mark, kind: "recovery" }, cleanup: true }], head: widest });
     const header = ["NATS/1.0", `Nats-Expected-Stream: ${literalFixture.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
       `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: checkpoint:${largest}`,
       "Nats-Rollup: sub", "", ""].join("\r\n");
-    assert.equal(high, Buffer.byteLength(body) + 128 + 1024 + "9007199254740993".length + Buffer.byteLength(header));
+    assert.equal(high, Buffer.byteLength(body) + 128 + 1024 + revision.length + Buffer.byteLength(header));
   } finally { await literalFixture.close(); }
   const below = await attempt(low);
   assert.deepEqual(below.result, reply("size", "V"));
@@ -1448,8 +1490,8 @@ async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAcco
 async function firstHeadSize(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const base = await fixture(broker, account);
   try {
-    const { exact, forms } = await measuredFirstUse(base, "s0"), maxBytes = forms.h + forms.k + 2 * forms.m;
-    assert(maxBytes - 1 >= forms.g + 3 * forms.m);
+    const { exact, forms } = await measuredFirstUse(base, "s0"), maxBytes = forms.h + forms.k + 3 * forms.m;
+    assert(maxBytes - 1 >= forms.g + 4 * forms.m);
     for (const delta of [-1, 0]) {
       const limits = { maxMessages: 12, maxBytes, maxMessageSize: exact + delta };
       const use = await firstUse(base, delta ? "s1" : "s2", limits);
@@ -1478,8 +1520,8 @@ async function firstHeadRoom(broker: HostedAuthFixture, account: HostedAuthAccou
       await roomy.provision();
       const message = await base.manager.streams.getMessage(roomy.stream, { seq: 1 });
       assert(message);
-      const forms = firstUseFormCharges(roomy, 8192, message), room = forms.g + 3 * forms.m;
-      assert(room - 1 >= forms.h + forms.k + 2 * forms.m);
+      const forms = firstUseFormCharges(roomy, 8192, message), room = forms.g + 4 * forms.m;
+      assert(room - 1 >= forms.h + forms.k + 3 * forms.m);
       for (const delta of [0, -1]) {
         const use = await firstUse(base, delta ? "r1" : "r2", { ...limits, maxBytes: room + delta });
         if (delta) {
@@ -1507,7 +1549,7 @@ function firstUseFormCharges(use: Awaited<ReturnType<typeof firstUse>>, maxMessa
   assert(use.head.now !== null);
   const widest = { ...use.head, fence: largest, horizon: largest, floor: use.head.now, lastTime: use.head.now,
     audit: { created: "0".repeat(30), last: largest, digest: x(64) } };
-  const before = { position: largest, id, digest: x(64), revision: "9007199254740993", floor: widest.floor };
+  const before = { position: largest, id, digest: x(64), revision, floor: widest.floor };
   const checkpoint = JSON.stringify({ v: 1, before, rows: [], head: widest });
   const checkpointHeader = ["NATS/1.0", `Nats-Expected-Stream: ${use.stream}`, `Nats-Expected-Last-Subject-Sequence: ${largest}`,
     `Nats-Expected-Last-Msg-Id: ${id}`, `Nats-Msg-Id: ${id}`, `Cotal-Tag-Transition: checkpoint:${largest}`,
@@ -1537,8 +1579,8 @@ async function measuredFirstUse(base: Fixture, name: string) {
 async function firstHeadControls(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const base = await fixture(broker, account);
   try {
-    const { exact, forms } = await measuredFirstUse(base, "c0"), bytes = forms.h + forms.k + 2 * forms.m;
-    assert(bytes - 1 >= forms.g + 3 * forms.m, "the first message still has its room one byte below");
+    const { exact, forms } = await measuredFirstUse(base, "c0"), bytes = forms.h + forms.k + 3 * forms.m;
+    assert(bytes - 1 >= forms.g + 4 * forms.m, "the first message still has its room one byte below");
     for (const delta of [-1, 0]) {
       const use = await firstUse(base, delta ? "c1" : "c2", { maxMessages: 12, maxBytes: bytes + delta, maxMessageSize: exact });
       let made = false;
@@ -1606,7 +1648,7 @@ async function controlDigit(broker: HostedAuthFixture, account: HostedAuthAccoun
     const f = await fixture(broker, account, { maxHeadBytes: high, maxRetainedMessages: roomy ? 64 : 14 });
     try {
       assert(f.pinnedStore);
-      await f.register(person, "9007199254740992", "team:eng", operation(roomy ? 220 : 221));
+      await f.register(person, previousRevision, "team:eng", operation(roomy ? 220 : 221));
       await advance(f.pinnedStore, roomy);
       assert.equal((await secondHistory(f)).snapshot?.head.fence, roomy ? 10 : 12);
       assert.equal((await firstRetained(f)).kind, roomy ? "genesis" : "checkpoint");
@@ -1655,7 +1697,7 @@ async function secondRegistrationBytes(broker: HostedAuthFixture, account: Hoste
       { kind: "control", epoch: bound.epoch }), "moved");
     const checkpoint = await charge({ last_by_subj: measured.subject });
     assert.equal((await submitAs(measured, "measure", operation(171), "7")).kind, "registered");
-    const next = await charge({ last_by_subj: measured.subject }), places = 7 * (16_384 + Buffer.byteLength(measured.subject) + 34);
+    const next = await charge({ last_by_subj: measured.subject }), places = 8 * (16_384 + Buffer.byteLength(measured.subject) + 34);
     first = genesis + registration + places;
     second = checkpoint + next + places;
     assert(first < second - 1);

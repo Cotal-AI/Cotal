@@ -1,17 +1,21 @@
 #!/usr/bin/env node
+import * as nodeCrypto from "node:crypto";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import * as nodeModule from "node:module";
+import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isatty } from "node:tty";
 import { setFlagsFromString } from "node:v8";
 
 const MIN_NODE = "22.10";
 const [MIN_MAJOR, MIN_MINOR] = MIN_NODE.split(".").map(Number) as [number, number];
 
-function supportedNode(version = process.versions.node): boolean {
+export function supportedNode(version = process.versions.node): boolean {
   const parts = version.split(".");
   const major = Number.parseInt(parts[0] || "", 10);
   const minor = Number.parseInt(parts[1] || "", 10);
@@ -22,6 +26,8 @@ function supportedNode(version = process.versions.node): boolean {
 if (supportedNode()) {
   setFlagsFromString("--no-maglev");
   setFlagsFromString("--no-concurrent-sparkplug");
+  // Like core's allowSlowConnects, for the requests of this process. No package is loaded this early.
+  if (net.getDefaultAutoSelectFamilyAttemptTimeout() === 250) net.setDefaultAutoSelectFamilyAttemptTimeout(1000);
 }
 
 /** Refuse runtimes below the Node floor before touching V8 flags, retained stores, or package code. */
@@ -65,7 +71,8 @@ export interface ExecutionDescriptor {
 }
 export interface ExecutionInventoryEntry { path: string; sha256?: string; link?: string }
 export const executionDescriptorName = ".cotal-execution.json";
-export const executionSha256 = (bytes: string | Buffer): string => createHash("sha256").update(bytes).digest("hex");
+/** Node before 20.12 has no call that hashes at once. */
+export const executionSha256 = (bytes: string | Buffer): string => typeof nodeCrypto.hash === "function" ? nodeCrypto.hash("sha256", bytes, "hex") : createHash("sha256").update(bytes).digest("hex");
 const MAX_RECORD_BYTES = 4 * 1024 * 1024;
 const HASH = /^[a-f0-9]{64}$/;
 const ID = /^[a-f0-9]{32}$/;
@@ -156,6 +163,19 @@ export function executionStore(root: string): string {
 export function executionInventory(root: string, installedSource = false): ExecutionInventoryEntry[] {
   const physical = realpathSync.native(root);
   const rows: ExecutionInventoryEntry[] = [];
+  // All files go through one buffer. This list is made at every start, over thousands of files, and a new buffer for each costs more than the reading.
+  let room = Buffer.allocUnsafeSlow(1 << 20);
+  const sha256 = (path: string): string => {
+    const file = openSync(path, "r");
+    try {
+      let size = 0;
+      for (let got = 1; got > 0; size += got) {
+        if (size === room.length) room = Buffer.concat([room], 2 * size);
+        got = readSync(file, room, size, room.length - size, null);
+      }
+      return executionSha256(room.subarray(0, size));
+    } finally { closeSync(file); }
+  };
   const check = (path: string): void => {
     if (installedSource) {
       const info = lstatSync(path);
@@ -175,7 +195,7 @@ export function executionInventory(root: string, installedSource = false): Execu
         if (isAbsolute(target) || suffix === ".." || suffix.startsWith(`..${sep}`) || isAbsolute(suffix))
           throw new Error(`execution inventory link escapes its package: ${name}`);
         rows.push({ path: name, link: target });
-      } else if (entry.isFile()) rows.push({ path: name, sha256: executionSha256(readFileSync(path)) });
+      } else if (entry.isFile()) rows.push({ path: name, sha256: sha256(path) });
       else throw new Error(`unsupported execution inventory entry: ${name}`);
     }
   };
@@ -201,6 +221,16 @@ function executionLaunchEntry(root: string, entry: string): string {
         realpathSync.native(prefixEntry) === physical) return prefixEntry;
   } catch { /* let launch binding report the unresolvable route */ }
   return logical;
+}
+
+/** Whether this start came through npm's own `cotal` command for this copy, a link that leads straight to it. npm 12 leaves out the start file that would say so with a
+ *  marker. The background service, a Manager and an agent start `dist/cotal.js` itself. The shell installer's launcher starts a link of the same shape: its prefix is the
+ *  one with the Node the launcher starts, and that copy, which has its own update and its own launcher, is never handed over. */
+export function npmCommandLink(root: string, entry: string): boolean {
+  try {
+    const modules = dirname(realpathSync.native(root)), prefix = dirname(dirname(modules));
+    return !existsSync(join(prefix, "nodebin", "node")) && lstatSync(resolve(entry)).isSymbolicLink() && executionLaunchEntry(root, entry) === join(prefix, "bin", "cotal");
+  } catch { return false; }
 }
 
 function rawExecutionLaunchBinding(root: string, entry: string): NonNullable<ExecutionDescriptor["launch"]> {
@@ -240,7 +270,7 @@ export function observeExecutionVersion(root: string): string {
   return meta.version;
 }
 
-function executionProgram(root: string, verifyInventory: boolean, warn?: (message: string) => void): { root: string; entry: string; retained: boolean } {
+function executionProgram(root: string, verifyInventory: InventoryCheck, warn?: (message: string) => void): { root: string; entry: string; retained: boolean } {
   const installed = realpathSync.native(root), descriptorPath = executionDescriptorPath(installed);
   const initial = () => ({ root: installed, entry: import.meta.url.endsWith(".ts") && installed === realpathSync.native(dirname(fileURLToPath(import.meta.url)))
     ? join(installed, "cotal-program.ts") : join(installed, "dist", "cotal-program.js"), retained: false });
@@ -315,17 +345,76 @@ function executionProgram(root: string, verifyInventory: boolean, warn?: (messag
   for (const path of [installed, dirname(installed), dirname(dirname(installed)), dirname(dirname(dirname(installed)))]) executionLocation(path);
   if (leftGeneration(installed, generation.id)) {
     // The fallback was verified when it was decided. A selection never throws because the store changed since,
-    // such as the next release being staged beside it.
-    try { return previousProgram(installed, descriptor, verifyInventory, false); }
+    // such as the next release being staged beside it. All its files are verified here, because a damaged one
+    // can't be passed over any more once it runs.
+    try { return previousProgram(installed, descriptor, Boolean(verifyInventory), false); }
     catch { /* the generation that did not start is selected, as it was before the fallback */ }
   }
   return retainedProgram(installed, { id: generation.id, version: generation.version, inventorySha256: generation.inventorySha256 }, verifyInventory);
 }
 
 type ExecutionProgram = { root: string; entry: string; retained: boolean };
+/** Which files of a retained generation are verified: every one before the start, none, or with "loads" each module only when Node loads it. */
+type InventoryCheck = boolean | "loads";
 type GenerationIdentity = { id: string; version: string; inventorySha256: string };
 
-function retainedProgram(installed: string, generation: GenerationIdentity, verifyInventory: boolean): ExecutionProgram {
+const REINSTALL = "; reinstall with npm install -g cotal-ai@latest";
+/** The files that Node runs as a module. */
+const MODULE_FILE = /\.[cm]?[jt]s$/;
+
+/** Verify a retained generation for one short command, which loads a few of its thousands of modules. Here the names of all files are compared,
+ *  and every file that is no module is verified. A module is verified when Node loads it, and Node runs the bytes that were verified. A changed
+ *  module that the command never loads goes unnoticed; every other command still verifies the whole generation. */
+function verifyWhatLoads(root: string, inventory: ExecutionInventoryEntry[]): void {
+  const listed = new Map<string, ExecutionInventoryEntry>(), found = new Set<string>(), folders = new Set<string>();
+  for (const row of inventory) listed.set(row.path, row);
+  const differs = (name: string): Error => new Error(`retained execution inventory differs: ${name}`);
+  const walk = (directory: string, prefix: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const name = prefix + entry.name;
+      if (entry.isDirectory()) { walk(join(directory, entry.name), `${name}/`); continue; }
+      const row = listed.get(name);
+      if (!row || (row.link === undefined ? !entry.isFile() : readlinkSync(join(directory, entry.name)) !== row.link)) throw differs(name);
+      found.add(name);
+    }
+  };
+  walk(root, "");
+  for (const row of inventory) if (!found.has(row.path)) throw differs(row.path);
+  const protectedFolder = (path: string): void => {
+    if (folders.has(path)) return;
+    folders.add(path);
+    protectedExecutionEntry(path);
+    if (path !== root) protectedFolder(dirname(path));
+  };
+  const verified = (path: string): Buffer => {
+    const name = relative(root, path), row = listed.get(name);
+    if (!row || !row.sha256) throw differs(name);
+    protectedFolder(dirname(path));
+    protectedExecutionEntry(path);
+    const bytes = readFileSync(path);
+    if (executionSha256(bytes) !== row.sha256) throw differs(name);
+    return bytes;
+  };
+  for (const row of inventory) if (row.sha256 && !MODULE_FILE.test(row.path)) verified(join(root, row.path));
+  nodeModule.registerHooks({
+    load: (url, context, next) => {
+      const path = url.startsWith("file:") ? fileURLToPath(url) : "";
+      if (!path.startsWith(root + sep)) return next(url, context);
+      let source: Buffer;
+      try { source = verified(path); }
+      catch (error) {
+        // An error that is thrown to the program here could be caught there, and the program would go on.
+        fs.writeSync(2, `${error instanceof Error ? error.message : String(error)}${REINSTALL}\n`);
+        process.exit(1);
+      }
+      const loaded = next(url, context);
+      // Only a native addon comes without a source. Node opens that file itself, and it was verified above.
+      return loaded.source || MODULE_FILE.test(path) ? { ...loaded, source } : loaded;
+    },
+  });
+}
+
+function retainedProgram(installed: string, generation: GenerationIdentity, verifyInventory: InventoryCheck): ExecutionProgram {
   const store = executionStore(installed), container = join(store, generation.id), selected = join(container, "cotal-ai");
   for (const path of [store, container, selected]) {
     const info = lstatSync(path);
@@ -333,13 +422,16 @@ function retainedProgram(installed: string, generation: GenerationIdentity, veri
     protectedExecutionEntry(path);
   }
   const canonicalSelected = realpathSync.native(selected);
+  let inventory: unknown;
   if (verifyInventory) {
-    const inventory = executionRecord(join(container, "inventory.json"));
+    inventory = executionRecord(join(container, "inventory.json"));
     if (!Array.isArray(inventory) || executionSha256(JSON.stringify(inventory)) !== generation.inventorySha256 ||
-        JSON.stringify(executionInventory(canonicalSelected)) !== JSON.stringify(inventory)) throw new Error("retained execution inventory differs");
+        (verifyInventory !== "loads" && JSON.stringify(executionInventory(canonicalSelected)) !== JSON.stringify(inventory))) throw new Error("retained execution inventory differs");
   }
   const meta = object(JSON.parse(readFileSync(join(canonicalSelected, "package.json"), "utf8")));
   if (meta.name !== "cotal-ai" || meta.version !== generation.version) throw new Error("retained execution manifest differs");
+  // Last, because the hooks that it sets stay for the whole process.
+  if (verifyInventory === "loads") verifyWhatLoads(canonicalSelected, inventory as ExecutionInventoryEntry[]);
   return { root: canonicalSelected, entry: join(canonicalSelected, "dist", "cotal-program.js"), retained: true };
 }
 
@@ -563,12 +655,13 @@ function savedAutomaticUpdates(home: string): boolean {
 }
 
 /** failures 2 is the cap the automatic update already honours, so the same version is not installed
- *  again by itself. The record keeps every field it had, except a wait for agents, which this outcome ends. */
+ *  again by itself. The fallback supersedes any deferred wait or check refusal. */
 function recordFallback(failed: string, previous: string | undefined, reason: string): void {
   const home = cotalHomeDirectory(), path = join(home, "update-attempt.json");
   const now = Date.now();
   const existing = readJsonOrEmpty(path);
   delete existing.deferred;
+  delete existing.checkRefusal;
   const automatic = savedAutomaticUpdates(home);
   const back = `Cotal ${failed} did not start, so Cotal went back to ${previous}. `;
   const result = previous === undefined ? `Cotal ${failed} did not start, and Cotal could not go back: ${reason}.`
@@ -656,22 +749,206 @@ export function confirmExecutionStart(root: string): void {
   writeJsonPrivately(path, { ...record, state: "confirmed", failed: 0 });
 }
 
+const APP_ROOT = "/usr/lib/Cotal";
+const SERVICE_BUSY = ["service-repair.json", "service-policy-repair.json", "service-source-edit.json", "service-startup-recovery.json"];
+
+/** Everything the hand-over to the Cotal app reads, so a suite can give it folders of its own. */
+export type HandoverIo = {
+  platform: string; env: NodeJS.ProcessEnv; args: string[]; packageRoot: string; appRoot: string; home: string;
+  selectedRoot: string; nodeVersion: string; appParents: readonly string[];
+  /** Where the service's unit can be, for a service whose receipt is gone: the folder this shell names, and the one systemd reads by itself. */
+  units: readonly string[];
+  /** The kernel's list of held locks. */
+  locks: string;
+  owner: number; uid: number; tty: boolean; execve: ((file: string, args: string[], env: NodeJS.ProcessEnv) => unknown) | undefined; write: (line: string) => void;
+};
+
+/** Whether `path` is a plain file one of `owners` owns. A file others could write is refused unless `shared`: the package manager's own files keep its umask. */
+function plainFile(path: string, owners: number[], shared: boolean, limit = Infinity): boolean {
+  try {
+    const info = lstatSync(path);
+    return info.isFile() && owners.indexOf(info.uid) >= 0 && info.size <= limit && (shared || (info.mode & 0o022) === 0);
+  } catch { return false; }
+}
+
+/** The contents of a small {@link plainFile}. */
+function readOwned(path: string, owners: number[], shared: boolean): Buffer | undefined {
+  try { return plainFile(path, owners, shared, 65536) ? readFileSync(path) : undefined; }
+  catch { return undefined; }
+}
+
+/** Match the private POSIX record checks used by desktop service observation. */
+function readPrivateServiceFile(path: string, uid: number): Buffer {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd), limit = 64 * 1024;
+    if (!before.isFile() || before.uid !== uid || (before.mode & 0o077) !== 0 || before.size > limit)
+      throw new Error("untrusted service file");
+    const bytes = Buffer.alloc(before.size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = fs.readSync(fd, bytes, length, bytes.length - length, null);
+      if (!count) break;
+      length += count;
+    }
+    const after = fstatSync(fd);
+    if (length !== before.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs)
+      throw new Error("service file changed while it was read");
+    return bytes.subarray(0, length);
+  } finally { closeSync(fd); }
+}
+
+function ownedDirectory(path: string, owner: number): boolean {
+  try { const info = lstatSync(path); return info.isDirectory() && info.uid === owner && (info.mode & 0o022) === 0; }
+  catch { return false; }
+}
+
+function packageVersion(file: Buffer | undefined): number[] | undefined {
+  try {
+    const meta = JSON.parse(String(file));
+    const found = meta.name === "cotal-ai" && typeof meta.version === "string" ? /^(\d+)\.(\d+)\.(\d+)$/.exec(meta.version) : null;
+    return found ? [Number(found[1]), Number(found[2]), Number(found[3])] : undefined;
+  } catch { return undefined; }
+}
+
+function insideFolder(path: string, folder: string): boolean {
+  const real = (value: string): string => { try { return realpathSync.native(value); } catch { return resolve(value); } };
+  return [resolve(path), real(path)].some(a => [resolve(folder), real(folder)].some(b => {
+    const rel = relative(b, a);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  }));
+}
+
+/** Whether a process holds a lock on the file at `path`, by the kernel's list. Only the inode is compared: on btrfs the list names another device than
+ *  the file does, and a chance match only keeps the npm copy. */
+function lockHeld(path: string, locks: string): boolean {
+  const inode = String(lstatSync(path, { bigint: true }).ino);
+  return readFileSync(locks, "utf8").split("\n").some(line => {
+    const file = /\s[0-9a-f]+:[0-9a-f]+:(\d+)\s/.exec(line);
+    return file !== null && file[1] === inode;
+  });
+}
+
+/** Whether the background service runs from `lib` (this npm copy or its retained generations), or this cannot be told: nothing is handed over then.
+ *  It reads what observeService reads: the four record files that mean a change is under way, the receipt, and the unit whose digest the receipt holds.
+ *  A unit without its receipt says nothing about the program it runs, so it counts as one that can't be told. */
+function serviceKeepsNpm({ home, uid, units, locks }: HandoverIo, lib: string): boolean {
+  const state = join(home, "daemon"), unitThere = () => units.some(path => {
+    try { return lstatSync(path, { throwIfNoEntry: false }) !== undefined; } catch { return true; }
+  });
+  let names: string[];
+  try {
+    const info = lstatSync(state);
+    if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o022) !== 0) return true;
+    names = readdirSync(state);
+  } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT" || unitThere(); }
+  if (SERVICE_BUSY.some(name => names.indexOf(name) >= 0)) return true;
+  if (names.indexOf("service-unit.json") < 0) {
+    // The lock file stays after a daemon ended or was removed. One that is starting holds it before its record is written, so for an empty file the kernel's list decides.
+    const lock = join(state, "daemon.lock");
+    try { if (names.indexOf("daemon.lock") >= 0 && (lstatSync(lock).size > 0 || lockHeld(lock, locks))) return true; } catch { return true; }
+    return unitThere();
+  }
+  let receipt: Record<string, unknown>, unit: Buffer | undefined;
+  try {
+    receipt = JSON.parse(String(readPrivateServiceFile(join(state, "service-unit.json"), uid)));
+    if (receipt.v !== 1 || typeof receipt.unitPath !== "string" || !isAbsolute(receipt.unitPath) || typeof receipt.unitSha256 !== "string" ||
+        (receipt.mechanism !== undefined && receipt.mechanism !== "systemd-user")) return true;
+    unit = readPrivateServiceFile(receipt.unitPath, uid);
+  } catch { return true; }
+  if (!unit || createHash("sha256").update(unit).digest("hex") !== receipt.unitSha256) return true;
+  const lines = Array.from(unit.toString("utf8").matchAll(/^ExecStart=(.*)$/gm));
+  if (lines.length !== 1 || !lines[0]![1]) return true;
+  const argv = Array.from(lines[0]![1]!.matchAll(/"((?:\\.|[^"\\])*)"|([^\s"]+)/g)).map(m => (m[1] !== undefined ? m[1] : m[2]!).replace(/\\([\\"])/g, "$1").replace(/%%/g, "%").replace(/\$\$/g, "$"));
+  const daemon = argv.indexOf("daemon"), entry = daemon >= 2 ? argv[daemon - 1] : argv[0];
+  return entry === undefined || !isAbsolute(entry) || insideFolder(entry, lib);
+}
+
+/** The app's command this npm copy hands over to, a line to say why it does not, or nothing. Only a start a person made through npm's `cotal` command
+ *  carries the marker; every doubt (an odd file, an odd version, an unreadable record) ends with the npm copy running, as before. */
+export function npmHandover(io: HandoverIo, marked: boolean): { command: string } | { note: string } | undefined {
+  const { packageRoot, appRoot, owner } = io;
+  const modules = dirname(packageRoot), lib = dirname(modules);
+  if (io.platform !== "linux" || !marked || typeof io.execve !== "function" || existsSync(join(packageRoot, "desktop-runtime.json"))) return undefined;
+  const [major, minor] = io.nodeVersion.split(".").map(Number);
+  if (!(major! > 22 || (major === 22 && minor! >= 15))) return undefined;
+  if (basename(packageRoot) !== "cotal-ai" || basename(modules) !== "node_modules" || basename(lib) !== "lib") return undefined;
+  if (io.env.COTAL_DAEMON_HOME || io.args.some(arg => arg === "--daemon-home" || arg.startsWith("--daemon-home="))) return undefined;
+  if (!isAbsolute(io.home) || io.units.some(path => !isAbsolute(path)) ||
+      [io.env.COTAL_HOME, io.env.XDG_CONFIG_HOME].some(path => path && !isAbsolute(path))) return undefined;
+  const command = join(appRoot, "bin", "cotal"), runtime = join(appRoot, "runtime");
+  if (![...io.appParents, appRoot, join(appRoot, "bin"), runtime].every(folder => ownedDirectory(folder, owner))) return undefined;
+  if (!plainFile(join(runtime, "desktop-runtime.json"), [owner], false) || !plainFile(command, [owner], false)) return undefined;
+  const app = packageVersion(readOwned(join(runtime, "package.json"), [owner], false)), npm = packageVersion(readOwned(join(io.selectedRoot, "package.json"), [io.uid, 0], true));
+  if (!app || !npm || serviceKeepsNpm(io, lib)) return undefined;
+  const older = app[0]! !== npm[0]! ? app[0]! < npm[0]! : app[1]! !== npm[1]! ? app[1]! < npm[1]! : app[2]! < npm[2]!;
+  return older ? { note: `The Cotal app (${app.join(".")}) is older than this npm copy (${npm.join(".")}), so the npm copy runs.` } : { command };
+}
+
+/** Run the app's command in place of this process when {@link npmHandover} says so: the same process id, terminal, input and arguments, and the
+ *  app's exit code. The marker is removed first, so nothing this process starts, and not the app either, can hand over again. `linked` stands for the
+ *  marker where npm's command leads here directly. */
+export function handOverToApp(io: HandoverIo, linked = false): void {
+  const marked = linked || io.env.COTAL_NPM_COMMAND === "1";
+  delete io.env.COTAL_NPM_COMMAND;
+  let decision: ReturnType<typeof npmHandover>;
+  try { decision = npmHandover(io, marked); } catch { return; }
+  if (!decision) return;
+  if ("note" in decision) {
+    if (io.tty && !io.args.some(arg => arg === "--json" || arg === "-j" || arg.startsWith("--json="))) io.write(decision.note);
+    return;
+  }
+  try { io.execve!(decision.command, [decision.command].concat(io.args), io.env); } catch { /* the npm copy runs as before */ }
+}
+
+/** Every running agent starts `agent-bearer` for each renewal of its sign-in, so that command verifies what it loads. Node before 22.15 can't, and
+ *  verifies every file as all other commands do. */
+function startInventoryCheck(): InventoryCheck {
+  return process.argv[2] === "agent-bearer" && typeof nodeModule.registerHooks === "function" ? "loads" : true;
+}
+
+/** The program of this copy that runs, after `handOver` had its turn: what the choice has to say, and an error in it, matter only when nothing took this start over. */
+export function chooseExecutionProgram(root: string, handOver: ((selectedRoot: string, runs: boolean) => void) | undefined, say: (line: string) => void): ReturnType<typeof selectExecutionProgram> | undefined {
+  const lines: string[] = [];
+  let selected: ReturnType<typeof selectExecutionProgram> | undefined;
+  try { selected = executionProgram(root, startInventoryCheck(), line => lines.push(line)); }
+  catch (error) { lines.push(`${error instanceof Error ? error.message : String(error)}${REINSTALL}`); }
+  if (handOver) handOver(selected ? selected.root : root, Boolean(selected));
+  lines.forEach(say);
+  return selected;
+}
+
+function handoverIo(packageRoot: string, selectedRoot: string, runs: boolean): HandoverIo {
+  const replace = (process as NodeJS.Process & { execve?: HandoverIo["execve"] }).execve;
+  return {
+    platform: process.platform, env: process.env, args: process.argv.slice(2), packageRoot, selectedRoot, appRoot: APP_ROOT,
+    appParents: ["/", "/usr", "/usr/lib"], nodeVersion: process.versions.node,
+    home: process.env.COTAL_HOME || join(homedir(), ".cotal"), units: [process.env.XDG_CONFIG_HOME, join(homedir(), ".config")].filter(Boolean).map(dir => join(dir!, "systemd", "user", "cotal-daemon.service")), locks: "/proc/locks", owner: 0, uid: typeof process.getuid === "function" ? process.getuid() : -1,
+    // The line for an older app says that this copy runs.
+    tty: runs && isatty(2), execve: typeof replace === "function" ? replace.bind(process) : undefined, write: line => { fs.writeSync(2, `${line}\n`); },
+  };
+}
+
 /** Explicit CLI delegation for a wrapper that imports the bootstrap rather than launching it. */
 export function startExecutionProgram(): void {
   if (Reflect.get(globalThis, executionStarted)) return;
   Object.defineProperty(globalThis, executionStarted, { value: true });
   ensureSupportedNode();
-  let selected: ReturnType<typeof selectExecutionProgram> | undefined;
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), import.meta.url.endsWith(".ts") ? "." : "..");
-  if (startedHere() && refuseDoomedStagedCheck(realpathSync.native(packageRoot))) return;
-  try { selected = executionProgram(packageRoot, true, message => process.stderr.write(`${message}\n`)); }
-  catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}; reinstall with npm install -g cotal-ai@latest\n`);
-    process.exitCode = 1;
-  }
-  if (selected) {
+  const direct = startedHere();
+  if (direct && refuseDoomedStagedCheck(realpathSync.native(packageRoot))) return;
+  const linked = direct && npmCommandLink(packageRoot, process.argv[1]!);
+  const handOver = (selectedRoot: string, runs: boolean): void => {
+    // Looking up this account's home folder can fail, so only a start through npm's command does it.
+    try { if (process.platform === "linux" && (linked || process.env.COTAL_NPM_COMMAND === "1")) handOverToApp(handoverIo(packageRoot, selectedRoot, runs), linked); }
+    catch { /* It goes on as without the app: this copy runs, or says why it can't. */ }
+    delete process.env.COTAL_NPM_COMMAND;
+  };
+  // Before the guard, which counts a start of this copy that the hand-over ends here.
+  let selected = chooseExecutionProgram(packageRoot, direct ? handOver : undefined, line => process.stderr.write(`${line}\n`));
+  if (!selected) process.exitCode = 1;
+  else {
     selected = guardExecutionStart(packageRoot, selected);
-    const direct = startedHere();
     if (!import.meta.url.endsWith(".ts")) {
       const logicalEntry = realpathSync.native(fileURLToPath(import.meta.url));
       const loadedEntry = realpathSync.native(join(selected.root, "dist", "cotal.js"));
@@ -684,7 +961,8 @@ export function startExecutionProgram(): void {
         value: JSON.parse(readFileSync(join(selected.root, "package.json"), "utf8")).version,
       });
     }
-    if (selected.retained || !direct) process.argv[1] = join(selected.root, "dist", "cotal.js");
+    // A program that this one starts with its own path must not come through npm's command again.
+    if (selected.retained || !direct || linked) process.argv[1] = join(selected.root, "dist", "cotal.js");
     void import(pathToFileURL(selected.entry).href);
   }
 }

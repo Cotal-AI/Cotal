@@ -9,6 +9,7 @@
  *  - the shape is `{ kind: "none" }` and no other object that lacks `base` (ruled: additive inside v1);
  *  - a restore leaves the folder as it is, makes no staging or superseded sibling, and reads no repository file (ruled: nothing restored);
  *  - a none seat whose folder is absent is refused before anything is placed (reviewer's rule 1: refuse before custody is claimed; restoreSeatCheckpoints runs before the claim);
+ *  - a record whose profile block names no config digest is refused by the parse, and the refusal names the field;
  *  - its session files are placed by the anchor rules when the destination path is absent or holds identical bytes, and a different file there is refused and left as it is (reviewer's rule 2).
  * It asserts nothing about the refusal's words, which are not decided.
  *
@@ -78,19 +79,28 @@ function restore(built: Built): Outcome {
 const parses = (value: unknown): boolean => {
   try { parseSeatCheckpoint(JSON.parse(JSON.stringify(value))); return true; } catch { return false; }
 };
+const refusal = (value: unknown): string => {
+  try { parseSeatCheckpoint(JSON.parse(JSON.stringify(value))); return "parsed"; } catch (error) { return error instanceof Error ? `${error.name}: ${error.message}` : "not an error"; }
+};
 const file = (path: string) => ({ path, size: 1, sha256: "b".repeat(64), kind: "bundle" as const });
 
 try {
   // Controls: what the parser already judges, so a change that makes it accept more shows here.
-  const recordOf = (repository: unknown): unknown => ({
+  const recordOf = (repository: unknown, profile: unknown = { configSha256: "a".repeat(64) }): unknown => ({
     format: "cotal-seat-checkpoint/v1", entry: {}, space: SPACE, name: "seat", lifecycleUid: mintLifecycleUid(), generation: 0,
-    capturedAt: new Date().toISOString(), recencyHorizonMs: 1000, profile: { configSha256: "a".repeat(64) }, repository,
+    capturedAt: new Date().toISOString(), recencyHorizonMs: 1000, profile, repository,
     session: { continuity: "fresh", store: [] },
   });
   const full = { base: "c".repeat(40), untrackedSelection: "rule", status: "", bundle: file("repo.bundle"), indexDiff: file("repo.index.diff"), worktreeDiff: file("repo.worktree.diff"), untracked: file("repo.untracked.tar") };
   check("a repository block with its base and four files still parses", parses(recordOf(full)), { parses: parses(recordOf(full)) });
   check("a repository block with no base and no none kind is refused", !parses(recordOf({})), { parses: parses(recordOf({})) });
   check("a none block with another member is refused", !parses(recordOf({ kind: "none", status: "" })), { parses: parses(recordOf({ kind: "none", status: "" })) });
+
+  // The profile block, beside both repository shapes. JSON has no undefined, so that one is a record without the block.
+  for (const [what, profile] of [["no profile", undefined], ["a null profile", null], ["a profile that is a text", "a".repeat(64)], ["a profile without a digest", {}], ["a digest that is no sha256", { configSha256: "a".repeat(63) }]] as const) {
+    const said = [full, NONE].map((repository) => refusal({ ...(recordOf(repository) as object), profile }));
+    check(`a record with ${what} is refused by the parse, which names the field`, said.every((text) => /^SeatCheckpointError: .*\bprofile\b/.test(text)), { said });
+  }
 
   // The shape.
   const shape = build("shape", { folder: "present", pointer: true });

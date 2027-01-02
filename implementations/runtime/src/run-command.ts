@@ -1,4 +1,4 @@
-import { drainAndClose } from "@cotal-ai/core";
+import { drainAndClose, outlastOutages } from "@cotal-ai/core";
 /**
  * `cotal run` — the workflow-run operator surface.
  *
@@ -109,7 +109,7 @@ import {
   shellPath,
 } from "@cotal-ai/workspace";
 import { startStackManagerRemedy } from "@cotal-ai/workspace/control";
-import { offlineWorkflow, sourceOf } from "./offline-command.js";
+import { channelTagRequests, channelTagRequestText, offlineWorkflow, sourceOf } from "./offline-command.js";
 import { seatTurnCommand } from "./seat-turn-command.js";
 import { openRequestKeys, printRunDetail, printRunList, runReceipt } from "./workflow-views.js";
 import { startRun, driveRun, type DriveOutcome } from "./run-driver.js";
@@ -219,6 +219,7 @@ async function openMediator(driver: Planes, pin: RunDriverGrantArgs): Promise<Ru
   refuseSingleCredential(conn);
   const creds = conn.auth === undefined ? undefined : await mintCreds(conn.auth, newIdentity(), "run-mediator", { runMediator: pin });
   const nc = await dialerFor(conn.server)({ servers: conn.server, ...standaloneConnectOpts({ creds, tls: conn.tls }) });
+  outlastOutages(nc);
   try {
     return { nc, js: jetstream(nc), jsm: await jetstreamManager(nc), kv: await openRecordsBucket(nc, conn.space), space: conn.space };
   } catch (error) {
@@ -307,6 +308,8 @@ async function start(values: RunValues): Promise<void> {
   const planes = await openPlanes(values, "run-driver", { runDriver: { endpoint, runId, takeoverId, instanceId: who.instanceId, epoch: 1 } });
   try {
     const admission = await admitLocal(values, planes, { endpoint, runId, who });
+    const channelTagEdits = channelTagRequests(source);
+    if (channelTagEdits.length) console.log(channelTagRequestText(channelTagEdits));
     await drive(values, planes, { endpoint, runId, source, who, epoch: 1, fencingToken: 1, takeoverId, mode: "new", admission });
   } finally {
     await planes.close();
@@ -470,7 +473,7 @@ async function drive(
       space: planes.space, endpoint, runId, caller: runDriverCaller(runId), instanceId: who.instanceId,
       epoch, holder: { id: who.id, lifecycleUid: who.lifecycleUid },
       defaultCheckpointTimeout: values.timeout ?? "1h",
-    }, authority, () => readRunAdmission(mediator.jsm, planes.space, endpoint, runId));
+    }, authority, () => readRunAdmission(mediator.jsm, planes.space, endpoint, runId), undefined, undefined, a.mode === "existing");
     const req = {
       space: planes.space,
       endpoint,
@@ -1044,7 +1047,7 @@ async function hosted(values: RunValues, verb: string, a: string | undefined, b:
       file: values.file,
       ...(values.timeout !== undefined ? { timeout: values.timeout } : {}),
     }) as { runId: string };
-    runReceipt("start", space, started, values);
+    runReceipt("start", space, started, values, started.runId, undefined, channelTagRequests(source));
     return;
   }
   if (verb === "resume") {

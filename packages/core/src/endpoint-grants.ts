@@ -20,6 +20,7 @@ import {
   parseEpSubject,
 } from "./endpoint-subjects.js";
 import { AGENT_CLUSTER, AGENT_ENDPOINT } from "./agent-endpoint.js";
+import { MANAGER_AGENT_APP_ACCOUNT_COMMAND, MANAGER_AGENT_APP_MANAGE_COMMAND, MANAGER_SKILL_COMMANDS } from "./manager-skill-commands.js";
 import { ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_LIST_COMMAND } from "./artifacts-contract.js";
 import { REGISTRY_RESERVED_ENDPOINTS, REGISTRY_RESOLVE_GRANT } from "./registry-contract.js";
 
@@ -207,7 +208,7 @@ export const BASELINE_SELF_LIFECYCLE_COMMANDS = Object.freeze(["stop", "turn-par
  *  caller's `spawn` would launch, which a `spawn` holder already learns by spawning, and a
  *  detached resume needs the answer before it carries the session. */
 export const SPAWN_CREATE_COMMANDS = Object.freeze(["spawn", "resolve-agent"] as const);
-export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze(["despawn", "attach"] as const);
+export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze(["despawn", "sleep", "wake", "attach"] as const);
 /** The commands that WRITE INTO a seat, granted into operator-authorized credentials and never to an
  *  agent; a person's own manager view holds `input` and `interrupt` in owner mode through
  *  {@link PERSON_SEAT_COMMANDS} (see the note above for why `input` is not in the spawn set; `interrupt` writes one key into the
@@ -223,12 +224,12 @@ export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze(["despawn", "attach"
  *  so a run on an auth mesh had its every turn submit dropped at the broker. */
 export const OPERATOR_SEAT_COMMANDS = Object.freeze(["input", "interrupt", "turn"] as const);
 /** The commands a PERSON's own sign-in holds over every agent under their owner (SPEC 13.21): stop or
- *  attach to one, type into it and interrupt it. A person controls their own agents whatever else
+ *  attach to one, type into it, interrupt it and read which conversation it holds. A person controls their own agents whatever else
  *  their grant says, so no scope token gates these. The rows ride owner mode pinned to the person's
  *  own owner, and the auth callout mints them from the ledger row's kind, never from a scope token,
  *  so a person cannot hand them to the agents they spawn. `turn` stays with the run driver's
  *  operator instrument. */
-export const PERSON_SEAT_COMMANDS = Object.freeze(["despawn", "attach", "input", "interrupt"] as const);
+export const PERSON_SEAT_COMMANDS = Object.freeze(["despawn", "stop-keep-chat", "agent-session", "sleep", "wake", "attach", "input", "interrupt"] as const);
 /** Untargeted manager endpoint additions for the `spawn` capability: persona writes, persona-catalog
  *  reads, per-agent inspection, and goal outcome reads. Each command's responder enforces its
  *  caller scope. */
@@ -255,6 +256,30 @@ export const MANAGER_VITALS_SCOPE = "machine-vitals" as const;
 export const MANAGER_VITALS_COMMAND = "vitals" as const;
 /** Dedicated scope and command for a single computer's application inventory. */
 export const MANAGER_AGENT_APPS_SCOPE = "agent-apps" as const;
+export const MANAGER_AGENT_SKILLS_SCOPE = "agent-skills" as const;
+/** Installing, updating and removing agent apps on a person's own computer. Reading their versions is {@link MANAGER_AGENT_APPS_SCOPE}. */
+export const MANAGER_AGENT_APPS_MANAGE_SCOPE = "agent-apps-manage" as const;
+/** Signing an agent app in and out on a person's own computer, and giving it an API key. {@link MANAGER_AGENT_APPS_MANAGE_SCOPE} doesn't confer it. */
+export const MANAGER_AGENT_APPS_ACCOUNT_SCOPE = "agent-apps-account" as const;
+export { MANAGER_SKILL_COMMANDS, MANAGER_AGENT_APP_MANAGE_COMMAND, MANAGER_AGENT_APP_ACCOUNT_COMMAND };
+/** Scopes for a person's own signed-in view of one Manager (SPEC 13.22). */
+const PERSON_MANAGER_SCOPES = [MANAGER_AGENT_SKILLS_SCOPE, MANAGER_AGENT_APPS_MANAGE_SCOPE, MANAGER_AGENT_APPS_ACCOUNT_SCOPE] as const;
+/** The scope of a person's own view that a Manager command needs, or undefined for any other command. */
+export function personManagerScope(command: string): typeof PERSON_MANAGER_SCOPES[number] | undefined {
+  if ((MANAGER_SKILL_COMMANDS as readonly string[]).includes(command)) return MANAGER_AGENT_SKILLS_SCOPE;
+  if (command === MANAGER_AGENT_APP_ACCOUNT_COMMAND) return MANAGER_AGENT_APPS_ACCOUNT_SCOPE;
+  return command === MANAGER_AGENT_APP_MANAGE_COMMAND ? MANAGER_AGENT_APPS_MANAGE_SCOPE : undefined;
+}
+/** No managed agent holds one of the scopes that a person's own view of a Manager needs. */
+export function refusePersonManagerScopes(scope: readonly string[]): void {
+  const held = PERSON_MANAGER_SCOPES.find((name) => scope.includes(name));
+  if (held) throw new Error(`The ${held} scope is only for a signed-in person.`);
+}
+/** A row whose whole scope is {@link MANAGER_AGENT_SKILLS_SCOPE} serves the skill commands of one Manager and
+ *  nothing else: its only view is `manager-caller`, with `describe` and {@link MANAGER_SKILL_COMMANDS} (SPEC 13.22). */
+export function isSkillsOnlyScope(scope: readonly string[] | undefined): boolean {
+  return scope !== undefined && scope.length > 0 && scope.every((token) => token === MANAGER_AGENT_SKILLS_SCOPE);
+}
 export const MANAGER_SET_LIMITS_COMMAND = "set-limits" as const;
 
 /** The manager endpoint's read commands (`manager.read` class). */
@@ -417,6 +442,22 @@ export function hasPinnedBaselineTurnPendingRoute(rows: readonly string[], manag
  *  by default is not decided here. */
 export const ARTIFACTS_CAPABILITY = "artifacts";
 
+/** The part of {@link ARTIFACTS_CAPABILITY} that opens a file: the caller rows for `fetch-begin` and `fetch-chunk`,
+ *  and no row that stores, lists, attaches or shares one. The endpoint checks each fetch against the caller's live
+ *  read rule, so the token opens no file outside what its holder can read. */
+export const ARTIFACTS_READ_CAPABILITY = "artifacts-read";
+
+/** Whether a credential minted with `capabilities` can open a file. */
+export function mayFetchArtifacts(capabilities: readonly string[] | undefined): boolean {
+  return capabilities?.some((c) => c === ARTIFACTS_CAPABILITY || c === ARTIFACTS_READ_CAPABILITY) ?? false;
+}
+
+/** The file permission that a grant with `scope` names: sending and opening, only opening, or none. It is what the
+ *  holder can use, so it is what a start hands on when nobody names one. `admin` alone names none. */
+export function heldFileCapability(scope: readonly string[]): typeof ARTIFACTS_CAPABILITY | typeof ARTIFACTS_READ_CAPABILITY | undefined {
+  return scope.includes(ARTIFACTS_CAPABILITY) ? ARTIFACTS_CAPABILITY : scope.includes(ARTIFACTS_READ_CAPABILITY) ? ARTIFACTS_READ_CAPABILITY : undefined;
+}
+
 export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE } from "./display-label-commands.js";
 
 /** The `artifacts` capability's rows: one untargeted class-rail request row per served command. The
@@ -424,6 +465,17 @@ export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPL
  *  lets the request be sent. */
 export function artifactsCallerCapabilities(): EpCapability[] {
   return ARTIFACTS_COMMANDS.map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
+}
+
+/** The {@link ARTIFACTS_READ_CAPABILITY} rows. */
+export function artifactsReadCallerCapabilities(): EpCapability[] {
+  return ["fetch-begin", "fetch-chunk"].map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
+}
+
+/** The rows of a `file-sharer` credential: store a file, share it with one agent, end that share, and the
+ *  endpoint's own `describe`, whose contract every call is checked against. No capability token gives this set. */
+export function artifactsSharerCallerCapabilities(): EpCapability[] {
+  return ["describe", "put-begin", "put-chunk", "put-commit", "share", "unshare"].map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
 }
 
 /** The `spawn` capability's addition (Appendix B): the manager endpoint's lifecycle commands.
@@ -515,6 +567,8 @@ export function operatorInstrumentCapabilities(tier: "privileged" | "admin", cal
   ];
   if (tier === "admin") {
     caps.push(
+      { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "stop-keep-chat", target: { mode: "any", tOwner: "*" } },
+      { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "agent-session", target: { mode: "any", tOwner: "*" } },
       ...SPAWN_OWNER_SNAP.map((command) => ({
         endpoint: BASELINE_LIFECYCLE_ENDPOINT, command,
         target: { mode: "any", tOwner: "*" } as EpTarget,

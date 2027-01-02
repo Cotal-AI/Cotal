@@ -19,7 +19,7 @@
 
 import { Journal, RunClock } from "../src/journal.js";
 import { KeyScope, programHashOf, stepKeyString } from "../src/keys.js";
-import { ENGINE_LANGUAGE_VERSION, WALKER_LANGUAGE_VERSION, resolvePins, type RunPins } from "../src/pins.js";
+import { ENGINE_LANGUAGE_VERSION, MANAGED_PARTICIPATION_VERSION, WALKER_LANGUAGE_VERSION, resolvePins, type RunPins } from "../src/pins.js";
 import { EngineUnavailable, InterpreterDefect, RuntimeFault, RunDivergence } from "../src/errors.js";
 import { Cancelled, EffectError, EffectRefused, type EffectContext, type EffectHandler } from "../src/effects.js";
 import type { JournalEntry, JournalStore } from "../src/journal.js";
@@ -1202,15 +1202,15 @@ log("shapes", [c, run(), replied(a), message(c, { from: a, matches: "hi" }), idl
 `;
   const CONSTRUCTOR_MODULE = `(ctx) => async () => {
   await ctx.fuel();
-  const c = ctx.free("channel", ["ops"]);
+  const c = await ctx.free("channel", ["ops"]);
   const a = await ctx.effect("spawn", ["builder", ctx.born({ name: "hire" })]);
   await ctx.free("log", ["shapes", ctx.born([
     c,
-    ctx.free("run", []),
-    ctx.free("replied", [a]),
-    ctx.free("message", [c, ctx.born({ from: a, matches: "hi" })]),
-    ctx.free("idle", [c, "5m"]),
-    ctx.free("down", [a]),
+    await ctx.free("run", []),
+    await ctx.free("replied", [a]),
+    await ctx.free("message", [c, ctx.born({ from: a, matches: "hi" })]),
+    await ctx.free("idle", [c, "5m"]),
+    await ctx.free("down", [a]),
   ])]);
 }`;
   const script = {};
@@ -2787,6 +2787,10 @@ let n = 1;
   {
     const first = await runWorker(SOURCE, MODULE, { handler: { module: SIM_HANDLER, config: SCRIPT }, file: "boundary.cotal" }).done;
     ok("the request crosses in: source, module, handler module and config", first.ok === true, JSON.stringify(first).slice(0, 140));
+    const managed = await runWorker(SOURCE, MODULE, {
+      handler: { module: SIM_HANDLER, config: SCRIPT }, compiledVersion: MANAGED_PARTICIPATION_VERSION,
+    }).done;
+    ok("the thread honors an explicit managed language version", managed.ok && managed.pins.languageVersion === MANAGED_PARTICIPATION_VERSION);
     const recorded = first as Extract<typeof first, { ok: true }>;
     const again = await runWorker(SOURCE, MODULE, { pins: recorded.pins, entries: recorded.entries, file: "boundary.cotal" }).done;
     ok("and so do the optional fields a resume adds: file, pins, entries", again.ok === true, JSON.stringify(again).slice(0, 140));
@@ -2969,7 +2973,7 @@ let n = 1;
     // `ready` is the boot handshake the host waits on before it posts a root cancellation; its
     // behaviour is celled by root-cancellation.smoke.ts's worker boot and parked cells.
     const KINDS = ["log", "ready", "result"];
-    const REQUEST_FIELDS = ["ceilings", "cutAt", "effectCeiling", "entries", "file", "handler", "module", "pins", "resultBytes", "runId", "seed", "source", "stepBudget"];
+    const REQUEST_FIELDS = ["ceilings", "compiledVersion", "cutAt", "effectCeiling", "entries", "file", "handler", "module", "pins", "resultBytes", "runId", "seed", "source", "stepBudget"];
     const WORKER_DATA = ["bridge", "hostPackageVersion", "request", "stop"];
     const posted = [...new Set([...entrySrc.matchAll(/postMessage\(\{\s*kind: "(\w+)"/g)].map((m) => m[1] as string))].sort();
     ok(`the thread posts exactly the ${KINDS.length} message kinds this table cells`, JSON.stringify(posted) === JSON.stringify(KINDS), { declared: KINDS, found: posted });
@@ -2979,7 +2983,8 @@ let n = 1;
     // the set is the union of the two directions, and a kind added to either side reds this cell
     // until it is declared here beside the cells that grade its behaviour.
     const bridgeSrc = readFileSync(fileURLToPath(new URL("../src/engine/bridge.ts", import.meta.url)), "utf8");
-    const BRIDGE_KINDS = ["answer", "append", "bind", "bind-answer", "cancel", "effect", "idle", "now"];
+    // `before-effect` is graded by before-effect.smoke.ts.
+    const BRIDGE_KINDS = ["answer", "append", "before-effect", "bind", "bind-answer", "cancel", "effect", "idle", "now"];
     const bridgePosted = [...new Set([...bridgeSrc.matchAll(/(?:postMessage|toThread)\(\{\s*kind: "([\w-]+)"/g)].map((m) => m[1] as string))].sort();
     ok(`the effect bridge speaks exactly the ${BRIDGE_KINDS.length} message kinds this table cells, both directions together`, JSON.stringify(bridgePosted) === JSON.stringify(BRIDGE_KINDS), { declared: BRIDGE_KINDS, found: bridgePosted });
     // AND THE HOST'S SIDE OF THE SAME AGREEMENT, reproduced rather than reasoned: a thread that
@@ -2998,16 +3003,18 @@ let n = 1;
     // THE BRIDGE'S SIDE OF THE SAME AGREEMENT (#3216). Its listener runs on this process's own
     // stack, so a throw there was uncaught and ended the host with every run on it, before any cell
     // below could grade it. The thread never answers, so only the host refusing the run ends it.
-    for (const [runId, named] of [["odd-bridge", "hello"], ["odd-bind", "bind 99"]] as const) {
+    let policyAsked = 0;
+    for (const [runId, named] of [["odd-bridge", "hello"], ["odd-bind", "bind 99"], ["odd-kind", "before-effect policy about an unknown kind"]] as const) {
       const bridged = await caught(() =>
         runInWorker(
           { source: `log("x", 1);\n`, module: `(ctx) => async () => { await ctx.fuel(); return 1; }`, runId, handler: "bridged" },
-          { entry: new URL("./_odd-bridge-entry.mjs", import.meta.url), bridge: { handler: new SimHandler({}), store: { append: async () => {} } } },
+          { entry: new URL("./_odd-bridge-entry.mjs", import.meta.url), bridge: { handler: new SimHandler({}), store: { append: async () => {} }, beforeEffect: () => { policyAsked++; return undefined; } } },
         ).done,
       );
       ok(`a thread's unexpected bridge message (${named}) fails its own run, and this process lives to say so`, bridged instanceof Error, String(bridged).slice(0, 140));
       ok(`and that refusal names ${named} and says the two sides disagree`,String((bridged as Error).message).includes(named) && String((bridged as Error).message).includes("disagree"), String((bridged as Error).message).slice(0, 160));
     }
+    ok("and the policy was not asked about a kind that does not exist", policyAsked === 0, policyAsked);
 
     const workerData = [...new Set([...hostSrc.matchAll(/workerData: \{ ([^}]+) \}/g)].flatMap((m) => String(m[1]).split(",").map((x) => x.trim())))].sort();
     ok(`and the host hands the thread exactly the ${WORKER_DATA.length} things this table cells`, JSON.stringify(workerData) === JSON.stringify(WORKER_DATA), { declared: WORKER_DATA, found: workerData });

@@ -165,6 +165,9 @@ let observer: NatsConnection | undefined;
 const handlers = new Map<string, (...args: unknown[]) => unknown>();
 const dispatched: Array<{ customType: string; content: string; details: CotalBatchDetails }> = [];
 let turnIdle = true;
+/** Pi's tools and commands, with the file each comes from. Undefined: a Pi that lists none. */
+let piTools: Array<{ name: string; sourceInfo: { path: string; source: string } }> | undefined;
+let piCommands: Array<{ name: string; source: string; sourceInfo: { path: string } }> = [];
 
 const makeCtx = (): ExtensionContext =>
   ({
@@ -193,7 +196,8 @@ const piApi = {
   },
   registerMessageRenderer(): void {},
   registerTool(): void {},
-  getCommands: () => [],
+  getCommands: () => piCommands,
+  getAllTools: () => { if (!piTools) throw new Error("no tool list"); return piTools; },
   setSessionName(): void {},
   on(event: string, handler: (...args: unknown[]) => unknown): void {
     handlers.set(event, handler);
@@ -315,6 +319,7 @@ try {
       releaseInFlight: () => {},
       drainInboxDeliveries: () => ({ items: [], missingKeys: [] }),
       peekPendingTurns: () => undefined,
+      shownTurns: () => [],
       setStatus: async () => {},
       setCondition: async () => {},
     } as unknown as MeshAgent;
@@ -350,6 +355,7 @@ try {
       releaseInFlight: () => {},
       drainInboxDeliveries: () => ({ items: [], missingKeys: [] }),
       peekPendingTurns: () => undefined,
+      shownTurns: () => [],
       setStatus: async () => {},
       setCondition: async () => {},
     } as unknown as MeshAgent;
@@ -392,6 +398,29 @@ try {
       activeTurns.size === 0 && runtime.driver.state === "idle",
       { turnCount: activeTurns.size, state: runtime.driver.state },
     );
+  }
+
+  // A sleep check answers what quiesce would, and whether anything beside Pi's own tools is loaded.
+  {
+    const sleepCheck = async () => (await sendControl(launch.control!, { op: "session", sleep: true })).sleep as Record<string, unknown> | undefined;
+    turnIdle = false;
+    const busy = await sleepCheck();
+    turnIdle = true;
+    check("a Pi sleep check during a turn refuses like quiesce", busy?.ok === false && busy.reason === "Pi turn is active", busy);
+    check("a Pi that does not list its tools leaves background work unknown", (await sleepCheck())?.background === "unknown");
+    const tool = (name: string, path: string, source = "cli") => ({ name, sourceInfo: { path, source } });
+    const own = [tool("bash", "<builtin:bash>", "builtin"), tool("cotal_inbox", "/cotal.js"), tool("cotal_dm", "/cotal.js")];
+    piTools = own;
+    piCommands = [{ name: "cotal", source: "extension", sourceInfo: { path: "/cotal.js" } }, { name: "fix", source: "prompt", sourceInfo: { path: "/prompts/fix.md" } }];
+    const alone = await sleepCheck();
+    check("Pi with its own tools and Cotal's leaves nothing running after a turn", alone?.ok === true && alone.sessionId === sessionId && alone.sessionFile === sessionFile && alone.background === "none", alone);
+    piTools = [...own, tool("deploy", "/other.js")];
+    const otherTool = await sleepCheck();
+    piTools = own;
+    piCommands = [{ name: "watch", source: "extension", sourceInfo: { path: "/other.js" } }];
+    const otherCommand = await sleepCheck();
+    check("another extension's tool or command leaves it unknown", otherTool?.background === "unknown" && otherCommand?.background === "unknown", { otherTool, otherCommand });
+    check("a Pi sleep check does not latch the gate", Boolean((runtime.mesh as unknown as { quiesced?: boolean }).quiesced) === false);
   }
 
   // 4. Idle quiesce on the live Pi seat -> reconnect -> unquiesce.

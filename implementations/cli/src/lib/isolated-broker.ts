@@ -22,8 +22,11 @@ import {
   CHANNEL_DEFAULTS_KEY,
   backupProfilePermissions,
   channelBucket,
+  epAuthBucket,
+  epgateKey,
   hardenPrivate,
   isReachable,
+  recordsKvStreamName,
   restoreProfilePermissions,
   writeSecretFile,
   type BackupPermissionScope,
@@ -222,6 +225,8 @@ export interface IsolatedBroker {
 export type IsolatedMaintenanceScope =
   | { profile: "backup"; scope: BackupPermissionScope }
   | { profile: "restore"; scope: RestorePermissionScope }
+  | { profile: "restore-gate-read" }
+  | { profile: "restore-gate-create"; endpoint: "manager" | "artifacts"; instanceId: string }
   | { profile: "registry-read" }
   | { profile: "infrastructure"; streams: readonly string[]; updateStreams?: readonly string[]; removeStreams?: readonly string[] };
 
@@ -284,6 +289,14 @@ export function infrastructureMaintenancePermissions(
 function loginPermissions(space: string, connId: string, operation: IsolatedMaintenanceScope): Record<string, unknown> {
   if (operation.profile === "backup") return backupProfilePermissions(space, connId, operation.scope);
   if (operation.profile === "restore") return restoreProfilePermissions(space, connId, operation.scope);
+  if (operation.profile === "restore-gate-read" || operation.profile === "restore-gate-create") {
+    const bucket = epAuthBucket(space);
+    // MSG.GET selects the key in its body, so the isolated login's reads are stream-scoped.
+    const pub = ["$JS.API.INFO", `$JS.API.STREAM.INFO.KV_${bucket}`, `$JS.API.STREAM.MSG.GET.KV_${bucket}`];
+    if (operation.profile === "restore-gate-read") pub.push(`$JS.API.STREAM.MSG.GET.${recordsKvStreamName(space)}`);
+    else pub.push(`$KV.${bucket}.${epgateKey(operation.endpoint, operation.instanceId)}`);
+    return { pub: { allow: pub }, sub: { allow: [`_INBOX_${connId}.>`] } };
+  }
   if (operation.profile === "registry-read") {
     const bucket = exactStreamName(channelBucket(space));
     return { pub: { allow: [`$JS.API.DIRECT.GET.KV_${bucket}.$KV.${bucket}.${CHANNEL_DEFAULTS_KEY}`] }, sub: { allow: [`_INBOX_${connId}.>`] } };

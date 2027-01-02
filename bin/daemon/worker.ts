@@ -2,15 +2,15 @@ import { join } from "node:path";
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { createDiskFullState } from "./disk-state.js";
-import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
+import { DAEMON_WORKER_PROTOCOLS, endsWithItsRequest, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
 import { retainAdmission, RetainStopBusy } from "./retain-admission.js";
-import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
+import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, HostingCheckResult, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
-import { connectCheck } from "./connect.js";
+import { connectCheck, hostingCheck } from "./connect.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { serviceIdentityRepairSpaces } from "./service-records.js";
 import { hasCheckableServiceRegistration } from "./register.js";
-import { CommandFailure, isCommandFailure, isConnectRefusal, isDiskFull, isMeshRegistryError, meshesDir, oneLine, shellPath, spaceSegment } from "@cotal-ai/workspace";
+import { CommandFailure, isCommandFailure, isConnectRefusal, isDiskFull, isMeshRegistryError, managerMachineId, meshesDir, oneLine, shellPath, spaceSegment } from "@cotal-ai/workspace";
 import { desktopSpaces } from "./desktop-state.js";
 import { withIdpSessionDir } from "@cotal-ai/auth";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
@@ -18,9 +18,9 @@ import { HostedWorkflowsActive } from "./manager-children.js";
 import { daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
-import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest } from "./service-request.js";
+import { registerHostAgain, serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest, startInTurn, takeBackSpace } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
-import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
+import { SwitchUnknown } from "./space-switch.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
@@ -31,6 +31,12 @@ import { createSignInAttempts, watchSignInDisconnect } from "./agent-app-sign-in
 import { isCancelled } from "./cancelled.js";
 import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
+import { readSignOutInventory, type AppSignOutAgents } from "./agent-app-sign-out.js";
+import type { AppAccountAnswer } from "./remote-agent-app-account-contract.js";
+import type { AppManagementAnswer } from "./remote-agent-app-contract.js";
+import { manageHostedAgentApp, serveHostedAppAccount, type HostedAppChanges } from "./remote-agent-app-host.js";
+import { endLeftSignIns, endOpenSignIns } from "./remote-agent-app-service.js";
+import { processBirth } from "./lifetime.js";
 import type { ManagerControl } from "./manager-unit.js";
 
 type SignInAttempts = ReturnType<typeof createSignInAttempts>;
@@ -54,6 +60,7 @@ function inferGenerationMeta(waiting: string, meta?: DaemonGenerationMeta): Daem
 type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
 export function managerResultError(op: string, error: unknown, log: (message: string) => void) {
   if (error instanceof ServiceDisconnectReviewRequired) return { code: "REVIEW_REQUIRED" as const, outcome: "refused" as const, message: error.message, review: error.review };
+  if (error instanceof SwitchUnknown) return { code: "OPERATION_UNKNOWN" as const, outcome: "unknown" as const, message: error.message };
   if (error instanceof ServiceDisconnectAccountChanged) return { code: "DISCONNECT_ACCOUNT_CHANGED" as const, outcome: "refused" as const, message: error.message };
   if (isDiskFull(error)) return diskFullRefusal(op);
   const clean = (value: string) => value.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 1000);
@@ -92,14 +99,16 @@ function managerUnavailable(op: string, cause: string) {
 const STARTING = {
   "agent-app-sign-in": "Starting the sign-in", "agent-app-update": "Starting the update",
   "agent-app-remove": "Starting the removal", "agent-app-setup": "Starting the setup",
+  "agent-app-sign-out": "Checking sign-out on this computer…",
 } as const;
 
-async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers, signIns }: WorkerRequestDependencies,
+async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, machineHome, managers, signIns }: WorkerRequestDependencies,
   { write, disconnect }: WorkerConnection): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
   // Every change has a name, so the app can stop it, and hear how it ended, while its request goes on.
   const attempt = req.op === "agent-apps" ? undefined : signIns.begin();
-  const stopWatching = attempt && req.op === "agent-app-sign-in" ? watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt)) : undefined;
+  const looks = req.op === "agent-app-sign-out" && "check" in req;
+  const stopWatching = attempt && endsWithItsRequest(req) ? watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt)) : undefined;
   const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
   try {
     if (req.appVersion !== opts.version) {
@@ -129,15 +138,20 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       } : undefined;
       return agentAppRequest(req, "service", progress, {
         paths: opts.paths, signal: attempt?.signal,
+        signOutAgents: agentsHere(machineHome, managers),
         runningAgents: async app => {
-          const inventory = await managers.agents(false);
-          return runningAgentCount(inventory, app);
+          const inventory = await readSignOutInventory({ home: machineHome, inventory: () => managers.agents(false) });
+          return inventory.rows ? runningAgentCount(inventory.rows, app) : undefined;
         },
       }, attempt, approve);
     };
-    const result = await (req.op === "agent-apps" ? run() : withAppChange(opts.paths, req.name, run, attempt?.signal));
+    const result = await (req.op === "agent-apps" || looks ? run() : withAppChange(opts.paths, req.name, run, attempt?.signal));
     await write({ ...base, ok: true, result });
   } catch (error) {
+    if (req.op === "agent-app-sign-out" && isCommandFailure(error) && error.native?.code === "SIGN_OUT_INCOMPLETE") {
+      await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: "SIGN_OUT_INCOMPLETE" } } });
+      return;
+    }
     if (error instanceof AppChangeRunning) {
       await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: APP_CHANGE_RUNNING } } });
       return;
@@ -151,7 +165,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       await write({ ...base, ok: false, error: { code: error.code, message: error.message } });
       return;
     }
-    if ((req.op === "agent-app-update" || req.op === "agent-app-remove") && isCommandFailure(error)) {
+    if ((req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-out") && isCommandFailure(error)) {
       await write({ ...base, ok: false, error: { code: error.native?.code === "SEATS_ACTIVE" ? "SEATS_ACTIVE" : error.code, message: error.message,
         ...(error.remedy === undefined ? {} : { remedy: error.remedy }),
         ...(error.outcome === "unknown" ? { outcome: "unknown" as const } : {}) } });
@@ -165,7 +179,9 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       await write({ ...base, ok: false, error: { code: error.code, message: error.message, ...(error.remedy === undefined ? {} : { remedy: error.remedy }) } });
       return;
     }
-    await write({ ...base, ok: false, error: { code: "OPERATION_FAILED", message: "The agent app operation could not finish." } });
+    // The maker's sign-out may have run before this, so only a look can say how it stands.
+    await write({ ...base, ok: false, error: req.op === "agent-app-sign-out" ? { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "Cotal couldn't confirm the sign-out. Choose Check again." }
+      : { code: "OPERATION_FAILED", message: "The agent app operation could not finish." } });
   } finally { stopWatching?.(); attempt?.settled(); }
 }
 
@@ -279,15 +295,19 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
     background?.(started.settled);
     counters.loginsStarted++;
     loginStarted(started.attempt);
+    managers.prepare(); // The person takes a while to approve, and the first space waits for less after it.
   };
 }
 
-function serviceRequests({ machineHome, services, diskFull, counters, notifyStatusWatchers, managers, reconciler, account, observeRequest }: WorkerRequestDependencies) {
+function serviceRequests({ machineHome, services, diskFull, counters, notifyStatusWatchers, managers, reconciler, account, status, observeRequest }: WorkerRequestDependencies) {
   const observeDiskFull = diskFull.observe;
   const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
-  return (req: ServiceRequest, write: WorkerConnection["write"], replyTask: WorkerConnection["replyTask"], managerResult: RunManagerResult): void => {
+  const staysRemoved = (space: string) => reconciler.view().some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && account.status().mode === "account")));
+  return (req: ServiceRequest, connection: WorkerConnection, managerResult: RunManagerResult): void => {
+    const { write, replyTask } = connection;
     if (req.op === "connect-check") {
-      replyTask(connectCheck(req.space, machineHome, undefined, undefined, observeDiskFull).catch((error: unknown): ConnectCheckResult => {
+      const check: Promise<ConnectCheckResult | HostingCheckResult> = req.hosting ? hostingCheck(req.space, machineHome) : connectCheck(req.space, machineHome, undefined, undefined, observeDiskFull);
+      replyTask(check.catch((error: unknown): ConnectCheckResult => {
           observeRequest(error, req.space);
           return { outcome: "refused", space: req.space, message: isDiskFull(error) ? diskFullRefusal(req.op).message : "the daemon could not complete the check" };
         })
@@ -297,10 +317,16 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
         }));
       return;
     }
+    // One kind of repair for each space: its service's own registration first, then its agent host's.
+    const refused = req.op === "register" && req.repair && !status().serviceIdentityRepair?.some(({ space }) => space === req.space) ? managers.status(req.space).refusedInstance : undefined;
+    if (refused !== undefined) {
+      managerResult(async () => staysRemoved(req.space) ? managers.status(req.space) : registerHostAgain(req, refused, () => !connection.disconnect?.closed(), serviceDeps));
+      return;
+    }
     if (req.op === "register" || req.op === "register-again") {
       const register = () => withIdpSessionDir(machineHome, () => {
         if (req.op === "register-again") return reconciler.askAgain(req.space);
-        if (req.repair && reconciler.view().some(row => row.space === req.space && (row.observed === "removed on this computer" || (!row.desired && account.status().mode === "account"))))
+        if (req.repair && staysRemoved(req.space))
           return Promise.resolve<RegisterResult>({ outcome: "refused", space: req.space, message: "This space stays disconnected from this computer." });
         return services.register(req.space, req.repair);
       });
@@ -347,6 +373,48 @@ async function readAppVersions(req: Extract<WorkerRequest, { op: "agent-app-vers
   return connection.write({ ...base, ok: true, result });
 }
 
+/** This computer in the record of app changes. One whose system has no id of its own goes without. */
+function thisComputer(): string {
+  try { return managerMachineId(); } catch { return ""; }
+}
+
+const agentsHere = (home: string, managers: WorkerRequestDependencies["managers"]): AppSignOutAgents =>
+  ({ home, inventory: () => managers.agents(false), stop: (space, lifecycleUid) => managers.stopAgent(space, lifecycleUid) });
+
+async function answerHostedAppRequest(req: Extract<WorkerRequest, { op: "agent-app-manage" | "agent-app-account" }>, { managers, opts, machineHome }: WorkerRequestDependencies,
+  { peerLifetime, background, write }: WorkerConnection): Promise<void> {
+  const { caller } = req, base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
+  const binding = { ...caller, computer: thisComputer() };
+  const log = opts.log ?? (() => {});
+  // The Manager checked its caller, and that the caller is the person it runs for. The service checks the Manager: the process that asks is
+  // the one that serves this space here now.
+  const serving = () => {
+    if (!peerLifetime || processBirth(peerLifetime.pid) !== peerLifetime.birth) return false;
+    const current = managers.status(binding.space);
+    return current.state === "answering" && current.instanceId === binding.instance && current.pid === peerLifetime.pid && managers.hasLiveChild(binding.space);
+  };
+  const host: HostedAppChanges = {
+    paths: opts.paths, agents: agentsHere(machineHome, managers), managers: managers.appSignOutManagers,
+    async current() {
+      if (!serving()) return false;
+      const owner = await opts.stopAllowed?.();
+      return (owner === true || typeof owner === "object" && owner.state === "owned") && serving();
+    },
+    background: task => { background?.(task); },
+    async withStartsHeld(run) {
+      const holder = JSON.stringify(["peer", process.getuid?.() ?? 0, process.pid, processBirth(process.pid), `agent-app-${req.request.operationId}`]);
+      try { await managers.holdServiceAdmission(holder); } catch { return undefined; }
+      try { return await run(); }
+      finally { await managers.abortGenerationRestart(holder).catch((error: unknown) => log(`daemon: a Manager has not confirmed that it may start agents again after an agent app was changed: ${String(error)}`)); }
+    },
+  };
+  const answer: Promise<AppManagementAnswer | AppAccountAnswer> = req.op === "agent-app-manage" ? manageHostedAgentApp(host, binding, req.request) : serveHostedAppAccount(host, binding, req.request);
+  await answer.then(result => write({ ...base, ok: true, result }), (error: unknown) => {
+    log(`daemon: an agent app request from Cotal Cloud got no answer: ${String(error)}`);
+    return write({ ...base, ok: false, error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "The agent app request could not be answered." } });
+  });
+}
+
 function workerRequests(deps: WorkerRequestDependencies) {
   const { opts, machineHome, diskFull, counters, notifyStatusWatchers, managers, reconciler, account, status, snapshotStatus, observeRequest, resumed, signIns } = deps;
   const log = opts.log ?? (() => {});
@@ -360,6 +428,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
       return write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code, message } });
     };
     if (req.op === "agent-app-versions") { replyTask(readAppVersions(req, deps, connection)); return; }
+    if (req.op === "agent-app-manage" || req.op === "agent-app-account") { replyTask(answerHostedAppRequest(req, deps, connection)); return; }
     if (req.op === "agent-app-sign-in-cancel") { replyTask(cancelAgentAppSignIn(req, opts, write, signIns)); return; }
     if ("appVersion" in req) { replyTask(answerAgentApp(req, deps, connection)); return; }
     const managerResult = (run: () => ManagerResult | undefined | Promise<ManagerResult | undefined>) => {
@@ -374,18 +443,15 @@ function workerRequests(deps: WorkerRequestDependencies) {
       }));
     };
     if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
-      managerResult(() => req.op === "manager-start" ? reconciler.serial(async () => {
+      const admitted = async (start: () => HostedManager | Promise<HostedManager>) => {
         // The owner decides remote admission. An in-process request has no permit
         // exchange, so check its socket as it reaches the same queue boundary.
-        const admitted = connection.admitManagerStart ? await connection.admitManagerStart() : !connection.disconnect?.closed();
-        if (!admitted) {
-          counters.requestsRefused++;
-          return;
-        }
-        clearCompletedLocalWithdrawal(machineHome, req.space);
-        return managers.start(req.space);
-      }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
-        : req.afterRemoval ? reconciler.settled().then(() => managers.status(req.space)) : managers.refresh(req.space));
+        if (connection.admitManagerStart ? await connection.admitManagerStart() : !connection.disconnect?.closed()) return start();
+        counters.requestsRefused++;
+        return undefined;
+      };
+      managerResult(() => req.op === "manager-start" ? startInTurn(req, admitted, { home: machineHome, managers, reconciler }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
+        : req.afterRemoval ? reconciler.serial(async () => managers.status(req.space)) : managers.refresh(req.space));
       return;
     }
     if (req.op === "managers-stop" || req.op === "connectors-repair") {
@@ -454,11 +520,13 @@ function workerRequests(deps: WorkerRequestDependencies) {
     }
     if (req.op === "space-intent" || req.op === "agent-stop" || req.op === "agent-terminal") {
       managerResult(() => req.op === "agent-terminal" ? managers.terminalAgent(req.space, req.lifecycleUid)
-        : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid) : account.intent(req.space, req.enabled)).then(() => status()));
+        : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid)
+          : req.undoes !== undefined ? takeBackSpace(req.space, req.undoes, { home: machineHome, managers, reconciler })
+            : account.intent(req.space, req.enabled, req.enabled ? req.id : undefined)).then(() => status()));
       return;
     }
     if (req.op === "connect-check" || req.op === "register" || req.op === "register-again" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-disconnect-review" || req.op === "service-status") {
-      handleService(req, write, replyTask, managerResult);
+      handleService(req, connection, managerResult);
       return;
     }
     handleIdentity(req, connection, refuse);
@@ -499,7 +567,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     managers: managers.all(), account: account.status(),
   }), logoutCleanupProgress: true, ...serviceReconnectStatus(services), serviceIdentityRepair: serviceIdentityRepairSpaces(machineHome).filter(row => hasCheckableServiceRegistration(row.space, machineHome)).map(row => ({ ...row,
     ...(services.status(row.space).registrationRepairUnconfirmed ? { unconfirmed: true as const } : {}),
-  })), ...(opts.runtimeNotice ? { runtimeNotice: opts.runtimeNotice } : opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
+  })), ...(opts.runtimeNotice ? { runtimeNotice: opts.runtimeNotice } : opts.independentManagerUnits ? { hostedHandoff: true as const } : {}), ...(opts.serviceNodeNotice ? { serviceNodeNotice: opts.serviceNodeNotice() } : {}) });
   const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {
     const [agents] = await Promise.all([managers.agents(cachedAgents), cachedAgents ? undefined : managers.refreshConnectors()]);
     const result = { ...status(), agents };
@@ -516,6 +584,8 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   let resumed: Promise<void>;
   function start(isClosed: () => boolean, resumeServices: (progress?: (completed: number, total: number) => void) => Promise<void>): void {
     attached ??= managers.attachUnits();
+    // Also where nobody asks for it from Cotal Cloud again.
+    endLeftSignIns(opts.paths.state).catch((error: unknown) => log(`daemon: an agent app's sign-in from before this start could not be looked for: ${String(error)}`));
     resumed = attached.then(() => account.start()).then(() => reconciler.serial(async () => {
       if (isClosed()) return;
       await Promise.all([
@@ -528,9 +598,9 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     }));
   }
 
-  async function close(retainManagers: () => boolean, _committedHandover?: boolean): Promise<void> {
-    await attached;
-    const managersClosed = managers.close(retainManagers);
+  async function close(retainManagers: () => boolean, _committedHandover?: boolean, requested?: boolean): Promise<void> {
+    await Promise.all([attached, endOpenSignIns()]);
+    const managersClosed = managers.close(retainManagers, requested);
     // The owner cancels service work before awaiting the account, then login's stock fence settles.
     await account.close();
     await login.close();

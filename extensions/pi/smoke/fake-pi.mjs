@@ -14,6 +14,11 @@ if (process.argv.includes("--version")) {
   process.stdout.write(`${process.env.FAKE_PI_VERSION ?? "1.5.2"}\n`);
   process.exit(0);
 }
+if (process.env.FAKE_PI_HOST && process.argv.includes("--extension")) {
+  const { startFakePi } = await import(process.env.FAKE_PI_HOST);
+  await startFakePi();
+  setInterval(() => {}, 1_000);
+}
 const mode = process.env.FAKE_PI_MODE;
 if (mode === "exit") process.exit(3);
 if (process.env.FAKE_PI_STUBBORN === "1") {

@@ -35,6 +35,7 @@ import { instanceProjection, observeServiceProcess, serviceInstances, serviceIns
 import { abandonableSignalStop, assertNoServiceUnitAttempts, prepareKernelServiceStop, prepareNativeServiceStop, readinessAddressSurvivors, resumableSignalStop, retainedStopRequest, settleExitedInstance, PROCESS_STOP_GRACE_MS, stopProcessService } from "../lib/service-process.js";
 import { abandonLaunchRemedy, abandonNotice, abandonRemedy, abandonRetainedStackStop, abandonUnresolvedStackLaunch, acquireStackOperationLock, interruptedUpLeftManagerOut, newStackOperation, localRecords, previewStackSettlement, processGone, readStackJournal, recordedProcessesUnder, recordedProcessLine, refuseControllerCut, refuseUnretainedStackStop, removeStaleLocalRecords, RESUME_REMEDY, runningStackRoles, settleRetainedStackStops, STACK_ADAPTER, STACK_DEFINITION, STACK_ROLES, settleStackOperation, stackJournalPath, stackMaintenanceFence, stackNeverStarted, stackOperationUnsettled, stackRootGone, stackScopeRefusals, stackSettlementNotice, stackStartedWithoutManager, staleRecordWarning, withSettledMembers, writeStackJournal, type LocalRecord, type StackJournal, type StackJournalSnapshot, type StackMember, type StackRole, type StackSettlement } from "../lib/stack-journal.js";
 import { readStackRuns } from "../lib/stack-runs.js";
+import { recordFreshTeamStop } from "../lib/team-fresh.js";
 import { refuseLiveUnrecordedDaemons } from "./down-live-lease.js";
 import { localProcessSurface } from "../ext-loader.js";
 import { lostRecordsStackDown, stackRecordsLost } from "./stack-lost-records.js";
@@ -194,6 +195,13 @@ async function managerImpact(journal: StackJournal, members: readonly Member[], 
     if (broker || !isCommandFailure(error)) throw caught;
     throw new CommandFailure("refused", error.code, "the stack's broker is not running, so the live manager's agent impact cannot be read; no member was stopped", { target: { root: journal.root, space: journal.space, manager: manager.instance.name }, native: { code: error.code, outcome: error.outcome, detail: error.message }, remedy: `from this stack's project folder, run ${scopedStackCommand(`${displayCmd()} up`, journal.space, values)} to restart the broker from its recorded inputs while the manager keeps running, then run ${scopedStackCommand(sameDown(values), journal.space, values)}` });
   }
+}
+
+/** Record for the next boot of a booted team that this stop left none of its agents. A manager that released an agent,
+ *  was killed or was already gone may have left one. */
+function recordEndedAgents(journal: StackJournal, plan: ServiceAdapterStopPlan | undefined, killed: boolean): void {
+  if (killed || !plan?.subjects.every((row) => row.action === "stop") || journal.members.find((row) => row.role === "manager")?.state !== "stopped") return;
+  try { recordFreshTeamStop(journal.root, journal.space, journal.operation.id); } catch { /* The next team boot then asks for a stop that ends the agents. */ }
 }
 
 /** A stop queued during startup waits for native launch work and cleanup, not other stop blockers. */
@@ -758,7 +766,7 @@ async function applyStackStop(root: string, values: ParsedArgs["values"], presen
   }
   // A foreground holder that was killed leaves its record, and a stopped stack has no holder. A
   // stopped stack's auth member starts with no relaunch history.
-  if (!failure) { releaseDeadForegroundHold(root); removeAuthRelaunchRecord(root, journal.space); }
+  if (!failure) { releaseDeadForegroundHold(root); removeAuthRelaunchRecord(root, journal.space); recordEndedAgents(journal, manager?.native, killed.some((row) => row.role === "manager")); }
   settle(failure ? (failure.outcome === "unknown" ? "unknown" : failure.outcome === "partial" ? "partial" : failure.outcome === "failed" ? "failed" : "refused") : "completed");
   const warnings: OutputWarning[] = [
     ...storeWarnings,

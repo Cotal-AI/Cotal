@@ -16,7 +16,7 @@
  */
 import { execFile as execFileProc, spawn as spawnProc, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as connectSocket, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -37,7 +37,7 @@ const {
   mintGeneration, mintAcceptedToken, withIssuerSession, readRunAdmission, EP_UNBOUND_CALLER_AUTHORITY,
   issuedPermitsSubject, issuedPermitsPattern, chatSubject, registry, eventChannel, LEASE_TTL_MS,
   instanceOnlyManagerCapabilities, runCallerCapabilities, createRunAdmission, admissionBucket,
-  activateRun, createRunSpec, recordRunProgram, readRunRecord, startTimerWriter, writeRunStatus,
+  activateRun, wfjSubject, createRunSpec, recordRunProgram, readRunRecord, recordsBucket, startTimerWriter, writeRunStatus,
 } = await import("../../packages/core/dist/index.js");
 const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 type EpCallerT = import("@cotal-ai/core").EpCaller;
@@ -49,11 +49,13 @@ type RunJournalRowT = import("@cotal-ai/core").RunJournalRow;
 type ConnectorT = import("@cotal-ai/core").Connector;
 type LaunchOptsT = import("@cotal-ai/core").LaunchOpts;
 type LaunchSpecT = import("@cotal-ai/core").LaunchSpec;
-const { authDir, saveSpaceAuth, recordMesh, removeMesh, userAuthStateDir } = await import("@cotal-ai/workspace");
+const { authDir, saveSpaceAuth, recordMesh, removeMesh, spaceSegment, userAuthStateDir } = await import("@cotal-ai/workspace");
 const { agentLifecycleSecretFilePaths } = await import("@cotal-ai/workspace");
 const { Manager, RunHosting } = await import("../../implementations/manager/dist/index.js");
 // Importing the runtime is what registers the `cotal-lang` run host the manager resolves.
-const { runWorkflow } = await import("../../implementations/runtime/dist/index.js");
+const { runWorkflow, RunJournalStore } = await import("../../implementations/runtime/dist/index.js");
+// Importing auth registers the provider the Manager on the user-marked workspace needs to start.
+await import("@cotal-ai/auth");
 const { MeshAgent } = await import("@cotal-ai/connector-core");
 const { bootBroker } = await import("../../implementations/manager/smoke/_boot-broker.js");
 // The delivery daemon: the liveness oracle a manager restart on an auth mesh verify-evicts through
@@ -684,6 +686,8 @@ try {
     c("run-resume of a run that was never started is not-found", missing.ok === false && missing.error?.code === "not-found", missing.error);
   }
 
+  /** The instance id of the manager in `wsA`, which a restart keeps. */
+  const instanceA = (mgr as unknown as { managerInstanceId: string }).managerInstanceId;
   console.log("A5. a manager restart takes a parked run back from its journal");
   let callB: (command: string, args?: Record<string, unknown>) => Promise<ReplyT> = call;
   const statusB = async (id2: string): Promise<RunStatusViewT | undefined> => {
@@ -806,11 +810,13 @@ try {
     let heldScan: (() => void) | undefined;
     let batches = 0;
     let pointReads = 0;
+    let refusals: Map<string, number> | undefined;
     const port = Number(new URL(brokerA.servers).port);
     const relay = createServer((client) => {
       const upstream = connectSocket(port, "127.0.0.1");
       let tail = "";
       let jwt: string | undefined;
+      let refused = false;
       for (const s of [client, upstream]) {
         sockets.add(s);
         s.on("error", () => s.destroy());
@@ -821,6 +827,15 @@ try {
         const data = tail + bytes.toString("latin1");
         jwt ??= /(?:^|\r\n)CONNECT [^\r\n]*"jwt":"([^"]+)"/.exec(data)?.[1];
         tail = data.slice(jwt ? -512 : -16_384);
+        if (refused) return;
+        if (refusals !== undefined) {
+          if (jwt === undefined) return;
+          refused = true;
+          refusals.set(jwt, (refusals.get(jwt) ?? 0) + 1);
+          upstream.unpipe(client);
+          client.end("-ERR 'Authorization Violation'\r\n");
+          return;
+        }
         if (droppedJwt !== undefined && jwt === droppedJwt) {
           // The client can redial despite its zero-attempt setting. Refuse that same connection
           // promptly so its in-flight scan rejects as closed rather than waiting for a timeout.
@@ -855,7 +870,7 @@ try {
       const address = relay.address();
       if (!address || typeof address === "string") throw new Error("relay has no TCP address");
       const successor = hosting = new RunHosting({
-        space: spaceA, servers: `nats://127.0.0.1:${address.port}`, endpoint: "manager", instanceId: mintLifecycleUid(),
+        space: spaceA, servers: `nats://127.0.0.1:${address.port}`, endpoint: "manager", instanceId: instanceA, liveManagers: async () => [],
         holder: { id: principalKey(DEV_OWNER, newIdentity().id).key, lifecycleUid: mintLifecycleUid() }, auth, log: (line) => void logs.push(line),
       });
       await successor.revoke(revokedId, "operator", "withdrawn before takeover");
@@ -875,9 +890,17 @@ try {
         && revoked.journal.filter((r) => r.kind === "activation").length === 1, { status: revoked.status, logs });
       // Clean up the inherited run after the assertions, even on the pre-fix build.
       if (!recovered) await successor.resume({ runId });
+      // The run's two connections stand for as long as it does, and a broker can refuse a valid sign-in
+      // while it comes up. Two refusals in a row are where the client gives a connection up.
+      refusals = new Map();
+      const seen = refusals;
+      for (const socket of sockets) socket.destroy();
+      const refused = await until(async () => [...seen.values()].filter((n) => n >= 2).length >= 2 || undefined, 20_000);
+      refusals = undefined;
       await successor.answer({ runId, stepKey: "/checkpoint:approve#0", value: "go" }, "operator");
-      if (!await until(async () => stateOf(await successor.status({ runId })) === "completed" || undefined, 10_000))
-        throw new Error("the recovered run did not complete");
+      const ended = await until(async () => { const v = await successor.status({ runId }); return stateOf(v) === "completed" ? v : undefined; }, 15_000);
+      c("a run goes on in the same attempt after both of its connections were refused twice in a row", refused === true && ended !== undefined && ended.status?.epoch === recovered?.status?.epoch,
+        { refused: [...seen.values()], status: (await successor.status({ runId })).status, logs });
     } finally {
       await hosting?.stop();
       for (const socket of sockets) socket.destroy();
@@ -907,7 +930,7 @@ try {
     // nowhere else.
     const hostLog: string[] = [];
     const hosting = new RunHosting({
-      space: spaceA, servers: brokerA.servers, endpoint: "manager", instanceId: mintLifecycleUid(),
+      space: spaceA, servers: brokerA.servers, endpoint: "manager", instanceId: instanceA, liveManagers: async () => [],
       holder: { id: principalKey(DEV_OWNER, newIdentity().id).key, lifecycleUid: mintLifecycleUid() }, auth, log: (line: string) => void hostLog.push(line),
     });
     const code = (e: unknown) => (e as { code?: string })?.code;
@@ -1140,16 +1163,273 @@ try {
   c("RUN_LAUNCH_DEADLINE_MS > RUN_ACTIVATION_WAIT_MS, so the manager's own \"still launching\" refusal is what a slow activation reads as",
     RUN_LAUNCH_DEADLINE_MS > RUN_ACTIVATION_WAIT_MS, { RUN_LAUNCH_DEADLINE_MS, RUN_ACTIVATION_WAIT_MS });
 
+  console.log("A8a. a restart takes back the whole runs beside three whose journals cannot be read");
+  {
+    const current = await resolveService(nc, spaceA, "manager", caller, { deadlineMs: 10_000 });
+    callB = async (command, args) => (await invokeCommand(nc!, spaceA, current, command, args, { deadlineMs: 30_000, currentEpoch: async () => current.responder.epoch })).reply;
+    await waitForRunGate(callB);
+    const ids: string[] = [];
+    for (const file of ["whole-1.cotal.js", "torn.cotal.js", "newer.cotal.js", "cut.cotal.js", "whole-2.cotal.js"]) {
+      const r = await callB("run-start", { source: CHECKPOINT, file });
+      const runId = (r.data as { runId?: string } | undefined)?.runId ?? "";
+      if (!await until(async () => pending(await statusB(runId), "Ship it?"), 15_000)) throw new Error(`${file} did not park: ${JSON.stringify(r)}`);
+      ids.push(runId);
+    }
+    await mgrB.stop({ withAgents: true });
+    mgrB = undefined;
+    /** Append to a run's journal as its driver, at the given place where there is one. */
+    const append = async (runId: string, body: string, after?: number): Promise<number> => {
+      const driver = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-driver", { runDriver: { endpoint: "manager", runId, takeoverId: newTakeoverId(), instanceId: mintLifecycleUid(), epoch: 1 } }), tls: false }) });
+      try { return (await jetstream(driver).publish(wfjSubject(spaceA, runId), body, after === undefined ? {} : { expect: { lastSubjectSequence: after } })).seq; }
+      finally { await driver.close(); }
+    };
+    const step = (runId: string, extra: object) => JSON.stringify({ kind: "step", run: runId, at: Date.now(), entry: {}, ...extra });
+    // The next record of the first run is numbered past the ones it would follow, as after a loss. The one of
+    // the second is in a later format. The one of the third is cut off.
+    const damaged = [
+      { runId: ids[1]!, body: step(ids[1]!, { v: 1, n: 9 }), why: /journal entry 9 where entry \d was expected/ },
+      { runId: ids[2]!, body: step(ids[2]!, { v: 2, n: 2 }), why: /has version 2, expected 1/ },
+      { runId: ids[3]!, body: step(ids[3]!, { v: 1, n: 2 }).slice(0, -5), why: /at stream sequence \d+ is not JSON/ },
+    ];
+    const heads: number[] = [];
+    for (const { runId, body } of damaged) heads.push(await append(runId, body));
+    const reader = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", takeoverId: newTakeoverId() } }), tls: false }) });
+    const lines: string[] = [];
+    const real = { log: console.log, error: console.error };
+    for (const k of ["log", "error"] as const) console[k] = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); real[k](...a); };
+    try {
+      const kv = await openRecordsBucket(reader, spaceA);
+      const recorded = async () => (await Promise.all(ids.map(async (runId) => (await readRunRecord(kv, "manager", runId))?.status?.value))).map((s) => `${s?.state} ${s?.epoch}`).join(", ");
+      for (const epoch of [2, 3]) {
+        lines.length = 0;
+        mgrB = new Manager({ space: spaceA, servers: brokerA.servers, runtime: "pty", workspaceRoot: wsA });
+        await mgrB.start();
+        const want = `running ${epoch}, running 1, running 1, running 1, running ${epoch}`;
+        await until(async () => await recorded() === want || undefined, 10_000);
+        // Past the first retry, which a failed scan would start after a second.
+        await wait(1_500);
+        c(`restart ${epoch - 1} takes back both whole runs and leaves the other three parked`, await recorded() === want, await recorded());
+        const named = (runId: string, why: RegExp) => lines.filter((l) => l.includes(`run ${runId} stays parked, its journal cannot be read: `) && why.test(l)).length;
+        c(`restart ${epoch - 1} names each of the three once with its reason, and the scan does not fail`,
+          damaged.every(({ runId, why }) => named(runId, why) === 1)
+            && !lines.some((l) => l.includes("boot reconcile failed")) && lines.some((l) => l.includes("took back 2 run(s)")), lines);
+        if (epoch === 2) { await mgrB.stop({ withAgents: true }); mgrB = undefined; }
+      }
+      const successor = await resolveService(nc, spaceA, "manager", caller, { deadlineMs: 10_000 });
+      callB = async (command, args) => (await invokeCommand(nc!, spaceA, successor, command, args, { deadlineMs: 30_000, currentEpoch: async () => successor.responder.epoch,
+        ...(command === "run-answer" ? { target: { mode: "self" as const } } : {}) })).reply;
+      for (const runId of [ids[0]!, ids[4]!]) await callB("run-answer", { runId, stepKey: "/checkpoint:approve#0", value: "go" });
+      const done = "completed 3, running 1, running 1, running 1, completed 3";
+      await until(async () => await recorded() === done || undefined, 15_000);
+      c("both whole runs take an answer after the second restart and complete", await recorded() === done, await recorded());
+      // The broker takes an append only at the end of the run's journal, so each still ends with its damaged record.
+      const ends = await Promise.all(damaged.map(({ runId }, i) => append(runId, "{}", heads[i]!).then(() => true, (e: Error) => e.message)));
+      c("neither restart wrote to a damaged journal", ends.every((end) => end === true), ends);
+    } finally {
+      Object.assign(console, real);
+      await reader.close();
+    }
+  }
+
+  console.log("A8b. a manager that starts leaves the runs of a live one alone, and takes over those of one that is gone");
+  {
+    const started = await callB("run-start", { source: CHECKPOINT, file: "beside.cotal.js" });
+    const runId = (started.data as { runId?: string } | undefined)?.runId ?? "";
+    if (!await until(async () => pending(await statusB(runId), "Ship it?"), 15_000)) throw new Error(`beside.cotal.js did not park: ${JSON.stringify(started)}`);
+    const reader = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", takeoverId: newTakeoverId() } }), tls: false }) });
+    const lines: string[] = [];
+    const real = { log: console.log, error: console.error };
+    const hosts: InstanceType<typeof RunHosting>[] = [];
+    let beside: InstanceType<typeof Manager> | undefined;
+    try {
+      const kv = await openRecordsBucket(reader, spaceA);
+      const recorded = async () => (await readRunRecord(kv, "manager", runId))?.status?.value;
+      const before = await recorded();
+      const wsQ = mkdtempSync(join(tmpdir(), "cotal-runhost-wsQ-"));
+      scratch.push(wsQ);
+      mkdirSync(join(wsQ, ".cotal", "agents"), { recursive: true });
+      saveSpaceAuth(authDir(wsQ), auth);
+      for (const k of ["log", "error"] as const) console[k] = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); real[k](...a); };
+      beside = new Manager({ space: spaceA, servers: brokerA.servers, runtime: "pty", workspaceRoot: wsQ });
+      await beside.start();
+      const scanned = await until(async () => lines.find((l) => /workflow-run boot reconcile: (left|took back) /.test(l)), 15_000);
+      await wait(1_500);
+      const after = await recorded();
+      c("a second manager that starts leaves the run with the live manager that drives it",
+        before?.state === "running" && after?.state === "running" && after.epoch === before.epoch && after.holder === before.holder, { before, after });
+      c("and its log says that it left the run", /left \d+ run\(s\) recorded running to the managers that have them/.test(scanned ?? ""), scanned);
+      await beside.stop({ withAgents: true });
+      beside = undefined;
+      const answered = await callB("run-answer", { runId, stepKey: "/checkpoint:approve#0", value: "go" });
+      await until(async () => (await recorded())?.state === "completed" || undefined, 15_000);
+      const done = await recorded();
+      c("the run then takes its answer and completes where it was started", answered.ok && done?.state === "completed" && done.epoch === before?.epoch, { answered, done });
+
+      const second = await callB("run-start", { source: CHECKPOINT, file: "orphan.cotal.js" });
+      const orphanId = (second.data as { runId?: string } | undefined)?.runId ?? "";
+      if (!await until(async () => pending(await statusB(orphanId), "Ship it?"), 15_000)) throw new Error(`orphan.cotal.js did not park: ${JSON.stringify(second)}`);
+      const orphan = async () => (await readRunRecord(kv, "manager", orphanId))?.status?.value;
+      await mgrB!.stop({ withAgents: true });
+      mgrB = undefined;
+      const left = await orphan();
+      const holderA = left?.holder.slice(0, left.holder.lastIndexOf(".")) ?? "";
+      const row = (instanceId: string, holder: string) => ({ instanceId, holder, runtime: "pty", root: "/elsewhere", pid: 1, since: Date.now() });
+      const hostFor = (live: ReturnType<typeof row>[], instanceId = mintLifecycleUid()) => {
+        const id = principalKey(DEV_OWNER, newIdentity().id).key;
+        const host = new RunHosting({
+          space: spaceA, servers: brokerA.servers, endpoint: "manager", instanceId, liveManagers: async () => live, orphanWaitMs: 1_500,
+          holder: { id, lifecycleUid: mintLifecycleUid() }, auth, log: (line: string) => void lines.push(line),
+        });
+        hosts.push(host);
+        return { host, live: row(instanceId, id) };
+      };
+      const takenBy = async (host: InstanceType<typeof RunHosting>, epoch: number) =>
+        await until(async () => { const v = await host.status({ runId: orphanId }); return v.status?.epoch === epoch ? v : undefined; }, 15_000);
+      const first = left?.epoch ?? 0;
+      // The live manager that drives the run started it, or took it over.
+      for (const live of [[row(instanceA, holderA)], [row(mintLifecycleUid(), holderA)]]) await hostFor(live).host.reconcile();
+      await wait(4_000);
+      c("a run stays with the live manager that drives it", (await orphan())?.epoch === first && hosts.every((h) => h.liveCount === 0), { left, now: await orphan() });
+
+      // The starter is gone and another manager takes the run. The starter comes back and leaves it there. Then the other one restarts.
+      const instanceB = mintLifecycleUid();
+      const heir = hostFor([], instanceB);
+      await heir.host.reconcile();
+      c("a run that no live manager drives is not taken at once", heir.host.liveCount === 0 && (await orphan())?.epoch === first, { left, now: await orphan() });
+      const taken = await takenBy(heir.host, first + 1);
+      c("and is taken over after the wait, with its question still open", taken !== undefined && pending(taken, "Ship it?") !== undefined, { left, now: await orphan() });
+      const starter = hostFor([heir.live], instanceA);
+      await starter.host.reconcile();
+      await wait(4_000);
+      const kept = await orphan();
+      await heir.host.stop();
+      const restarted = hostFor([starter.live], instanceB);
+      await restarted.host.reconcile();
+      const back = await takenBy(restarted.host, first + 2);
+      c("a manager that restarts gets back a run it took over, also when the one that started it is live without it",
+        kept?.epoch === first + 1 && starter.host.liveCount === 0 && back !== undefined && pending(back, "Ship it?") !== undefined, { kept, now: await orphan() });
+    } finally {
+      Object.assign(console, real);
+      await beside?.stop({ withAgents: true });
+      for (const host of hosts) await host.stop();
+      await reader.close();
+    }
+    mgrB = new Manager({ space: spaceA, servers: brokerA.servers, runtime: "pty", workspaceRoot: wsA });
+    await mgrB.start();
+    const again = await resolveService(nc, spaceA, "manager", caller, { deadlineMs: 10_000 });
+    callB = async (command, args) => (await invokeCommand(nc!, spaceA, again, command, args, { deadlineMs: 30_000, currentEpoch: async () => again.responder.epoch,
+      ...(command === "run-answer" ? { target: { mode: "self" as const } } : {}) })).reply;
+    await waitForRunGate(callB);
+  }
+
+  console.log("A8c. a restart keeps a run's own default timeout, and a damaged record parks only its own run");
+  {
+    const start = async (source: string, file: string, asks: string, extra: Record<string, unknown> = {}): Promise<string> => {
+      const r = await callB("run-start", { source, file, ...extra });
+      const runId = (r.data as { runId?: string } | undefined)?.runId ?? "";
+      if (!await until(async () => pending(await statusB(runId), asks), 15_000)) throw new Error(`${file} did not park: ${JSON.stringify(r)}`);
+      return runId;
+    };
+    const lines: string[] = [];
+    const real = { log: console.log, error: console.error };
+    /** Stop the manager, do something to the records it left, and start it again in the same folder. */
+    const restart = async (meanwhile: () => Promise<void> = async () => {}): Promise<void> => {
+      await mgrB?.stop({ withAgents: true });
+      await meanwhile();
+      lines.length = 0;
+      mgrB = new Manager({ space: spaceA, servers: brokerA.servers, runtime: "pty", workspaceRoot: wsA });
+      await mgrB.start();
+      const next = await resolveService(nc!, spaceA, "manager", caller, { deadlineMs: 10_000 });
+      callB = async (command, args) => (await invokeCommand(nc!, spaceA, next, command, args, { deadlineMs: 30_000, currentEpoch: async () => next.responder.epoch,
+        ...(command === "run-answer" ? { target: { mode: "self" as const } } : {}) })).reply;
+      await waitForRunGate(callB);
+    };
+    const takenBack = async (runId: string, epoch: number) => {
+      const v = await until(async () => { const now = await statusB(runId); return now?.status?.epoch === epoch ? now : undefined; }, 10_000);
+      return v ?? await statusB(runId);
+    };
+    for (const k of ["log", "error"] as const) console[k] = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); real[k](...a); };
+    const reader = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", takeoverId: newTakeoverId() } }), tls: false }) });
+    try {
+      const TIMED = 'await checkpoint("first", "First?", { timeout: "10m" });\nawait checkpoint("second", "Second?");\nawait checkpoint("third", "Third?");\n';
+      const timed = await start(TIMED, "timed.cotal.js", "First?", { timeout: "20m" });
+      const windowOf = async (asks: string) => {
+        const row = await until(async () => pending(await statusB(timed), asks), 15_000);
+        return row?.deadlineAt === undefined ? undefined : Math.round((row.deadlineAt - row.startedAt) / 60_000);
+      };
+      await restart();
+      await takenBack(timed, 2);
+      await callB("run-answer", { runId: timed, stepKey: "/checkpoint:first#0", value: "go" });
+      const second = await windowOf("Second?");
+      await restart();
+      await takenBack(timed, 3);
+      await callB("run-answer", { runId: timed, stepKey: "/checkpoint:second#0", value: "go" });
+      c("a question first asked after a restart keeps the default timeout the run was started with, and after a second restart too",
+        second === 20 && await windowOf("Third?") === 20, { second, third: await windowOf("Third?") });
+      const kept = join(wsA, ".cotal", spaceSegment(spaceA), "run-timeouts", timed);
+      const during = existsSync(kept);
+      await callB("run-answer", { runId: timed, stepKey: "/checkpoint:third#0", value: "go" });
+      const ended = await until(async () => { const v = await statusB(timed); return stateOf(v) === "completed" ? v : undefined; }, 15_000);
+      c("and nothing of it is left once the run has ended", during && ended !== undefined && !existsSync(kept), { during, after: existsSync(kept), state: ended?.status?.state });
+
+      const whole = await start(CHECKPOINT, "whole.cotal.js", "Ship it?");
+      const program = await start(CHECKPOINT, "newer-program.cotal.js", "Ship it?");
+      const status = await start(CHECKPOINT, "torn-status.cotal.js", "Ship it?");
+      const kv = await openRecordsBucket(reader, spaceA);
+      const key = { program: `program.manager.${program}`, status: `run.manager.${status}.status` };
+      /** Write one record of a run as its driver. */
+      const write = async (runId: string, at: string, body: string): Promise<void> => {
+        const driver = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "run-driver", { runDriver: { endpoint: "manager", runId, takeoverId: newTakeoverId(), instanceId: mintLifecycleUid(), epoch: 9 } }), tls: false }) });
+        try { await jetstream(driver).publish(`$KV.${recordsBucket(spaceA)}.${at}`, body); }
+        finally { await driver.close(); }
+      };
+      const good = { program: "", status: "" };
+      // One program carries a field this release does not know, and one status is cut off.
+      await restart(async () => {
+        good.program = (await kv.get(key.program))!.string();
+        good.status = (await kv.get(key.status))!.string();
+        await write(program, key.program, JSON.stringify({ ...JSON.parse(good.program) as object, later: true }));
+        await write(status, key.status, good.status.slice(0, -5));
+      });
+      const back = await takenBack(whole, 2);
+      // Past the first retry, which a failed scan would start after a second.
+      await wait(1_500);
+      c("a restart takes back the whole run beside two whose records cannot be read", back?.status?.epoch === 2 && pending(back, "Ship it?") !== undefined, back?.status);
+      const named = (runId: string, why: RegExp) => lines.filter((l) => l.includes(`run ${runId} stays parked, its record cannot be read: `) && why.test(l)).length;
+      c("names each of the two once with its reason, and the scan does not fail",
+        named(program, /carries the unknown field "later"/) === 1 && named(status, /does not decode as JSON/) === 1 && !lines.some((l) => l.includes("boot reconcile failed")), lines);
+      await write(program, key.program, good.program);
+      await write(status, key.status, good.status);
+      await restart();
+      const both = [await takenBack(program, 2), await takenBack(status, 2)];
+      c("and both are taken back by the next start once their records can be read", both.every((v) => v?.status?.epoch === 2 && pending(v, "Ship it?") !== undefined), both.map((v) => v?.status));
+      for (const runId of [whole, program, status]) await callB("run-answer", { runId, stepKey: "/checkpoint:approve#0", value: "go" });
+      const finished = await until(async () => (await Promise.all([whole, program, status].map(async (runId) => stateOf(await statusB(runId))))).every((state) => state === "completed") || undefined, 15_000);
+      c("all three then take their answer and complete", finished === true);
+    } finally {
+      Object.assign(console, real);
+      await reader.close();
+    }
+  }
+
   console.log("A9. the same manager resumes a hosted run after a broker outage");
   {
     const file = join(wsA, "outage.cotal.js");
-    writeFileSync(file, 'await sleep("8s", { name: "before" }); await sleep("1s", { name: "after" });');
+    writeFileSync(file, 'await sleep("2s", { name: "before" }); await sleep("1s", { name: "after" });');
     const cli = async (...args: string[]) => (await execFile(process.execPath,
       [resolve("bin/dist/cotal.js"), "run", ...args, "--space", spaceA, "--server", brokerA.servers, "--json"],
       { cwd: wsA, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, timeout: 30_000 })).stdout;
     const creds = await mintCreds(auth, newIdentity(), "delivery");
     const timerConnection = () => connect({ servers: brokerA.servers, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: -1 });
     let timerNc = await timerConnection();
+    // A step waits out an outage, so the broker goes away with the record of the first sleep's end.
+    const { append } = RunJournalStore.prototype;
+    let ended = false, stopped!: () => void;
+    const brokerStopped = new Promise<void>((go) => { stopped = go; });
+    RunJournalStore.prototype.append = async function (entry) {
+      if (entry.name === "before" && entry.state === "settled") { ended = true; await brokerStopped; }
+      return append.call(this, entry);
+    };
     try {
       const timer = await startTimerWriter(timerNc, spaceA);
       void timer.done.catch(() => {});
@@ -1161,11 +1441,13 @@ try {
         return pendingStep(view, "/sleep:before#0") !== undefined ? view : undefined;
       }, 15_000);
       if (!parked) throw new Error("the outage run never parked at its first sleep");
+      if (!await until(async () => ended || undefined, 15_000)) throw new Error("the first sleep never ended");
       const errors: string[] = [];
       const realError = console.error;
       console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); realError(...args); };
       try {
         await brokerA.interrupt(async () => {
+          stopped();
           const interrupted = await until(async () => errors.find(line => line.includes(runId)
             && line.includes('"released" status write did not land')), 80_000);
           if (!interrupted) throw new Error("the outage did not interrupt a journal append");
@@ -1189,13 +1471,15 @@ try {
         completed?.journal.some(row => row.kind === "step" && row.step === `/sleep:${name}#0` && row.outcome === "ok")), completed?.journal);
       await restarted.stop();
     } finally {
+      RunJournalStore.prototype.append = append;
+      stopped();
       await timerNc.close();
     }
   }
 
   await nc.drain().catch(() => undefined);
   nc = undefined;
-  await mgrB.stop({ withAgents: true });
+  await mgrB?.stop({ withAgents: true });
   mgrB = undefined;
 } catch (e) {
   fail++;
@@ -1380,7 +1664,7 @@ await successorRelay?.close();
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 122;
+const EXPECTED_CELLS = 142;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;

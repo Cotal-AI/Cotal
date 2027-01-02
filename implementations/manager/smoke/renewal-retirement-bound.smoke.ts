@@ -15,13 +15,15 @@ import { join } from "node:path";
 import { createServer, connect as tcpConnect, type Socket } from "node:net";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
+import { once } from "node:events";
 import {
-  createSpaceAuth, credsClaims, DEV_OWNER, epAuthBucket, epCall, isReachable, jwtFromCreds,
+  createSpaceAuth, credsClaims, DEV_OWNER, discardLaunchArtifacts, epAuthBucket, epCall, isReachable, jwtFromCreds,
   mintCreds, mintLifecycleUid, newIdentity, remoteManagerActors,
   serveIssuanceGateKv, serverConfig, setupSpaceStreams, standaloneConnectOpts,
   type AgentHandle, type EpCaller, type Identity, type RemoteManagerAuthorityMaterial,
   type RemoteManagerAuthorityRequest,
 } from "@cotal-ai/core";
+import { controlEndpoint, startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, countedAssert, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authorizeRemoteManagerRenewal, issueRemoteManagerAuthority } from "../../auth/src/manager-authority.js";
 import { remoteManagerCurrentRegistrationProof } from "../../auth/src/retained-manager-validation.js";
@@ -309,6 +311,41 @@ try {
   assert.equal((await call("ps")).ok, true, "SETUP: ps must answer before sampling");
   setupComplete = true;
   const renew = () => (manager as unknown as { renewRemoteStandingBundle(force: boolean): Promise<void> }).renewRemoteStandingBundle(true);
+  const hintArtifacts: string[] = [];
+  const control = controlEndpoint(space, "renewal-hint", hintArtifacts);
+  let hints = 0;
+  const controlServer = startControlServer({ retryAfterManagerRecovery: () => { hints++; return true; } } as MeshAgent, control, async () => ({}));
+  try {
+    await once(controlServer, "listening");
+    const seats = manager["agents"];
+    seats.set("renewal-hint", { control, handle: { status: () => "running" } } as never);
+    try {
+      const healthy = m.servePlane.serviceServe!.nc;
+      await renew();
+      assert.notEqual(m.servePlane.serviceServe!.nc, healthy, "healthy standing rotation adopted its replacement");
+      await wait(600);
+      assert.equal(hints, 0, "routine rotation does not hint local seats");
+      const down = m.servePlane.serviceServe!.nc;
+      // The native disconnect watcher records this state while the connection is not yet closed.
+      manager["transportDown"].add(down);
+      await renew();
+      assert.notEqual(m.servePlane.serviceServe!.nc, down, "standing renewal replaced the down connection");
+      for (const end = Date.now() + 2000; hints === 0 && Date.now() < end;) await wait(25);
+      await wait(600);
+      assert.equal(hints, 1, "adopting the replacement for the down connection hints once");
+      const closing = m.servePlane.serviceServe!.nc;
+      const renewal = renew();
+      await closing.close();
+      await renewal;
+      assert.notEqual(m.servePlane.serviceServe!.nc, closing, "standing renewal replaced the terminally closed connection");
+      for (const end = Date.now() + 2000; hints === 1 && Date.now() < end;) await wait(25);
+      await wait(600);
+      assert.equal(hints, 2, "the renewal and the close watcher send one hint between them");
+    } finally { seats.delete("renewal-hint"); }
+  } finally {
+    await new Promise<void>((resolve) => controlServer.close(() => resolve()));
+    discardLaunchArtifacts(hintArtifacts);
+  }
   const candidateOldNc = m.servePlane.serviceServe!.nc;
   stallCandidate = true;
   const failedCandidateStart = performance.now();

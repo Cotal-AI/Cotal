@@ -1,6 +1,6 @@
 /**
  * The `artifacts` endpoint as the delivery daemon serves it (artifact plane 5.1): `list` here, and the
- * put, fetch, confirm and pin commands from `artifact-verbs.ts`.
+ * put, fetch, confirm, pin, share and unshare commands from `artifact-verbs.ts`.
  *
  * Connections (plan section 1). The serve connection is pure rails (`endpoint-bind.ts`). The handlers
  * use two more, each on its own daemon-only credential the signer holder minted:
@@ -27,10 +27,11 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import {
   AmbiguousAclAlias, ARTIFACTS_COMMANDS, ARTIFACTS_CONTRACTS, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_LIST_PAGE_LIMIT,
   ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PIN_COMMAND,
+  ARTIFACTS_SHARE_COMMAND, ARTIFACTS_UNSHARE_COMMAND,
   ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, type EpCommandDef,
   artifactIndexStreamNames,
   artifactsClusterArtifacts, assertLifecycleToken, channelInAllow, dialerFor, drainAndClose,
-  EpEnvelopeError, principalKey, standaloneConnectOpts, watchNativeConnection,
+  DEV_OWNER, EpEnvelopeError, principalKey, standaloneConnectOpts, watchNativeConnection,
   type ArtifactsListInput, type ArtifactsListOutput, type ArtifactsListRow, type EpCaller, type EpServeContext,
   type ArtifactStore, type ArtifactStoreSpace, type NativeConnectionBinding,
 } from "@cotal-ai/core";
@@ -42,13 +43,15 @@ import { attachmentKeyDigest, channelAttachmentsFilter, concreteChannel } from "
 import { ArtifactIndex } from "./artifact-index.js";
 import { IndexSeal, IndexTails, openIndex, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
 import { ownedGeneration } from "./artifact-direct.js";
-import type { GenerationRow } from "./artifact-direct-index.js";
+import type { DirectIndex, GenerationRow } from "./artifact-direct-index.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
-import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals } from "./artifact-verbs.js";
+import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals, lifecycleWith, nativeArtifactBeforeReply } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
-import { startSweeps, UNCONFIRMED_COMMIT_EVENT } from "./artifact-sweep.js";
+import { startSweeps, transferOver, UnheldUploads } from "./artifact-sweep.js";
 import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-bind.js";
-import type { ServedEndpointContext } from "./served-endpoints.js";
+import type { ArtifactGrantReader, ServedEndpointContext } from "./served-endpoints.js";
+import { checkArtifactGrant, fileSharerGrantReader } from "./artifact-grant.js";
+import { liveArtifactCheck, liveArtifactDefinition, type LiveArtifactIngress } from "./live-artifact-ingress.js";
 import { attachDirect, directDepsOf, directInstalled, directSweepFor, type DirectState } from "./artifact-direct-wire.js";
 import { holdersOf, readIndex, type BoundStore } from "./artifact-holders.js";
 import { StorageAdmission, usageRows, type Begun } from "./artifact-usage.js";
@@ -146,7 +149,10 @@ async function retireSet(old: StoreSet | undefined, next: StoreSet | undefined, 
 
 /** Build the `artifacts` served endpoint over its store material, with the artifact store the daemon
  *  resolved for this space. The store is required: this factory selects none. */
-export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: ArtifactStore): DaemonServedEndpoint {
+export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: ArtifactStore, live?: LiveArtifactIngress, readWork?: import("@cotal-ai/core").ReadRulesWork): DaemonServedEndpoint {
+  if (live && (live.space !== ctx.space || typeof live.credential !== "function" || typeof live.serverIdFor !== "function" ||
+      typeof live.authority?.resolveLiveRightsCaller !== "function" || typeof live.readAccess !== "function"))
+    throw new Error("the dedicated file ingress needs complete authority for this space");
   /** The installed set: what the handlers read and write now. Replaced only by a committed stage. */
   let installed: StoreSet | undefined;
   const locks = new DigestLocks();
@@ -170,25 +176,31 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     space: ctx.space,
     admit: (caller, digest, size, begin) => admission.admit(caller, digest, size, begin),
     stores: () => installed,
-    fenceCaller: (caller, command) => fenceCallerWith((p) => ctx.delivery.aclForAlias(p), caller, command),
+    scan: () => installed?.sweepKv.attach,
+    fenceCaller: (caller, command) => fenceCallerWith(
+      (p) => ctx.delivery.aclForAlias(p, command === "unshare" ? { withoutRules: true } : undefined), caller, command),
+    liveLifecycle: (peer, command) => lifecycleWith((p) => ctx.delivery.aclForAlias(p), peer, command),
     mayReadChannel: (caller, channel, command) => assertMayReadChannel(ctx.delivery, caller, channel, command),
+    authorizeChannelRead: ctx.authorizeChannelRead,
     readChatEntry: (seq) => readChatEntryForConfirm(ctx.deliveryJsm(), ctx.space, seq),
     locks,
     direct: () => directDepsOf(installed, direct),
+    readWork,
   });
   /** The scope of the bound generation the installed set was installed with: the sweep writes under
    *  its fence, so a quiesce or a lost lease ends every sweep write until the next bind. Set only by
    *  `install`, together with the set, never by `defs` (E19). */
   let sweepScope: ServeScope | undefined;
+  const unheld = new UnheldUploads();
   const stopSweeps = startSweeps({
     intervalMs: ARTIFACT_SWEEP_INTERVAL_MS, log: ctx.log,
     current: () => {
       const set = installed, scope = sweepScope;
       if (set === undefined || scope === undefined) return undefined;
       return {
-        space: ctx.space, objects: set.objects, kv: set.sweepKv, locks,
+        space: ctx.space, objects: set.objects, kv: set.sweepKv, locks, holdsUpload: (id: string) => verbs.staging.holds(id), unheld: unheld.under(scope.incarnation),
         fence: (what: string) => scope.fence.check(scope.generation, what),
-        emit: (event) => ctx.log(`${UNCONFIRMED_COMMIT_EVENT} ${JSON.stringify(event)}`),
+        emit: (event) => ctx.log(`${event.event} ${JSON.stringify(event)}`), over: transferOver(ctx.delivery, ctx.log), dropUploads: (over) => verbs.staging.dropOver(over),
         ...directSweepFor(set, direct, (what: string) => scope.fence.check(scope.generation, what), ctx.log),
       };
     },
@@ -234,7 +246,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
         install: (scope) => {
           const previous = installed;
           installed = set;
-          directInstalled(set, direct);
+          directInstalled(set, direct, ctx.log);
           sweepScope = scope;
           // The binder calls this after the predecessor's handlers drained.
           return () => retireSet(previous, set, stopSweeps.settled);
@@ -254,13 +266,11 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
 
   const readServedIndex = <T extends object>(read: (kv: IndexSet) => Promise<T>) =>
     indexAnswer(ctx, store, installed?.sweepKv, () => openStoreConn(ctx, "artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND), read);
-  const list = listHandler(ctx, () => installed?.sweepKv.attach, async () => {
-    const d = directDepsOf(installed, direct);
-    if (d !== undefined) await ownedGeneration(d.index, "list");
-  });
+  const list = listHandler(ctx, () => installed?.sweepKv.attach, () => directDepsOf(installed, direct)?.index, readWork !== undefined);
 
   return {
     endpoint: ARTIFACTS_ENDPOINT,
+    ...(readWork ? { beginWork: () => readWork.begin() } : {}),
     cluster: artifactsClusterArtifacts(),
     stage,
     holders: () => readServedIndex(async (kv) => holdersOf(await readIndex(kv), Date.now())),
@@ -270,7 +280,9 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       return { owners: answer.owners, serving: serving ? answer.serving : null };
     },
     serveExtras: () => proofFailedOf(store, installed?.objects, direct),
-    defs: (scope) => artifactsCommandDefs(scope, verbs, list),
+    signedLinkDeadlines: () => supportsSignedLinkDeadlines(installed),
+    defs: (scope) => artifactsCommandDefs(scope, verbs, list, ctx),
+    ...(live ? { dedicated: dedicatedArtifacts(live, verbs, list) } : {}),
     nativeConnections: () => [
       ...(installed ? [{ label: "artifact-data", binding: installed.data.native.binding() }] : []),
       ...(installed ? [{ label: "artifact-sweeper", binding: installed.sweeper.native.binding() }] : []),
@@ -287,43 +299,81 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
   };
 }
 
+/** Without an installed direct store there is no signer that could outlive the serving deadline. */
+function supportsSignedLinkDeadlines(installed: StoreSet | undefined): boolean {
+  const direct = installed?.objects.direct;
+  return direct === undefined || (direct.supportsUploadLinkDeadline === true && direct.supportsRangeLinkDeadline === true);
+}
+
+function dedicatedArtifacts(live: LiveArtifactIngress, verbs: ArtifactVerbs, list: ReturnType<typeof listHandler>): NonNullable<DaemonServedEndpoint["dedicated"]> {
+  return {
+    credential: live.credential,
+    defs: scope => artifactsCommandDefs(scope, verbs, list)
+      .filter(def => live.commands.includes(def.command))
+      .map(def => liveArtifactDefinition(scope, live, def, def.command === ARTIFACTS_PUT_COMMIT_COMMAND ? ctx => verbs.discardStaged(scope, ctx) : undefined)),
+  };
+}
+
 /** The served endpoint's command definitions for one bound generation. Every contract command has its
  *  handler (SPEC 13.9). Building them installs nothing (E19). */
-function artifactsCommandDefs(
+export const ARTIFACT_GRANT_POLICIES = Object.freeze(["fresh", "upload-chunk", "download-chunk", "share-participant"] as const);
+type ArtifactGrantPolicy = (typeof ARTIFACT_GRANT_POLICIES)[number];
+
+export function artifactsCommandDefs(
   scope: ServeScope,
   verbs: ArtifactVerbs,
   list: ReturnType<typeof listHandler>,
-): EpCommandDef[] {
-  const handlers: Record<string, EpCommandDef["handler"]> = {
-    [ARTIFACTS_LIST_COMMAND]: (sctx) => fenceRefusals(scope, () => list(scope)(sctx)),
-    [ARTIFACTS_PUT_BEGIN_COMMAND]: verbs.putBegin(scope),
-    [ARTIFACTS_PUT_CHUNK_COMMAND]: verbs.putChunk(scope),
-    [ARTIFACTS_PUT_COMMIT_COMMAND]: verbs.putCommit(scope),
-    [ARTIFACTS_FETCH_BEGIN_COMMAND]: verbs.fetchBegin(scope),
-    [ARTIFACTS_FETCH_CHUNK_COMMAND]: verbs.fetchChunk(scope),
-    [ARTIFACTS_CONFIRM_ATTACH_COMMAND]: verbs.confirmAttach(scope),
-    [ARTIFACTS_PIN_COMMAND]: verbs.pin(scope),
+  authorization?: Pick<ServedEndpointContext, "authorizeArtifacts" | "delivery">,
+): (EpCommandDef & { grantPolicy: ArtifactGrantPolicy })[] {
+  const authorize = authorization?.authorizeArtifacts;
+  const fileSharer = authorization && authorize ? fileSharerGrantReader(authorization.delivery) : undefined;
+  const handlers: Record<string, { handler: EpCommandDef["handler"]; grantPolicy: ArtifactGrantPolicy }> = {
+    [ARTIFACTS_LIST_COMMAND]: { grantPolicy: "fresh", handler: (sctx) => fenceRefusals(scope, () => list(scope)(sctx)) },
+    [ARTIFACTS_PUT_BEGIN_COMMAND]: { grantPolicy: "fresh", handler: verbs.putBegin(scope) },
+    [ARTIFACTS_PUT_CHUNK_COMMAND]: { grantPolicy: "upload-chunk", handler: verbs.putChunk(scope) },
+    [ARTIFACTS_PUT_COMMIT_COMMAND]: { grantPolicy: "fresh", handler: verbs.putCommit(scope) },
+    [ARTIFACTS_FETCH_BEGIN_COMMAND]: { grantPolicy: "fresh", handler: verbs.fetchBegin(scope) },
+    [ARTIFACTS_FETCH_CHUNK_COMMAND]: { grantPolicy: "download-chunk", handler: verbs.fetchChunk(scope) },
+    [ARTIFACTS_CONFIRM_ATTACH_COMMAND]: { grantPolicy: "fresh", handler: verbs.confirmAttach(scope) },
+    [ARTIFACTS_PIN_COMMAND]: { grantPolicy: "fresh", handler: verbs.pin(scope) },
+    [ARTIFACTS_SHARE_COMMAND]: { grantPolicy: "fresh", handler: verbs.share(scope) },
+    [ARTIFACTS_UNSHARE_COMMAND]: { grantPolicy: "share-participant", handler: verbs.unshare(scope) },
   };
+  if (Object.keys(handlers).length !== ARTIFACTS_COMMANDS.length)
+    throw new Error(`${ARTIFACTS_ENDPOINT}: handler rows do not match the contract commands`);
   return ARTIFACTS_COMMANDS.map((command) => {
-    const handler = handlers[command];
-    if (handler === undefined) throw new Error(`${ARTIFACTS_ENDPOINT}: no handler for contract command ${command}`);
-    return { command, contract: ARTIFACTS_CONTRACTS[command]!, handler };
+    const row = handlers[command];
+    if (row === undefined || !ARTIFACT_GRANT_POLICIES.includes(row.grantPolicy))
+      throw new Error(`${ARTIFACTS_ENDPOINT}: no handler or grant policy for ${command}`);
+    const onDenied = command === ARTIFACTS_PUT_COMMIT_COMMAND ? (ctx: EpServeContext) => verbs.discardStaged(scope, ctx) : undefined;
+    const check = (read: ArtifactGrantReader) => checkArtifactGrant(scope, read, row.handler, onDenied);
+    const actorHandler = authorize && row.grantPolicy !== "upload-chunk" && row.grantPolicy !== "share-participant"
+      ? check(authorize) : row.handler;
+    const serviceHandler = fileSharer && check(fileSharer);
+    const handler: EpCommandDef["handler"] = ctx => serviceHandler && ctx.subject.caller.owner === DEV_OWNER
+      ? serviceHandler(ctx) : actorHandler(ctx);
+    return { command, contract: ARTIFACTS_CONTRACTS[command]!, ...row, handler };
   });
 }
 
-/** The `list` handler: read gate first, then on a direct store that the index is still its own (`owned`),
+/** The `list` handler: read gate first, then on a direct store that the index is still its own,
  *  then a filtered scan of the channel's attachment rows on the sweeper connection, paged so the actual
  *  reply fits one broker message. */
-function listHandler(ctx: ServedEndpointContext, scan: () => IndexRows | undefined, owned: () => Promise<void>) {
+function listHandler(ctx: ServedEndpointContext, scan: () => IndexRows | undefined, directIndex: () => DirectIndex | undefined, recheck: boolean) {
   return (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsListOutput> => {
     const { generation, fence } = scope;
     const args = (sctx.request.args ?? {}) as unknown as ArtifactsListInput;
     let channel: string;
     try { channel = concreteChannel(args.channel); }
     catch (e) { throw notExecuted("bad-request", `list: ${(e as Error).message}`); }
-    await assertMayReadChannel(ctx.delivery, sctx.subject.caller, channel, "list");
+    if (!liveArtifactCheck(sctx) && !await ctx.authorizeChannelRead?.(sctx, channel, () => fence.check(generation, "the list reply"))) {
+      const read = () => assertMayReadChannel(ctx.delivery, sctx.subject.caller, channel, "list");
+      await read();
+      if (recheck) nativeArtifactBeforeReply(scope, sctx, "list", read);
+    }
     fence.check(generation, "the attachment scan");
-    await owned();
+    const direct = directIndex();
+    if (direct !== undefined) await ownedGeneration(direct, "list");
     const kv = scan();
     if (kv === undefined) throw notExecuted("unavailable", "list: the artifacts store connection is not open; retry");
     if (!sctx.replyFits) throw notExecuted("unavailable", "list: this serving connection cannot measure a reply, so no page is sent");

@@ -22,7 +22,7 @@
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import {
   DIRECT_PENDING_ALL, DIRECT_POINTER_FILTER, DIRECT_UPLOAD_FILTER, PRINCIPAL_ROW_FILTER,
-  directGenerationKey, directPointerDigest, isAttachmentRowKey, isIndexKey,
+  directGenerationKey, directPointerDigest, isAttachmentRowKey, isIndexKey, isShareHold,
 } from "./artifact-keys.js";
 
 /** The closed answer to `artifactHolders`. `live` is a lower bound when `capped`. */
@@ -55,13 +55,14 @@ export interface IndexSnapshot {
 
 export async function readIndex(kv: IndexSet): Promise<IndexSnapshot> {
   const refused = new Set<string>();
-  /** Every row under `filter`, whichever store it was written for. A scan that cannot finish throws:
-   *  never a short answer. */
+  /** Every row under `filter`, whichever store it was written for, and one that a sweep has taken too: it can be
+   *  written back. A scan that cannot finish throws: never a short answer. */
   const rows = async (bucket: keyof IndexSet, filter: string): Promise<Row[]> => {
     const out: Row[] = [];
-    for (const e of (await kv[bucket].scan(filter, { anyStore: true })).filter(isStored)) {
+    for (const e of await kv[bucket].scan(filter, { anyStore: true })) {
+      if (e.taken === undefined && !isStored(e)) continue;
       if (e.store === undefined) refused.add(`${bucket} ${e.key}`);
-      else out.push({ key: e.key, value: e.json<Record<string, unknown>>(), revision: e.revision, store: e.store });
+      else out.push({ key: e.key, value: (e.taken ?? e.json()) as Record<string, unknown>, revision: e.revision, store: e.store });
     }
     return out;
   };
@@ -95,7 +96,7 @@ const directRows = (ix: IndexSnapshot): Row[] =>
 /** How many rows still name bytes at `now`. */
 function liveRowsOf(ix: IndexSnapshot, now: number): number {
   return ix.attachments.filter((a) => a.value.state === "attached").length
-    + ix.principals.filter((p) => p.bucket === "reserve" && typeof p.value.deadline === "number" && p.value.deadline > now).length
+    + ix.principals.filter((p) => p.bucket === "reserve" && !isShareHold(p.key) && typeof p.value.deadline === "number" && p.value.deadline > now).length
     + ix.uploads.filter((u) => UPLOAD_LIVE.has(String(u.value.state))).length
     + ix.pending.length
     + ix.pointers.filter((k) => k.value.state === "claiming" || k.value.state === "deleting").length;

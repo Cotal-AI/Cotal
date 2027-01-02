@@ -70,7 +70,7 @@ try {
   // (nothing is hosted here) is expected and not what this cell asserts.
   const snapshot = { v: 1, account: account(CURRENT), spaces: [...SPACES, "gamma"].map(slug => row(CURRENT, slug)) };
   const revisions = { "stable-alpha": 1, "stable-beta": 1, "stable-gamma": 1 };
-  await reconciler.apply(account(CURRENT) as never, snapshot as never, 1, revisions).catch(() => undefined);
+  await reconciler.apply(account(CURRENT) as never, snapshot as never, 1, revisions).then(() => reconciler.settled()).catch(() => undefined);
 
   const after = owners();
   check("account-spaces.json re-keys the same person's spaces to the current owner", SPACES.every(slug => after[slug]?.owner === keyOf(CURRENT)), after);
@@ -84,7 +84,7 @@ try {
   // Both sessions stay in space-catalogs.json, so the OLD address's snapshot is applied too. The
   // spaces already moved to the current address: they are left alone, never held against the person.
   const oldSnapshot = { v: 1, account: account(OLD), spaces: SPACES.map(slug => row(OLD, slug)) };
-  await reconciler.apply(account(OLD) as never, oldSnapshot as never, 1, { "stable-alpha": 1, "stable-beta": 1 }).catch(() => undefined);
+  await reconciler.apply(account(OLD) as never, oldSnapshot as never, 1, { "stable-alpha": 1, "stable-beta": 1 }).then(() => reconciler.settled()).catch(() => undefined);
   const again = owners(), view = reconciler.view();
   check("the old address's apply never moves the spaces back", SPACES.every(slug => again[slug]?.owner === keyOf(CURRENT) && readMesh(slug)?.catalogOwner === keyOf(CURRENT)), again);
   check("the old address's apply never says another account holds them, and offers no custody move", SPACES.every(slug => { const item = view.find(entry => entry.space === slug); return item && !/is held by/.test(item.lastRefusal ?? "") && !item.custodyRecovery; }), view);
@@ -118,7 +118,7 @@ try {
   const negatives = ["issuer-only", "id-only", "key-only"];
   const fresh = createAccountReconciler(home, services as never, managers as never);
   const rows = [...negatives, "half-moved"].map(slug => row(CURRENT, slug));
-  await fresh.apply(account(CURRENT) as never, { v: 1, account: account(CURRENT), spaces: rows } as never, 2, Object.fromEntries(rows.map(item => [item.id, 1]))).catch(() => undefined);
+  await fresh.apply(account(CURRENT) as never, { v: 1, account: account(CURRENT), spaces: rows } as never, 2, Object.fromEntries(rows.map(item => [item.id, 1]))).then(() => fresh.settled()).catch(() => undefined);
   const negative = owners();
   check("another issuer in the registration folds nothing", negative["issuer-only"]?.owner === keyOf(OLD) && readMesh("issuer-only")?.catalogOwner === keyOf(OLD), { saved: negative["issuer-only"], reg: readMesh("issuer-only")?.catalogOwner });
   check("a different stable id folds nothing", negative["id-only"]?.owner === keyOf(OLD) && readMesh("id-only")?.catalogOwner === keyOf(OLD), { saved: negative["id-only"], reg: readMesh("id-only")?.catalogOwner });
@@ -134,7 +134,7 @@ try {
   held.spaces["foreign-moved"] = { owner: keyOf(CURRENT), id: "stable-foreign-moved", revision: 1 };
   writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify(held));
   const later = createAccountReconciler(home, services as never, managers as never);
-  await later.apply(account(OLD) as never, { v: 1, account: account(OLD), spaces: [row(OLD, "foreign-moved")] } as never, 3, { "stable-foreign-moved": 1 }).catch(() => undefined);
+  await later.apply(account(OLD) as never, { v: 1, account: account(OLD), spaces: [row(OLD, "foreign-moved")] } as never, 3, { "stable-foreign-moved": 1 }).then(() => later.settled()).catch(() => undefined);
   check("custody on the current key with another provider's registration is not taken as moved", later.managerStartFailures(account(OLD) as never, [row(OLD, "foreign-moved")], "Smoke computer").length === 1, later.managerStartFailures(account(OLD) as never, [row(OLD, "foreign-moved")], "Smoke computer"));
 
   // A Manager refused because the user service manager was silent: the account report is read on other devices, so it names this computer.

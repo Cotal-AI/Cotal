@@ -62,7 +62,7 @@
     "implementations/cli/src/commands/join.ts": [540],
     "implementations/cli/src/commands/meshes-wizard.ts": [382],
     "implementations/cli/src/commands/mint.ts": [189],
-    "implementations/cli/src/commands/service-actions.ts": [345],
+    "implementations/cli/src/commands/service-actions.ts": [306],
     "implementations/cli/src/commands/service-registry.ts": [221],
     "implementations/cli/src/commands/setup.ts": [166],
     "implementations/cli/src/commands/spawn-managed-launch.ts": [234],

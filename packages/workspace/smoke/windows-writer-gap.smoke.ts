@@ -2,8 +2,13 @@
  *  fixtures follow Windows' documented defaults but were written by hand, not recorded from a
  *  machine; the real-ACL cells are win32-writer-native.smoke.ts, which runs only on Windows. */
 import { strict as assert } from "node:assert";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { mapGeneric, windowsWriterGap, type WindowsAce, type WindowsSecurity } from "../src/windows-writer-gap.js";
 import { writerGapThrough } from "../src/windows-writer-check.js";
+import { assertWindowsHomeWriters, exactlyPrivateDir, windowsHomeAcl } from "../src/private-dir.js";
 
 const SELF = "S-1-5-21-1-2-3-1001";
 const OTHER = "S-1-5-21-1-2-3-1002";
@@ -48,6 +53,65 @@ const root = dir(TRUSTED_INSTALLER, [
 const users = dir(SYSTEM, [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(USERS, READ_EXECUTE, CI_OI), allow(EVERYONE, READ_EXECUTE)]);
 const profile = dir(SELF, [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(SELF, FULL, CI_OI)]);
 const inherited = (owner = SELF) => dir(owner, [allow(SYSTEM, FULL, CI_OI | INHERITED), allow(ADMINS, FULL, CI_OI | INHERITED), allow(SELF, FULL, CI_OI | INHERITED)]);
+{
+  const home = "C:\\Users\\me\\AppData\\Local\\Cotal";
+  const inspect = (security: WindowsSecurity) => assertWindowsHomeWriters(home, () => ({ self: SELF, security }));
+  check(inspect(inherited()) === undefined, "a Windows home accepts an ordinary inherited list");
+  check(inspect(dir(SELF, [allow(USERS, READ_EXECUTE)])) === undefined, "a read-only grant does not stop a Windows home write");
+  const reset = /SetSecurityDescriptorSddlForm.*SetAccessControl/;
+  check(windowsHomeAcl(SELF) === `D:P(A;OICI;FA;;;${SELF})(A;OICI;FA;;;${SYSTEM})(A;OICI;FA;;;${ADMINS})`, "the repair defines only the protected, inheritable DACL");
+  for (const type of [6, 10, 12]) {
+    check(inspect(dir(SELF, [{ ...deny(USERS, MODIFY), type }])) === undefined, "an object or callback deny cannot grant write access");
+  }
+  for (const type of [5, 9]) {
+    assert.throws(() => inspect(dir(SELF, [{ ...allow(USERS, MODIFY), type }])), {
+      code: "PERMISSION_DENIED", message: /has an access entry Cotal can't read/, remedy: reset,
+    });
+    checks++;
+  }
+  for (const mask of [ADD_FILE, DELETE, DELETE_CHILD, WRITE_DAC]) {
+    assert.throws(() => inspect(dir(SELF, [allow(OTHER, mask, INHERITED)])), { code: "PERMISSION_DENIED", remedy: reset });
+    checks++;
+  }
+  assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(OTHER, MODIFY, INHERITED)])), { code: "PERMISSION_DENIED", remedy: reset });
+  assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(USERS, MODIFY)])), { code: "PERMISSION_DENIED", remedy: reset });
+  checks += 2;
+  // An entry that applies only to what is inside opens every file that Cotal makes there later.
+  assert.throws(() => inspect(dir(SELF, [allow(SELF, FULL, CI_OI), allow(USERS, MODIFY, CI_OI | INHERIT_ONLY)])), {
+    code: "PERMISSION_DENIED", message: /gives Users \(S-1-5-32-545\) these rights on new items in it: write, delete; nothing was written/, remedy: reset,
+  });
+  checks++;
+  for (const [what, ace] of [["CREATOR OWNER", allow(CREATOR_OWNER, FULL, CI_OI | INHERIT_ONLY)], ["a right to read", allow(USERS, READ_EXECUTE, CI_OI | INHERIT_ONLY)],
+    ["an entry that is passed on to nothing", allow(USERS, MODIFY, INHERIT_ONLY)]] as const)
+    check(inspect(dir(SELF, [allow(SELF, FULL, CI_OI), ace])) === undefined, `a Windows home accepts ${what} for new items`);
+  assert.throws(() => inspect(dir(SELF, [], true)), /junction.*nothing was written/);
+  assert.throws(() => inspect(dir(OTHER, [])), {
+    code: "PERMISSION_DENIED", message: /owned by another account.*An administrator must run/, remedy: /takeown\.exe.*\/A.*SetAccessControl/,
+  });
+  const writableHome = dir(ADMINS, [allow(OTHER, MODIFY)]);
+  // A list that this account may not change can leave administrators out too, so the command takes the ownership first.
+  for (const owner of [ADMINS, SYSTEM]) assert.throws(() => inspect({ ...writableHome, owner, canChangePermissions: false }), {
+    code: "PERMISSION_DENIED", message: /nothing was written\. An administrator must run/, remedy: /takeown\.exe.*\/A.*SetAccessControl/,
+  });
+  for (const owner of [ADMINS, SYSTEM]) assert.throws(() => inspect({ ...writableHome, owner, canChangePermissions: true }), {
+    code: "PERMISSION_DENIED", message: /Run the command in PowerShell.*only this account, Windows itself and administrators have access/, remedy: /^(?!.*takeown).*SetSecurityDescriptorSddlForm.*SetAccessControl/,
+  });
+  assert.throws(() => inspect(dir(SELF, [allow(TRUSTED_INSTALLER, ADD_FILE)])), { code: "PERMISSION_DENIED", remedy: reset });
+  assert.throws(() => inspect(dir(SELF, null)), { code: "PERMISSION_DENIED", message: /Everyone.*nothing was written/, remedy: reset });
+  checks += 8;
+  const unreadable = () => { throw new Error("ACL could not be read"); };
+  const folder = mkdtempSync(join(tmpdir(), "cotal-home-"));
+  const link = `${folder}-link`;
+  try {
+    check(assertWindowsHomeWriters(folder, unreadable) === undefined, "an unreadable Windows list leaves hardening to the writer");
+    symlinkSync(folder, link, "junction");
+    assert.throws(() => assertWindowsHomeWriters(link, unreadable), /junction.*nothing was written/);
+    checks++;
+  } finally {
+    rmSync(link, { force: true });
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
 const chain = (entry: WindowsSecurity, ...above: WindowsSecurity[]) => [
   { path: "C:\\Users\\me\\.codex\\packages\\standalone\\releases\\0.172.0\\bin\\codex.exe", security: entry },
   ...above.map((security, index) => ({ path: `ancestor-${index}`, security })),
@@ -120,14 +184,15 @@ check(windowsWriterGap([], SELF), "W11 nothing read is a gap");
 // W12: the walk reads the entry and then every folder above it, in order, up to the root.
 {
   const read: string[] = [];
-  const gap = writerGapThrough("/a/b/c", (path) => { read.push(path); return path === "/a/b/c" ? file(SELF, [allow(SELF, FULL)]) : inherited(); }, () => SELF);
-  check(gap === undefined && read.join(",") === "/a/b/c,/a/b,/a,/", "W12 the walk reads the entry, then each ancestor up to the root");
+  const walked = ["/a/b/c", "/a/b", "/a", "/"].map((path) => resolve(path));
+  const gap = writerGapThrough("/a/b/c", (path) => { read.push(path); return path === walked[0] ? file(SELF, [allow(SELF, FULL)]) : inherited(); }, () => SELF);
+  check(gap === undefined && read.join(",") === walked.join(","), "W12 the walk reads the entry, then each ancestor up to the root");
 }
 // W13: an entry or ancestor that cannot be read is a gap at that path, not a pass, and so is an
 // account that cannot be read.
 {
-  const gap = writerGapThrough("/a/b/c", (path) => { if (path === "/a") throw new Error("denied"); return inherited(); }, () => SELF);
-  check(gap?.path === "/a" && gap.reason === "could not be read", "W13 an unreadable ancestor is a gap at that ancestor");
+  const gap = writerGapThrough("/a/b/c", (path) => { if (path === resolve("/a")) throw new Error("denied"); return inherited(); }, () => SELF);
+  check(gap?.path === resolve("/a") && gap.reason === "could not be read", "W13 an unreadable ancestor is a gap at that ancestor");
   const noSelf = writerGapThrough("/a", () => inherited(), () => { throw new Error("no token"); });
   check(noSelf?.reason === "could not read this account", "W13 an unreadable account is a gap");
 }
@@ -306,6 +371,41 @@ red("p3 a private file owned by another account is refused", fileChain(adminFile
 red("p4 a private file owned by TrustedInstaller is refused", fileChain(adminFile(TRUSTED_INSTALLER))?.reason === "is owned by another account", fileChain(adminFile(TRUSTED_INSTALLER)));
 red("p5 Users with write on a private file owned by Administrators is refused for the write, not for the owner",
   fileChain(adminFile(ADMINS, [allow(USERS, MODIFY)]))?.reason?.startsWith("lets another account write") === true, fileChain(adminFile(ADMINS, [allow(USERS, MODIFY)])));
+
+// What a refusal says after the reason: whose right to take away, on which path, or that there is no list to take it from.
+const found = (entry: WindowsSecurity, ...above: WindowsSecurity[]) => windowsWriterGap(chain(entry, ...above), SELF);
+const entryPath = chain(inherited())[0]!.path, takeFrom = (who: string) => `. Take that right away from ${who} there and on the folders above it, then try again`;
+const noList = ". It has no access list: give it one that lets only your account change it, then try again";
+for (const [what, gap, expected] of [
+  ["t1 Users on the entry", found(dir(SELF, [allow(USERS, MODIFY)]), ...defaults()), { path: entryPath, reason: "lets another account write, delete", wayOut: takeFrom(`Users (${USERS})`) }],
+  ["t2 another account on a folder above", found(inherited(), inherited(), dir(SELF, [allow(OTHER, WRITE_DAC)]), profile, users, root), { path: "ancestor-1", reason: "lets another account change its permissions", wayOut: takeFrom(OTHER) }],
+  ["t3 Authenticated Users deleting what the folder above holds", found(inherited(), dir(SELF, [allow(AUTH_USERS, DELETE_CHILD)]), profile, users, root), { path: "ancestor-0", reason: "lets another account delete its contents", wayOut: takeFrom(`Authenticated Users (${AUTH_USERS})`) }],
+  ["t4 Everyone by an entry in the list", found(dir(SELF, [allow(EVERYONE, ADD_FILE)]), ...defaults()), { path: entryPath, reason: "lets another account write", wayOut: takeFrom(`Everyone (${EVERYONE})`) }],
+  ["t5 no access list on the entry", found(dir(SELF, null), ...defaults()), { path: entryPath, reason: "lets another account write, delete, change its permissions, take ownership", wayOut: noList }],
+  ["t6 no access list on the folder above", found(inherited(), dir(SELF, null), profile, users, root), { path: "ancestor-0", reason: "lets another account delete its contents", wayOut: noList }],
+  ["t6b a link above that Users may delete in", found(inherited(), dir(SELF, [allow(USERS, FULL)], true), profile, users, root), { path: "ancestor-0", reason: "lets another account delete its contents" }],
+  ["t6c a folder above that another account owns and Users may delete in", found(inherited(), dir(OTHER, [allow(USERS, FULL)]), profile, users, root), { path: "ancestor-0", reason: "lets another account delete its contents" }],
+  ["t6d a folder above that another account owns, with no access list", found(inherited(), dir(OTHER, null), profile, users, root), { path: "ancestor-0", reason: "lets another account delete its contents" }],
+  ["t7 a foreign owner", found(dir(OTHER, []), ...defaults()), { path: entryPath, reason: "is owned by another account" }],
+  ["t8 a link", found(dir(SELF, [], true), ...defaults()), { path: entryPath, reason: "is a link, junction or other reparse point" }],
+  ["t9 an entry the check does not understand", found(dir(SELF, [{ sid: "", type: 9, mask: 0, flags: 0 }]), ...defaults()), { path: entryPath, reason: "has an access entry this check does not understand" }],
+] as const) red(`${what} is refused with what to do next, or with none where no right can be taken away`, isDeepStrictEqual(gap, expected), gap);
+
+// A save leaves a folder's list as it is only where it is the very one that would be set.
+const OWN = [allow(SELF, FULL, CI_OI), allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI)];
+const left = (more: Partial<WindowsSecurity> = {}, self = SELF) => exactlyPrivateDir({ owner: SELF, dacl: OWN, directory: true, reparse: false, inherits: false, ...more }, self);
+for (const [what, more, self] of [
+  ["owned by this account", {}], ["owned by Administrators", { owner: ADMINS }], ["owned by SYSTEM", { owner: SYSTEM }], ["in another order", { dacl: [...OWN].reverse() }],
+  ["of the SYSTEM account itself", { owner: SYSTEM, dacl: OWN.slice(1) }, SYSTEM],
+] as [string, Partial<WindowsSecurity>, string?][]) red(`v1 the list that a folder is given, ${what}, is left as it is`, left(more, self), more);
+for (const [what, more] of [
+  ["owned by another account", { owner: OTHER }], ["owned by TrustedInstaller", { owner: TRUSTED_INSTALLER }], ["taking on entries of the folder above", { inherits: true }],
+  ["from a reader that doesn't say whether it takes any on", { inherits: undefined }], ["on a file", { directory: false }], ["on a link", { reparse: true }], ["that isn't there", { dacl: null }], ["that is empty", { dacl: [] }],
+  ["without Administrators", { dacl: OWN.slice(0, 2) }], ["with another account beside it", { dacl: [...OWN, allow(OTHER, READ_EXECUTE, CI_OI)] }], ["with another account in place of SYSTEM", { dacl: [OWN[0]!, allow(OTHER, FULL, CI_OI), OWN[2]!] }],
+  ["with one entry twice", { dacl: [OWN[0]!, OWN[0]!, OWN[2]!] }], ["with a denied entry", { dacl: [OWN[0]!, OWN[1]!, deny(ADMINS, FULL, CI_OI)] }], ["with less than every right", { dacl: [allow(SELF, MODIFY, CI_OI), OWN[1]!, OWN[2]!] }],
+  ["with the right to everything in its general form", { dacl: [allow(SELF, GENERIC_ALL, CI_OI), OWN[1]!, OWN[2]!] }], ["not passed on", { dacl: [allow(SELF, FULL), OWN[1]!, OWN[2]!] }],
+  ["only passed on", { dacl: [allow(SELF, FULL, CI_OI | INHERIT_ONLY), OWN[1]!, OWN[2]!] }], ["taken on from the folder above", { dacl: OWN.map(ace => ({ ...ace, flags: CI_OI | INHERITED })) }],
+] as [string, Partial<WindowsSecurity>][]) red(`v2 a list ${what} is set again`, !left(more), more);
 
 if (redFailures.length) {
   console.error(`windows-writer-gap: ${checks} checks passed, ${redFailures.length} red: ${redFailures.map(name => name.split(" ")[0]).join(", ")}`);

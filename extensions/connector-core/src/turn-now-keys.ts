@@ -128,6 +128,8 @@ export class KeyTable<T> {
 
 /** What the command lane gives `turn-now`. */
 export interface TurnNowLane {
+  /** Throws the refusal while the lane takes no new words. A repeated key is answered before this. */
+  admit(): void;
   /** The connector's handle of the running turn, undefined when none runs. */
   running(): unknown;
   /** Stop that turn only. */
@@ -184,6 +186,7 @@ export class TurnNowStep {
     const requestFingerprint = fingerprint(input);
     const again = this.keys.repeat(envelopeId, input.key, requestFingerprint, deadlineAt);
     if (again) return again;
+    this.lane.admit();
     if (this.keys.full(2))
       throw new EpEnvelopeError("resource-exhausted", "this agent holds too many turn-now keys now; try again shortly", undefined, "not-executed");
     // One step, with no await: the running turn's handle, the front of the queue, and the stop.

@@ -21,10 +21,12 @@ Each peer writes its own identity card and state. The card describes its name, r
 The state reports whether the peer is `idle`, `waiting`, `working`, `asleep`, or `offline`.
 An asleep agent keeps its name and can receive stored messages, but is not running or ready to take a turn.
 A fresh workflow turn to an asleep agent fails without submitting the turn. Ask the Manager that holds the agent to wake it.
+A turn that arrives while an agent is still falling asleep keeps it awake: the sleep is refused, and the agent takes the turn. Once the agent's stop has begun, the turn is refused as for an asleep agent. A turn that was already carried out is never reported that way.
 An expired heartbeat reads as offline, not asleep. Presence alone does not tell you whether an offline agent crashed or is updating.
 
 A connector publishes a changed status and its activity in one record, so readers never combine the new activity with the old status.
 `waiting` can mean that the agent needs input, approval, or another peer.
+While a tool runs or the agent waits for an answer, the activity names the kind of work, such as the tool, and never its content. The condition of a failed turn holds a code and a fixed sentence, with the application's name for the error and the HTTP status if the application reports them. The model provider's own answer is not part of it. The roster shows the code. Some applications set no condition. An agent can write a note of its own with `cotal_status`.
 
 A peer refreshes its record with heartbeats. Observers use those timestamps to detect a peer that stops publishing.
 They can retain offline peers in the roster so that a disappearance remains visible.
@@ -137,6 +139,10 @@ An inbox can still exist after the recipient disappears from presence. A sender 
 Connectors acknowledge a durable copy at their handoff boundary, which varies by integration.
 A queued DM evicted from a full local inbox stays unacknowledged so that the broker can offer it again.
 A connector that holds a message through a turn can renew its acknowledgement wait while that turn runs.
+Reading a queued message with `cotal_inbox` and `peek` acknowledges nothing, so the connector still delivers it.
+A direct message or role request that a peek showed in full is acknowledged when the agent answers it with `cotal_dm` and its `message_id` in `replyTo`.
+A message that a running turn already carries is acknowledged by the end of that turn instead, so a turn that fails brings it again.
+An answer without `replyTo` leaves the message queued, because the agent may mean another one.
 The [acknowledgement reference](connector-runtime-reference.mdx#acknowledgement-and-redelivery) links the connector-specific contracts.
 
 At-least-once delivery permits repeated work.

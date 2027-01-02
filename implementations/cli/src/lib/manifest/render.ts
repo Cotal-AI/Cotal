@@ -51,6 +51,8 @@ export function renderTopology(p: PreparedManifest): string {
     out.push(`      ${c.dim(LABEL.allowPublish + ":")}      ${list(a.policy.allowPublish)}`);
     if (a.capabilities.length)
       out.push(`      ${c.dim("capabilities:")}      ${a.capabilities.join(", ")}${a.capabilitySource === "persona" ? c.dim(" (persona-inherited)") : ""}`);
+    // An open mesh has no file permission. On any other the person's own grant is read at the start, not here.
+    if (a.starterFiles && m.broker?.auth !== false) out.push(`      ${c.dim("files:")}      your own file permission, if you hold one ${c.dim("(capabilities: [] turns it off)")}`);
   }
 
   const inherited = renderInherited(p);

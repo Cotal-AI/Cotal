@@ -20,11 +20,12 @@ const refusedByJcode = (e: unknown): e is HarnessError => e instanceof HarnessEr
  *  Jcode's model switch can change or clear it. The switch holds `driving` until Jcode has answered
  *  it, so no turn starts in between, then calls `idle` to drive what arrived meanwhile. */
 export async function switchJcodeModel(
-  host: Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting">,
+  host: Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "isQuiesced" | "reconnecting">,
   model: string | undefined,
   variant: string | undefined,
   idle: () => void = () => {},
 ): Promise<SetModelOutput> {
+  if (host.isQuiesced?.()) throw refusal("this agent is about to sleep");
   const { client, sessionId } = host;
   if (!client || !sessionId || host.reconnecting) throw refusal("Jcode's session is not ready");
   // Jcode holds a switch asked for during a turn until that turn ends and answers only then, which

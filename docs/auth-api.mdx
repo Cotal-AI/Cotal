@@ -6,7 +6,7 @@ audience: "HTTP client authors"
 ---
 Source: [OpenAPI description](../implementations/auth/openapi.json).
 
-HTTP interface of the stock auth public listener: 12 paths and 13 operations. Public means reachable through the configured listener, not unauthenticated. This implementation surface uses Cotal native contracts and does not establish a stable cloud API. Description version 1.0.0 identifies this document, not the wire or npm package version.
+HTTP interface of the stock auth public listener: 14 paths and 15 operations. Public means reachable through the configured listener, not unauthenticated. This implementation surface uses Cotal native contracts and does not establish a stable cloud API. Description version 1.0.0 identifies this document, not the wire or npm package version.
 
 Credentials are JSON body proofs, with no loopback capability required. No CORS headers are sent. All POST routes and service authority GET reject any Origin header. Health, JWKS and mesh discovery GET permit Origin headers.
 
@@ -514,13 +514,355 @@ Content type: `application/json`.
 }
 ```
 
+## Wait for added channel access [#auth-channel-access]
+
+```http
+POST /exchange/access
+```
+
+A managed agent supplies its current channel lists and lifecycle proof. A notice carries only a revision. The initial check has 64 places and a ten-second deadline. Verified waits last up to 25 seconds, one per lifecycle, 256 per space and 2048 per host. Standing access refresh is off by default. A 503 is temporary. Respect Retry-After when supplied.
+
+### Parameters
+
+No operation parameters.
+
+### Request body
+
+The request uses the schema below.
+
+Required: yes.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/ChannelAccessRequest"
+}
+```
+
+### Responses
+
+#### HTTP 200
+
+Current result for this lifecycle.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/ChannelAccessNotice"
+}
+```
+
+#### HTTP 204
+
+No addition was observed before the wait ended. No body.
+
+#### HTTP 400
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 401
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 403
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 404
+
+Standing refresh is off or this lifecycle uses service-checked channels.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 405
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 413
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 415
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 429
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 500
+
+Server failure. An unexpected failure reaching the listener boundary returns only \{"error":"internal server error"}; details are logged server-side. A route's named server failure may include its error code and outcome.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+Example:
+
+```json
+{
+  "error": "internal server error"
+}
+```
+
+#### HTTP 503
+
+Public admission cap (64 in flight), 10 second request deadline, or a route-specific unavailable read/effect. A service authority 503 may follow a binding; retain the request identity.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+## Read the permissions of one admitted connection [#auth-channel-access-admitted]
+
+```http
+POST /exchange/access/admitted
+```
+
+The managed lifecycle proof, broker server, connection and generation must match the current native connection. A notice alone grants no access. Standing access refresh is off by default. A 503 is temporary. Respect Retry-After when supplied.
+
+### Parameters
+
+No operation parameters.
+
+### Request body
+
+The request uses the schema below.
+
+Required: yes.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/ChannelAdmissionRequest"
+}
+```
+
+### Responses
+
+#### HTTP 200
+
+Current result for this lifecycle.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/AdmittedPermissions"
+}
+```
+
+#### HTTP 400
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 401
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 403
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 404
+
+Standing refresh is off or this lifecycle uses service-checked channels.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 405
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 413
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 415
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 429
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 500
+
+Server failure. An unexpected failure reaching the listener boundary returns only \{"error":"internal server error"}; details are logged server-side. A route's named server failure may include its error code and outcome.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+Example:
+
+```json
+{
+  "error": "internal server error"
+}
+```
+
+#### HTTP 503
+
+Public admission cap (64 in flight), 10 second request deadline, or a route-specific unavailable read/effect. A service authority 503 may follow a binding; retain the request identity.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
 ## Dispatch a native manager authority request [#auth-manager-service-authority]
 
 ```http
 POST /manager-service-authority
 ```
 
-Fresh JSON idpToken derives the owner; request.actor is checked against its current interactive ledger grant. Native request kinds and phase-specific results are not a stable cloud API. Manager lifecycle prepare/activate/renew/retire, presence keeper issuance, enrollment, retirement preparation, retained validation, goal-index scan, admin authorization and run operations dispatch to their native contracts. The keepPresence operation requires the Manager's current serve epoch, registration proof, and a fresh public user nkey for a same-owner active lifecycle. The result echoes the keeper and serve epoch and returns only credentials.presenceKeeper. Stock runtime-create/runtime-status and delegated intent kinds require host interception; the HTTP wrapper currently reports those refusals as 403 (not 501). Missing IdP proof is 400; a native conflict, such as a name another lifecycle holds or a stale serve epoch, is 409; failed proof, native parser/authority/unsupported failures are 403. When prepare is refused because the actor's grant lacks the supervise scope or the instance is registered to another member, the 403 names that reason in refusal: scope-missing or instance-owned-by-another. Other 403s can omit the field, also for the same two reasons, so a client treats an absent or unknown value as no reason given. A 403 or 409 refusal is 429 instead when the peer is throttled. A temporarily unavailable run credential issuer answers 503 and does not spend the refusal budget. Origin is refused. Credential verification and other native dispatch failures share the public peer refusal budget.
+Fresh JSON idpToken derives the owner; request.actor is checked against its current interactive ledger grant. Native request kinds and phase-specific results are not a stable cloud API. Manager lifecycle prepare/activate/renew/retire, presence keeper issuance, enrollment, retirement preparation, retained validation, goal-index scan, admin authorization and run operations dispatch to their native contracts. The keepPresence operation requires the Manager's current serve epoch, registration proof, and a fresh public user nkey for a same-owner active lifecycle. The result echoes the keeper and serve epoch and returns only credentials.presenceKeeper. After activation commits, the host prepares the Manager's transfer store. The transferReader operation can prepare a missing store with a current registration proof and matching service status. A missing store under a legacy proof or a different store configuration returns 409 with code failed-precondition and spends the refusal budget. If verification is unavailable, the route returns 503 with code unavailable and does not spend the refusal budget. These 409 and 503 responses carry outcome not-executed. Stock runtime-create/runtime-status and delegated intent kinds require host interception; the HTTP wrapper currently reports those refusals as 403 (not 501). Missing IdP proof is 400; a native conflict, such as a name another lifecycle holds or a stale serve epoch, is 409; failed proof, native parser/authority/unsupported failures are 403. When prepare is refused because the actor's grant lacks the supervise scope, the instance is registered to another member, or the host ended the instance together with its owner's earlier access, the 403 names that reason in refusal: scope-missing, instance-owned-by-another or instance-retired. Other 403s can omit the field, also for the same reasons, so a client treats an absent or unknown value as no reason given. A grant that is taken away or replaced while prepare, activate, renew or a run attempt runs is a 403 too, and nothing is handed out. A 403 or 409 refusal is 429 instead when the peer is throttled. A temporarily unavailable run credential issuer answers 503 and does not spend the refusal budget. An unavailable retained-agent validation also answers 503 without spending that budget, with code unavailable and outcome not-executed. Origin is refused. Credential verification and other native dispatch failures share the public peer refusal budget.
+
+For a run attempt, a missing admission record answers 403 and names the run and endpoint. If the admission or its revocation marker cannot be read, the route answers 503 and names the run.
 
 ### Parameters
 
@@ -940,7 +1282,7 @@ Content type: `application/json`.
 POST /service-endpoint-authority
 ```
 
-Only enabled with service endpoints; otherwise 404 before all guards. Fresh JSON proof is verified by kind, never by a loopback capability. Account/space mismatch yields a native denied result. Protocol denials echo coordinates and state=denied: 401 unauthenticated/proof-mismatch; 409 conflict or registration/proposal state; 422 bad-request, closure-invalid, unsupported-runtime or unsupported; 429 resource-exhausted/rate-limited; other authority denials 403. Native envelope/parser errors are plain 400 errors. revoke and describe-view are currently unsupported (422). Transport, 5xx or unknown effects never justify changing the mutation identity. Origin is refused. registered, credential, ready and status answer 200; approval-required and pending answer 202.
+Only enabled with service endpoints; otherwise 404 before all guards. Fresh JSON proof is verified by kind, never by a loopback capability. Account/space mismatch yields a native denied result. Protocol denials echo coordinates and state=denied: 401 unauthenticated/proof-mismatch; 409 conflict or registration/proposal state; 422 bad-request, closure-invalid, registration-too-large, unsupported-runtime or unsupported; 429 resource-exhausted/rate-limited; other authority denials 403. Native envelope/parser errors are plain 400 errors. revoke and describe-view are currently unsupported (422). Transport, 5xx or unknown effects never justify changing the mutation identity. Origin is refused. registered, credential, ready and status answer 200; approval-required and pending answer 202.
 
 ### Parameters
 
@@ -949,6 +1291,8 @@ No operation parameters.
 ### Request body
 
 UTF-8 JSON; maximum 2097152 bytes. An Authorization header does not replace the JSON proof.
+
+For `register`, let `C` be the number of submitted cluster digests. The `contractArtifacts` array and the register reply's snapshot array each allow at most `max(65 * C, 2 * C + 512)` entries. The schema allowance covers an input and an output for each of the 128 possible commands, with a root and manifest for each schema. After verifying sign-in and before compiling the contract, the service checks that the encoded broker effect credential for the submitted artifacts fits within 65024 bytes. If it does not fit, the service answers `denied` with the reason `registration-too-large` (422). The refusal writes nothing and does not ask for approval. Include fewer schemas in one registration, or publish the schemas separately and leave them out.
 
 Required: yes.
 
@@ -2193,7 +2537,7 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
     },
     "refusal": {
       "type": "string",
-      "description": "Optional reason of a manager-service-authority 403: scope-missing or instance-owned-by-another. An absent or unknown value means no reason was given."
+      "description": "Optional reason of a manager-service-authority 403: scope-missing, instance-owned-by-another or instance-retired. An absent or unknown value means no reason was given."
     }
   },
   "required": [
@@ -2464,6 +2808,214 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
 }
 ```
 
+### ChannelAccessRequest
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "owner",
+    "actor",
+    "actorToken",
+    "lifecycleUid",
+    "allowSubscribe",
+    "allowPublish"
+  ],
+  "properties": {
+    "owner": {
+      "type": "string",
+      "minLength": 1
+    },
+    "actor": {
+      "type": "string",
+      "minLength": 1
+    },
+    "actorToken": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "writeOnly": true
+    },
+    "lifecycleUid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "allowSubscribe": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "allowPublish": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}
+```
+
+### ChannelAdmissionRequest
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "owner",
+    "actor",
+    "actorToken",
+    "lifecycleUid",
+    "serverId",
+    "cid",
+    "generation"
+  ],
+  "properties": {
+    "owner": {
+      "type": "string",
+      "minLength": 1
+    },
+    "actor": {
+      "type": "string",
+      "minLength": 1
+    },
+    "actorToken": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "writeOnly": true
+    },
+    "lifecycleUid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "serverId": {
+      "type": "string",
+      "pattern": "^N[A-Z2-7]{55}$"
+    },
+    "cid": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "generation": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$"
+    }
+  }
+}
+```
+
+### ChannelAccessNotice
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "revision"
+  ],
+  "properties": {
+    "revision": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}
+```
+
+### IssuedDirection
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "allow",
+    "deny"
+  ],
+  "properties": {
+    "allow": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "none",
+                "all"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "patterns"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "patterns"
+              ]
+            },
+            "patterns": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "deny": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}
+```
+
+### AdmittedPermissions
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "publish",
+    "subscribe"
+  ],
+  "properties": {
+    "publish": {
+      "$ref": "#/components/schemas/IssuedDirection"
+    },
+    "subscribe": {
+      "$ref": "#/components/schemas/IssuedDirection"
+    }
+  }
+}
+```
+
 ### ExchangeRequest
 
 ```json
@@ -2711,6 +3263,31 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
           },
           "then": {
             "$ref": "#/components/schemas/ManagerAuthorityRequest"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "manager-retained-agent-validation"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "includeRootExpiresAt": {
+                "type": "boolean",
+                "description": "When true, request the root credential expiry for this exact lifecycle. The Manager must hold the agent and pass retained-agent validation. Omit for compatibility when no expiry is needed."
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "includeRootExpiresAt": false
+            }
           }
         }
       ],
@@ -3126,6 +3703,33 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
               "presenceKeeper"
             ],
             "maxProperties": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "manager-retained-agent-validation"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "authority"
+        ],
+        "properties": {
+          "authority": {
+            "type": "object",
+            "properties": {
+              "rootExpiresAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991,
+                "description": "The current root expiry in Unix milliseconds. Returned only on opt-in when available. Omission means the expiry is unknown."
+              }
+            }
           }
         }
       }

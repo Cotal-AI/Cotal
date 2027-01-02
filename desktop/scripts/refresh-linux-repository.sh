@@ -2,11 +2,11 @@
 # Keep the published Linux repository's APT metadata valid without changing what it serves.
 #
 #   check <work-dir> <pinned-public-key.asc> <release.deb> <release.rpm>
-#     Verifies the published repository against the last released packages, those of the GitHub Latest tag in
-#     COTAL_LINUX_RELEASE_TAG: the signed index serves that version, the signed APT and RPM metadata verify with the pinned
-#     key and list exactly these packages by digest, and the address returns those bytes. Then prints refresh=true when less than
-#     the margin of validity is left, refresh=false otherwise. Any mismatch, or metadata already expired, stops the run, except
-#     that COTAL_LINUX_REPOSITORY_ALLOW_EXPIRED=true lets expired metadata through to every other check and then refresh=true.
+#     Verifies the published repository against the packages of the release in COTAL_LINUX_RELEASE_TAG, the newer of GitHub Latest
+#     and the one the repository says it serves: the signed index serves that version, the signed APT and RPM metadata verify with
+#     the pinned key and list exactly these packages by digest, and the address returns those bytes. Then prints refresh=true when
+#     less than the margin of validity is left, refresh=false otherwise. Any mismatch, or metadata already expired, stops the run,
+#     except that COTAL_LINUX_REPOSITORY_ALLOW_EXPIRED=true lets expired metadata through to every other check and then refresh=true.
 #   extend <work-dir> <pinned-public-key.asc>
 #     Re-signs the Release that check verified with a new Date and Valid-Until and nothing else changed, using the signing
 #     subkey in GNUPGHOME, and leaves the whole site to deploy in <work-dir>/site: the new Release, Release.gpg and InRelease,
@@ -69,7 +69,7 @@ verify_apt() {
   stanza=$(grep -c '^Package: ' "$index" || :)
   [[ $stanza == 1 && $(field Package "$index") == cotal ]] || fail "The published Packages does not list exactly the cotal package. $REFUSAL"
   served=$(field Version "$index")
-  [[ $served == "${tag#v}" ]] || fail "The repository serves Cotal $served, but GitHub Latest is $tag. Publish $tag to the repository first. $REFUSAL"
+  [[ $served == "${tag#v}" ]] || fail "The repository serves Cotal $served, not the released $tag. Publish $tag to the repository first. $REFUSAL"
   [[ $(field SHA256 "$index") == "$(digest "$deb")" ]] || fail "The published Packages lists another package than the release. $REFUSAL"
   need "apt/$(field Filename "$index")" "$work/pool.deb"
   [[ $(digest "$work/pool.deb") == "$(digest "$deb")" ]] || fail "The published Debian package is not the released one. $REFUSAL"
@@ -78,11 +78,7 @@ verify_apt() {
 # The one package a primary index lists: "<location> <sha256>", only when it is exactly one package named cotal.
 package_of() {
   local text
-  case $1 in
-    *.gz) text=$(zcat -- "$1") ;; *.zst) text=$(zstd -dcq -- "$1") ;; *.xz) text=$(xzcat -- "$1") ;; *.bz2) text=$(bzcat -- "$1") ;;
-    *) return 1 ;;
-  esac
-  text=$(tr '\n' ' ' <<< "$text")
+  text=$(index_text "$1" | tr '\n' ' ') || return 1
   [[ $(grep -o '<package type="rpm">' <<< "$text" | wc -l) == 1 && $text == *'<name>cotal</name>'* ]] || return 1
   printf '%s %s\n' "$(sed -n 's:.*<location href="\([^"]*\)".*:\1:p' <<< "$text")" \
     "$(sed -n 's:.*<checksum type="sha256" pkgid="YES">\([0-9a-f]\{64\}\)</checksum>.*:\1:p' <<< "$text")"
@@ -114,7 +110,7 @@ verify_rpm() {
 check() {
   (( $# == 2 )) || usage
   tag=${COTAL_LINUX_RELEASE_TAG:-}
-  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Set COTAL_LINUX_RELEASE_TAG to the GitHub Latest tag.'
+  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Set COTAL_LINUX_RELEASE_TAG to the tag of the release to check against.'
   [[ $(dpkg-deb -f "$1" Version) == "${tag#v}" ]] || fail "The downloaded Debian package is not $tag."
   [[ ! -e $site ]] || fail "The work directory already holds a site. $REFUSAL"
   mirror_apt "$site"

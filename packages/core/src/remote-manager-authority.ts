@@ -2,6 +2,7 @@ import { fromPublic } from "@nats-io/nkeys";
 import { rawDigest, canonicalJson, isContractDigest } from "./canonical.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
 import { isAccountNkey, isUserNkey } from "./identity.js";
+import type { SessionTransferReceiver } from "./session-transfer.js";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidOwnerToken, principalKey } from "./subjects.js";
 
 /** The manager-service authority operations. The request type and the host parser both read this
@@ -67,6 +68,8 @@ export interface RemoteManagerAuthorityRequest {
    * client. The host publishes exactly these after re-hashing and derives the registered surface;
    * arbitrary extra contracts are refused by closed artifact count/digest checks. */
   contractArtifacts?: unknown[];
+  /** Activate only, in response to the host's v1 capability-authorization advertisement. */
+  managerCapabilityAuthorizationVersion?: 1;
   identities: {
     supervisor: { id: string };
     executor: { id: string };
@@ -120,6 +123,8 @@ export interface RemoteManagerAuthorityMaterial {
   identities: RemoteManagerAuthorityRequest["identities"];
   /** Prepare returns the deterministic proof that the host will require on activate/renew. */
   nextRegistrationProof?: string;
+  /** An offer on prepare; a confirmation of the requested version on activate. */
+  managerCapabilityAuthorizationVersion?: 1;
   /** `prepare` returns the supervisor; `activate` returns serve+goal/session; `renew` may
    * return every credential. An absent key is absent authority, never an implicit fallback. */
   credentials: Partial<{
@@ -201,6 +206,7 @@ export interface RemoteRetainedAgentValidationRequest {
   target: { owner: string; actor: string; lifecycleUid: string };
   actorToken: string;
   sentinelCreds: string;
+  includeRootExpiresAt?: boolean;
 }
 
 /** Closed refusal reasons returned by retained-agent validation when the host confirms the target
@@ -306,6 +312,18 @@ export interface RemoteManagerAdminAuthorizationResult {
   serveEpoch: number;
   identities: RemoteManagerAuthorityRequest["identities"];
   caller: RemoteManagerAdminAuthorizationRequest["caller"];
+  authorized: boolean;
+}
+
+/** Fresh approval for the issued subject of a skills command or an agent app change on a registered computer. The kind
+ *  keeps the name of the commands it was made for. */
+export interface RemoteManagerSkillsAuthorizationRequest extends Omit<RemoteManagerAdminAuthorizationRequest, "kind" | "caller"> {
+  kind: "manager-skills-authorization";
+  subject: string;
+}
+
+export interface RemoteManagerSkillsAuthorizationResult extends RemoteManagerSkillsAuthorizationRequest {
+  owner: string;
   authorized: boolean;
 }
 
@@ -428,8 +446,11 @@ export interface RemoteManagedAgentEnrollmentResult {
     allowPublish: string[];
     /** Pinned public auth-service base URL for agent bearer exchange. */
     agentBearerExchangeUrl: string;
+    channelProfile?: "service-checked";
     /** Epoch milliseconds. A lower bound on the incarnation root expiry. An older host omits it. */
     rootExpiresAt?: number;
+    /** With the source's name of a session transfer only: the receiver the host recorded (SPEC 13.22). */
+    receiver?: SessionTransferReceiver;
   };
   /** Display-only note that the host reserved a hosted runtime intent for this agent. Older hosts
    *  omit it. It authorizes nothing: a runtime create or status is decided by its own door. */
@@ -1406,13 +1427,13 @@ export function parseRemoteDelegatedUserIntentExecutionResult(
   if (r.runtimeIntent !== undefined && JSON.stringify(r.runtimeIntent) !== '{"state":"reserved"}')
     throw new Error(`${what} returned a runtimeIntent other than { state: "reserved" }`);
   const m = r.material as Record<string, unknown> | null | undefined;
-  const materialKeys = m !== null && typeof m === "object" && !Array.isArray(m) ? Object.keys(m).sort().join(",") : "";
-  const materialClosed = materialKeys === "actor,agentBearerExchangeUrl,allowPublish,allowSubscribe,lifecycleUid,owner,sentinelCreds,subscribe"
-    || materialKeys === "actor,agentBearerExchangeUrl,allowPublish,allowSubscribe,lifecycleUid,owner,rootExpiresAt,sentinelCreds,subscribe";
+  const materialKeys = m !== null && typeof m === "object" && !Array.isArray(m) ? Object.keys(m).filter(key => key !== "rootExpiresAt" && key !== "channelProfile").sort().join(",") : "";
+  const materialClosed = materialKeys === "actor,agentBearerExchangeUrl,allowPublish,allowSubscribe,lifecycleUid,owner,sentinelCreds,subscribe";
   if (m === null || typeof m !== "object" || Array.isArray(m) || !materialClosed)
     throw new Error(`${what} returned non-closed material`);
-  if (materialKeys.includes("rootExpiresAt"))
-    parseOptionalRootExpiresAt(m.rootExpiresAt, "managed agent enrollment material");
+  parseOptionalRootExpiresAt(m.rootExpiresAt, "managed agent enrollment material");
+  if (Object.hasOwn(m, "channelProfile") && m.channelProfile !== "service-checked")
+    throw new Error(`${what} returned an unsupported channel profile. Update the issuer and Manager before starting this agent.`);
   if (m.actor !== request.execute.target.actor)
     throw new Error(`${what} returned actor "${String(m.actor)}", not the requested "${request.execute.target.actor}"`);
   if (typeof m.owner !== "string") throw new Error(`${what} material requires an owner`);

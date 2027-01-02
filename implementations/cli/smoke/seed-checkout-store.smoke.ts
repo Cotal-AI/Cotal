@@ -13,8 +13,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { writeStamp } from "../src/seed/authority.js";
-import { clearChildMarker, clearCursor, writeCursor, writePendingChildMarker } from "../src/seed/lock.js";
-import { reconcileChildPath, reconcileCursorPath, SEED_BUILTINS, seedStoreDir, seedWriterKind } from "../src/seed/paths.js";
+import { clearCursor, writeCursor } from "../src/seed/lock.js";
+import { reconcileCursorPath, SEED_BUILTINS, seedStoreDir, seedWriterKind } from "../src/seed/paths.js";
 import { reconcileSeededConnectors } from "../src/seed/reconcile.js";
 import { gcSeedStore, stageSeedPayload } from "../src/seed/store.js";
 
@@ -289,11 +289,11 @@ try {
     );
   }
 
-  // #1629: a reconcile whose `ext add` re-exec is refused leaves the seed state as it found it. This
-  // suite is not the cotal entry, so `selfArgv` refuses. `seedOne` asked only after it had journaled
-  // its crash cursor, staged the payload and written a pending child marker, and nothing cleared
-  // them, so the next boot refused as an interrupted seed. The opt-in only gets this reconcile past
-  // the checkout writer check and on to the re-exec.
+  // #1629: a reconcile whose verifier cannot be started leaves the seed state as it found it. This
+  // suite is not the cotal entry, so `selfArgv` refuses. The seed once asked only after it had journaled
+  // its crash cursor and staged the payload, and nothing cleared them, so the next boot refused as an
+  // interrupted seed. The opt-in only gets this reconcile past the checkout writer check and on to the
+  // re-exec.
   {
     process.argv[1] = realArgv1;
     sandboxXdg();
@@ -310,19 +310,13 @@ try {
     const first = await reconcileOnce();
     check("re-exec refused: a reconcile from an entry that is not cotal stops at the guard", REFUSAL.test(first), first);
     check("re-exec refused: no crash cursor is left for the next boot", !existsSync(reconcileCursorPath()), reconcileCursorPath());
-    check("re-exec refused: no pending seed-child marker is left either", !existsSync(reconcileChildPath()), reconcileChildPath());
     check("re-exec refused: no payload was staged", !existsSync(seedStoreDir()), seedStoreDir());
     const retry = await reconcileOnce();
     check("re-exec refused: the next reconcile meets the same refusal, not an interrupted seed", REFUSAL.test(retry), retry);
     // CONTROL: the absences above are read where the journal writes, in this sandbox.
     writeCursor({ nonce: "control", package: SEED_BUILTINS[0]!, phase: "add" });
-    writePendingChildMarker("control");
-    check(
-      "re-exec refused CONTROL: a cursor and a marker written in this sandbox are seen at those paths",
-      existsSync(reconcileCursorPath()) && existsSync(reconcileChildPath()),
-    );
+    check("re-exec refused CONTROL: a cursor written in this sandbox is seen at that path", existsSync(reconcileCursorPath()));
     clearCursor();
-    clearChildMarker();
   }
 } finally {
   restoreEnv();

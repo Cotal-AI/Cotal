@@ -2,27 +2,37 @@ import { drainAndClose } from "@cotal-ai/core";
 import { join, resolve } from "node:path";
 import {
   CotalEndpoint,
+  ARTIFACT_LINK_MAX_TTL_SECONDS,
+  ReadRulesWork,
   DEFAULT_SERVER,
   LEASE_TTL_MS,
+  LIVE_CHANNEL_ENDPOINT,
   accountFromCreds,
   dialerFor,
+  credsClaims,
   idFromCreds,
   isCasLoss,
   isStreamNotFound,
+  mediatedChatPublishGrant,
   parseSecretStoreIdentity,
   sameSecretStoreIdentity,
   standaloneConnectOpts,
   startTimerWriter,
   watchNativeConnection,
   type MembershipFeedHandle,
+  type LiveChannelAuthority,
+  type LiveRightsWireAuthority,
   type NativeConnectionBinding,
   type ParsedArgs,
   type SecretStore,
   type TimerWriterHandle,
 } from "@cotal-ai/core";
-import { DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, canonicalRoot, deliveryCredsKey, isWorkspaceTargetError, listenForLocalStop, loadSpaceAuth, resolveMeshTarget, soleSpaceOf, workspaceSecretStore, type MeshTarget } from "@cotal-ai/workspace";
+import { DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, canonicalRoot, deliveryCredsKey, hasUserAuthState, isWorkspaceTargetError, listenForLocalStop, loadSpaceAuth, resolveMeshTarget, soleSpaceOf, workspaceSecretStore, type MeshTarget } from "@cotal-ai/workspace";
+import { localArtifactGrantReader } from "./artifact-grant.js";
+import type { ArtifactGrantReader } from "./served-endpoints.js";
 import type { JetStreamManager } from "@nats-io/jetstream";
 import { startMembership } from "./membership.js";
+import { startConnectionReport } from "./connection-report.js";
 import { mayServeOn, leaseAction } from "./watchdog.js";
 import { DeliveryTransportHealth } from "./transport-health.js";
 import { executeEviction, executeEvictions, executePlaneLiveness, executePrincipalLiveness, validateScanTargetAdmission, type ScanTarget } from "./evict-exec.js";
@@ -30,6 +40,11 @@ import { healConnectionEvictor } from "./sys-creds.js";
 import { acquireShardLease, ownLeaseReader, requireReachableBroker } from "./delivery-startup.js";
 import { checkServeNames, parseServeFlag, resolveArtifactStore, SERVED_ENDPOINT_NAMES, ServedEndpoints } from "./served-endpoints.js";
 import { artifactsServedEndpoint } from "./artifacts-endpoint.js";
+import { confirmReadRules } from "./confirm-read-rules.js";
+import { liveChannelEndpoint, withLiveChannelReadRules } from "./live-channel-endpoint.js";
+import { LiveFollow } from "./live-follow.js";
+import type { LiveArtifactIngress } from "./live-artifact-ingress.js";
+import { authorizeArtifactChannel, channelAdmission } from "./live-channel-broker.js";
 // The default artifact store registers itself when this module loads, so every entry into the daemon
 // (index, this module, a hosted composition) finds it without importing the package index.
 import "./stores/jetstream-store.js";
@@ -135,9 +150,27 @@ export interface DeliveryServiceHandle extends HostedServiceHandle {
   nativeConnections(): DeliveryNativeConnection[];
 }
 
+interface DeliveryArtifactAuthority {
+  /** Require a current grant reader for a hosted user-auth binding. */
+  userAuthArtifacts?: boolean;
+  authorizeArtifacts?: ArtifactGrantReader;
+  liveArtifacts?: LiveArtifactIngress;
+}
+
+interface DeliveryLiveChannelInputs {
+  authority: LiveChannelAuthority;
+  expectedServerIds: readonly string[];
+  post?: true;
+  rights?: LiveRightsWireAuthority;
+  ask?: true;
+  follow?: true;
+}
+
+type DeliveryHostedInputs = HostedContextInputs & DeliveryArtifactAuthority & { liveChannels?: DeliveryLiveChannelInputs; readRules?: import("@cotal-ai/core").ReadRules };
+
 /** Start one independently owned delivery context. No cwd, process signal, pidfile, or exit
  * policy is borrowed from the CLI runner. The caller owns its explicit state path and store. */
-export async function startDeliveryService(inputs: HostedContextInputs): Promise<DeliveryServiceHandle> {
+export async function startDeliveryService(inputs: DeliveryHostedInputs): Promise<DeliveryServiceHandle> {
   if (!inputs.context.accountPublicKey || !inputs.context.lifecycleUid || !inputs.space || !inputs.servers || !inputs.stateDir)
     throw new Error("delivery: hosted context needs an account, lifecycle, space, server and stateDir");
   if (inputs.store.identity === undefined)
@@ -166,10 +199,11 @@ export async function startDeliveryService(inputs: HostedContextInputs): Promise
   }
 }
 
-/** Where a delivery context writes its lines: `out` for the lines the CLI prints on stdout, `err` for
- *  every other line. A lane prefixes both with its space; the CLI and hosted entries print as is. */
+/** A delivery context writes `out` to stdout and `err` to stderr. The CLI and hosted entries print
+ *  both as given. A multi-space host prefixes each lane's lines with its space. The hourly connection
+ *  report has no space prefix, with one line per space per hour. */
 export interface DeliveryLog {
-  out(line: string): void;
+  out(line: string, options?: { anonymous?: boolean }): void;
   err(line: string): void;
 }
 
@@ -241,7 +275,7 @@ type DeliveryStatus = { state: "ready" | "draining" } | { state: "unavailable"; 
  *  host chose, through the same sources the CLI reads. */
 type DeliveryOwner =
   | { kind: "cli" }
-  | { kind: "hosted"; inputs: HostedContextInputs }
+  | { kind: "hosted"; inputs: DeliveryHostedInputs }
   | { kind: "lane"; root: string; log: DeliveryLog; kickAuthority?: KickAuthority; serve?: readonly string[] };
 
 /** Every entry gets the same result, so a start-up path that hands back nothing fails to compile.
@@ -284,12 +318,21 @@ async function runStartedDelivery(
   // Space comes from --space (the CLI passes it). Only --dev-mint may derive it from the local signer.
   const space = v.space ?? (v["dev-mint"] !== undefined ? soleSpaceOf(authDir(root)) : undefined);
   if (!space) throw new Error("delivery: --space is required (the scoped creds file does not encode it)");
+  const liveChannels = hosted?.liveChannels;
+  const expectedServerIds = new Set(liveChannels?.expectedServerIds);
+  if (serveNames.includes(LIVE_CHANNEL_ENDPOINT) && (!liveChannels || expectedServerIds.size === 0 ||
+      expectedServerIds.size !== liveChannels.expectedServerIds.length || [...expectedServerIds].some(id => !/^N[A-Z2-7]{55}$/.test(id))))
+    throw new Error("delivery: live channels require trusted authority and the expected broker server IDs");
+  if (liveChannels?.follow === true && !store) throw new Error("delivery: waiting reads require the hosted membership store");
   // The artifact store, resolved from the space's binding before anything is dialed; a bad binding stops the daemon here.
   const artifactStore = serveNames.includes("artifacts") ? await resolveArtifactStore(store ?? workspaceSecretStore(root), space, (line) => log.err(line), { installed: store === undefined }) : undefined;
+  const readWork = hosted?.readRules && new ReadRulesWork();
   const credsSrc = resolveCredsStore(v, space, root, store);
   if (v.creds !== undefined)
     assertUninjectedCredsSharesCwdRoot({ injected: credsSrc.injected, credsPath: resolve(v.creds), cwdRoot: root, via: v.root !== undefined ? "--root" : "process cwd" });
   const creds = await loadDeliveryCreds(credsSrc, v, root, space); // pre-minted scoped cred; NO signer/loadSpaceAuth in this path
+  if (liveChannels?.post && !credsClaims(creds.initial).nats?.pub?.allow?.includes(mediatedChatPublishGrant(space)))
+    throw new Error("delivery: live channel posting requires the isolated delivery post publish row");
   if (hosted !== undefined && accountFromCreds(creds.initial) !== hosted.context.accountPublicKey)
     throw new Error("delivery: scoped credential account does not match the assigned hosted context");
 
@@ -509,6 +552,7 @@ async function runStartedDelivery(
   /** Set once close() released the lease and proved every connection closed. */
   let closedClean = false;
   let membership: MembershipFeedHandle | undefined;
+  const connectionReport = startConnectionReport((line) => log.out(line, { anonymous: true }));
   /** The endpoints this daemon was asked to serve; built once Plane-3 is about to bind. Declared here
    *  so a close during start-up can read it before it exists. */
   let served: ServedEndpoints | undefined;
@@ -601,6 +645,7 @@ async function runStartedDelivery(
   const close = (): Promise<void> => {
     if (closePromise !== undefined) return closePromise;
     stopping = true;
+    connectionReport.stop();
     clearTimeout(membershipRetry);
     if (renew !== undefined) clearInterval(renew);
     health.stop();
@@ -714,19 +759,59 @@ async function runStartedDelivery(
 
   // Built only when asked. The signer holder writes each endpoint's material into the store the
   // delivery credential comes from, and the daemon reads it back on every adoption.
+  const localUserAuth = serveNames.length !== 0 && store === undefined && hasUserAuthState(root, space, { readOnly: true });
+  const readFileGrant = hosted?.authorizeArtifacts ??
+    (localUserAuth && registered?.userAuth?.remote !== true ? localArtifactGrantReader(root, space)
+      : hosted?.userAuthArtifacts || registered?.mode === "user" ? async () => "unavailable" as const : undefined);
+  const liveAdmission = liveChannels && withLiveChannelReadRules(
+    channelAdmission(server, scanTarget, liveChannels.authority, expectedServerIds), hosted?.readRules);
+  const follow = liveChannels?.follow === true && liveAdmission && store ? new LiveFollow(ep, liveAdmission, store) : undefined;
   served = serveNames.length === 0 ? undefined : new ServedEndpoints({
-    space, servers: server, tls, names: serveNames, catalog: artifactStore === undefined ? {} : { artifacts: (ctx) => artifactsServedEndpoint(ctx, artifactStore) },
+    space, servers: server, tls, names: serveNames, catalog: {
+      ...(artifactStore && { artifacts: (ctx) => artifactsServedEndpoint(ctx, artifactStore, hosted?.liveArtifacts, readWork) }),
+      ...(liveChannels && liveAdmission && { [LIVE_CHANNEL_ENDPOINT]: () => liveChannelEndpoint(ep, liveAdmission, {
+          post: liveChannels.post, rights: liveChannels.rights, ask: liveChannels.ask, readWork, follow,
+        }) }),
+    },
     store: store ?? workspaceSecretStore(root),
     delivery: ep,
+    authorizeArtifacts: readFileGrant,
+    authorizeChannelRead: liveAdmission && ((context, channel, guard) => authorizeArtifactChannel(liveAdmission, context, channel, guard)),
     log: (line) => log.err(line),
   });
   const servedNow = served;
+  const confirm = hosted?.readRules && readWork && confirmReadRules({ rules: hosted.readRules, work: readWork,
+    async holder() {
+      if (stopping) return undefined;
+      const lease = await ep.readDeliveryLeaseEntry(shard);
+      if (!lease?.info.incarnation || !ep.ownsDeliveryLease(lease.info)) return undefined;
+      if (!startedUp || !lease.info.ready) throw new Error("confirmReadRules: the delivery holder is not ready");
+      const [binding, ...others] = ep.nativeConnections();
+      if (!binding || others.length) throw new Error("confirmReadRules: the delivery holder's connection is unsettled");
+      return { ...binding, incarnation: lease.info.incarnation, acquiredAt: lease.info.acquiredAt };
+    },
+    async closePredecessors() {
+      const { owner, actor } = ep.principal;
+      // The timer writer presents the endpoint's own credential. Every other connection under it is an earlier daemon's.
+      const own = nativeConnections().filter(({ label }) => label === "endpoint" || label === "timer-writer")
+        .map(({ serverId, cid }) => ({ serverId, cid }));
+      const [result] = await executeEvictions(server, scanTarget, [`${owner}.${actor}`], "confirmReadRules", kickAuthority, undefined, [ownId], own);
+      return result?.verifiedGone === true && result.scanComplete && result.remaining === 0;
+    },
+    retryWaitingFollows: () => follow?.retryWaiting(),
+    predecessorLinkLifetimeMs: artifactStore?.direct === true ? ARTIFACT_LINK_MAX_TTL_SECONDS * 1000 : 0,
+  });
 
   // Host Plane-3 (fan-out writer + trusted reader) AND serve the ctl.delivery runtime durable ops. The
   // reader re-authorizes each entry against the durable ACL registry, read FRESH per entry. The
   // delivery-admin rail's `reloadCreds` (explicit class-2 adoption) also reloads the membership feed's
   // rw connection via this hook.
   await ep.startPlane3((owner, lifecycleUid) => ep.aclForOwner(owner, lifecycleUid), {
+    readRules: hosted?.readRules,
+    readRulesWork: readWork,
+    confirmReadRules: confirm,
+    ...(follow ? { onRetainedChat: (channel: string, sequence: number) => follow.wake(channel, sequence) } : {}),
+    channelProfile: liveChannels?.authority.channelProfile,
     readPluginChannelAuthority: true,
     reloadMembershipCreds: async (expected?: string) => {
       if (!membership) {
@@ -795,7 +880,7 @@ async function runStartedDelivery(
     // creds, so a wrong root was wrong for both) and a hosted composition has none.
     try {
       const { handle, down } = await startMembership(
-        { space, server, tls, accountId: scanTarget.expectedAccount, root },
+        { space, server, tls, accountId: scanTarget.expectedAccount, root, onConnectionSweep: connectionReport.observe },
         store,
         log,
       );
@@ -888,6 +973,7 @@ async function runStartedDelivery(
     if (stopping) return;
     stopping = true;
     clearTimeout(membershipRetry);
+    connectionReport.stop();
     if (renew !== undefined) clearInterval(renew);
     health.stop();
     stopLeaseWatch?.();

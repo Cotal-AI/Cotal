@@ -4,6 +4,7 @@
  * what the agent-secret and conversation-resume arms read, and it goes through `partialCtx`, the one helper both this file and the door rig use for a partial handler context.
  */
 import { createServer } from "node:http";
+import { ConnectLimiter } from "../src/connect-limit.js";
 import { createUserTokenIssuer, generateSigningKey, type UserTokenIssuer } from "../src/issuer.js";
 import { LOOPBACK_POLICY, handleExchange } from "../src/service-exchange-routes.js";
 import type { HandlerCtx } from "../src/service.js";
@@ -25,7 +26,7 @@ export async function postExchange(where: Where, body: unknown, o: { plugins?: b
   const issuer = await rigIssuer();
   const ctx = partialCtx<HandlerCtx>({ cap: CAP, failures: [], badCaps: [], space: where.space, dir: where.dir, issuer,
     resolvePluginChannelState: async () => ({ enabled: o.plugins ?? false }),
-    connectLimiter: { check: () => {} }, mintConnectCredential: o.mint ?? (async () => "rigcredential") });
+    connectLimiter: new ConnectLimiter(), mintConnectCredential: o.mint ?? (async () => "rigcredential") });
   const server = createServer((req, res) => {
     handleExchange(req, res, ctx, LOOPBACK_POLICY).catch((e: unknown) => { res.writeHead(500); res.end(JSON.stringify({ error: `rig defect, not a finding: ${e instanceof Error ? e.message : String(e)}` })); });
   });

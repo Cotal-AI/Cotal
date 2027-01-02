@@ -12,9 +12,11 @@ import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpo
 import { openVerified } from "./client.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { nativeRun, stopIncomplete } from "./install-native-run.js";
+import { readSourceEdit } from "./install-source-edit.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
-import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan, type UnitReceipt } from "./install.js";
+import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, resumeSourceEdit, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan, type UnitReceipt } from "./install.js";
 import { system32 } from "./install-win32.js";
+import { assertServiceNodeRuns } from "./install-service-node.js";
 import { claimSuspendableServiceRepairLock, startSystemdDaemonUnit } from "./startup-recovery.js";
 import { clearPersonStop, markPersonStop, personStopped } from "./install-linux-autostart.js";
 export { clearPersonStop, personStopped } from "./install-linux-autostart.js";
@@ -23,6 +25,7 @@ export { clearPersonStop, personStopped } from "./install-linux-autostart.js";
  *  `resume` turns automatic start back on. `cotal daemon start`, setup and the app's Start pass it,
  *  so a service the person stopped starts again and stays set to start on its own. */
 export async function startInstalled(paths: DaemonPaths, daemonHome: string | undefined, expectedVersion?: string, report?: (detail: string) => void, resume = false, probe?: { service?: NativeService; windows?: true; windowsFailure?: unknown }, resumeAccountInstall?: boolean, restoreRegistration = false): Promise<DaemonStartPlan> {
+  if (process.platform === "linux" && !readSourceEdit(paths.state)?.retainedMove) await resumeSourceEdit(paths, daemonHome);
   const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"));
   try {
   assertDesktopSetupComplete();
@@ -33,8 +36,10 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
       if (resume) clearPersonStop(paths);
       return started;
     } catch (error) {
-      if (!(error instanceof CommandFailure) || (error.cause !== "disabled" && error.cause !== "enabled")) throw error;
+      if (!(error instanceof CommandFailure) || (error.cause !== "disabled" && error.cause !== "enabled" && error.cause !== "untouched" && error.cause !== "unread")) throw error;
       const message = error.message;
+      if (error.cause === "untouched") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `${message}. Automatic start is still on, so Windows tries again within a minute.`, { remedy: "run `cotal daemon status` to see whether it runs by then", native: error.native, cause: error });
+      if (error.cause === "unread") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `${message}. Cotal couldn't check whether automatic start is still on.`, { remedy: "run `cotal daemon status` to see whether it runs", native: error.native, cause: error });
       const settled = error.cause === "disabled";
       const ended = settled
         ? `Nothing was started. ${message} Automatic start is off. Run \`cotal daemon start\` again.`
@@ -46,6 +51,8 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
   const recorded = recordedUnit(paths, daemonHome);
   const { receipt, plan } = recorded;
   const service = probe?.service ?? recorded.service;
+  // It would only fail and be tried again and again, so nothing is turned on for it.
+  if (!service) assertServiceNodeRuns(paths, receipt, daemonHome);
   let automaticOn = false;
   if (!service && resume && process.platform === "linux") {
     let state = resumeAccountInstall ? prepareLinuxAccountResume(recorded) : undefined;
@@ -118,11 +125,12 @@ export interface StoppedService extends UninstallPlan {
   readonly unconfirmed: readonly string[];
 }
 
-/** The recorded service. A change to it that is unfinished or still running does not keep a stop from reading what is recorded. */
+/** The recorded service. A change to it that is unfinished or still running does not keep a stop from reading what is recorded, and
+ *  neither does a folder on the way to its file that other accounts can change. The file itself still has to be the recorded one. */
 export function serviceToStop(paths: DaemonPaths, daemonHome: string | undefined, recover = false): ReturnType<typeof recordedUnit> {
   try { return recordedUnit(paths, daemonHome, undefined, recover); }
   catch (error) {
-    try { return recordedUnit(paths, daemonHome, undefined, recover, true); }
+    try { return recordedUnit(paths, daemonHome, undefined, recover, true, undefined, undefined, true); }
     catch { throw error; }
   }
 }
@@ -139,6 +147,18 @@ export async function serviceEnded(paths: DaemonPaths, waitMs: number): Promise<
     if (Date.now() >= deadline) return false;
     await delay(100);
   }
+}
+
+/** Whether the recorded service has ended, for a caller that gets no answer from it. A terminal with another `XDG_RUNTIME_DIR` gets
+ *  none from a running service either, so only the lock and the system together prove it. What can't be read proves nothing. */
+export async function recordedServiceEnded(paths: DaemonPaths, daemonHome: string | undefined): Promise<boolean> {
+  try {
+    const { receipt, service } = serviceToStop(paths, daemonHome, true);
+    if (!await serviceEnded(paths, 0)) return false;
+    if (service) return service.stopped(receipt);
+    const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", receipt.unit, "--property=ActiveState", "--value"], daemonUserServiceEnv());
+    return read.status === 0 && ["inactive", "failed"].includes(read.stdout.trim());
+  } catch { return false; }
 }
 
 /** End the process that holds this home's lifetime lock, and no other: its start time has to match the one it recorded. */
@@ -170,7 +190,7 @@ function turnOffAutostart(service: NativeService | undefined, receipt: UnitRecei
   } catch { return "unknown"; }
 }
 
-/** Ask the running service to end. Windows ends a task without letting its process finish, so Cotal asks first. */
+/** Deliver the person's request on the owning service's verified control channel before native stop. */
 async function askServiceToEnd(paths: DaemonPaths): Promise<void> {
   const socket = await openVerified({ paths, timeoutMs: 5000 });
   socket.on("error", () => {});
@@ -179,13 +199,12 @@ async function askServiceToEnd(paths: DaemonPaths): Promise<void> {
     // The service may close the connection as its answer.
     await requestInstalledDaemon(socket, "daemon-stop", true).catch(() => undefined);
   } finally { socket.destroy(); }
-  await serviceEnded(paths, STOP_GRACE_MS);
 }
 
 async function endNatively(paths: DaemonPaths, service: NativeService | undefined, receipt: UnitReceipt): Promise<void> {
+  await askServiceToEnd(paths).catch(() => undefined);
   if (service) {
     // A service that cannot be asked is ended without its answer.
-    if (service.mechanism === "scheduled-task") await askServiceToEnd(paths).catch(() => undefined);
     await service.finishStop(receipt);
     return;
   }
@@ -196,11 +215,13 @@ async function endNatively(paths: DaemonPaths, service: NativeService | undefine
 /** Stop the recorded service because a person asked for it. This does not depend on what the service answers, on its agents or on
  *  another change that is still running: a service that does not end by itself in time has its process ended. It refuses only when
  *  the service registered with the system is not the recorded one. The installation, the sign-in and the spaces stay, and
- *  `cotal daemon start` turns automatic start back on. An update never uses this. */
-export async function stopInstalled(paths: DaemonPaths, daemonHome: string | undefined, serviceOverride?: NativeService): Promise<StoppedService> {
-  const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"), { waitMs: STOP_LOCK_WAIT_MS }).catch(() => undefined);
+ *  `cotal daemon start` turns automatic start back on. An update never uses this. `allowed` may still refuse before anything changes.
+ *  `locked` is a caller that holds the service lock already. */
+export async function stopInstalled(paths: DaemonPaths, daemonHome: string | undefined, serviceOverride?: NativeService, allowed?: () => void, locked = false): Promise<StoppedService> {
+  const lock = locked ? undefined : await acquireLockAsync(join(paths.state, "service-repair.lock"), { waitMs: STOP_LOCK_WAIT_MS }).catch(() => undefined);
   try {
     const recorded = serviceToStop(paths, daemonHome);
+    allowed?.();
     const { receipt, plan } = recorded;
     const service = serviceOverride ?? recorded.service;
     let autostart = turnOffAutostart(service, receipt);

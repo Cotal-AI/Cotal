@@ -12,6 +12,7 @@ import { readFileSync, statSync } from "node:fs";
 import { X509Certificate, createPrivateKey } from "node:crypto";
 import net from "node:net";
 import tls from "node:tls";
+import { slowConnectWithin } from "./slow-connects.js";
 
 /** How the broker serves its client port. Every `serverConfig` render must state one explicitly. */
 export type BrokerTransport =
@@ -179,7 +180,7 @@ export async function probeServedCert(opts: {
   // because it reports success while the served leaf is stale — the exact failure this helper
   // exists to detect.
   const { info, socket } = await new Promise<{ info: Record<string, unknown>; socket: net.Socket }>((resolve, reject) => {
-    const sock = net.connect(opts.port, opts.host);
+    const sock = net.connect({ port: opts.port, host: opts.host, ...slowConnectWithin(timeoutMs) });
     let buf = "";
     const fail = (m: string) => { sock.destroy(); reject(new TlsMaterialError(m)); };
     sock.setTimeout(timeoutMs, () => fail(`no NATS INFO from ${opts.host}:${opts.port} within ${timeoutMs}ms`));

@@ -19,6 +19,7 @@ const encode = (value: unknown) => enc.encode(canonicalJson(value));
 const journalKey = (target: LinkTarget) => `agentlinkjournal.${target.agentUid}.${target.operationId}`;
 const bindingKey = (lifecycleUid: string) => `agentlinkbinding.${lifecycleUid}`;
 const winnerKey = (agentUid: string) => `agentlinkwinner.${agentUid}`;
+const adoptedKey = (lifecycleUid: string) => `agentlinkadopted.${lifecycleUid}`;
 type Run = { owner: string; actor: string; lifecycleUid: string };
 type SavedJournal = { row: LinkJournal; revision: number };
 
@@ -46,16 +47,15 @@ async function createExact(kv: KV, key: string, value: unknown): Promise<number>
 }
 
 /**
- * The admission gate for a root mint. An unbound lifecycle mints as before. A bound one needs the
- * switch on, which this release's reader never returns, so a bound lifecycle holds.
+ * The admission gate for a root mint. An unbound lifecycle mints as before. A bound one gets its root
+ * only with its committed link, whatever the switch says: the switch decides whether an ID is drawn,
+ * never whether one that was drawn counts.
  */
 export async function agentLinkAdmission(reg: LifecycleRegistry, lifecycleUid: string): Promise<"unbound" | "bound"> {
-  if (!await entry(registryStores(reg).authKv, bindingKey(lifecycleUid))) return "unbound";
-  if (!(await readAgentLinkSwitch(reg)).enabled) return refuseLink("is held: linking is not enabled in this space");
-  return "bound";
+  return await entry(registryStores(reg).authKv, bindingKey(lifecycleUid)) ? "bound" : "unbound";
 }
 
-/** Absent means off. This release reads only the off shape; it cannot serve an enabled space. */
+/** Whether the authority draws a permanent ID for a lifecycle that has none. Absent means off. */
 export async function readAgentLinkSwitch(reg: LifecycleRegistry): Promise<{ enabled: boolean; revision: number }> {
   const { authKv } = registryStores(reg);
   const found = await entry(authKv, "agentlink.enable");
@@ -65,8 +65,7 @@ export async function readAgentLinkSwitch(reg: LifecycleRegistry): Promise<{ ena
       (row as { v?: unknown }).v !== 1 || typeof (row as { enabled?: unknown }).enabled !== "boolean") {
     return refuseLink("switch has an unsupported shape");
   }
-  if ((row as { enabled: boolean }).enabled) return refuseLink("switch is enabled, which this release cannot serve");
-  return { enabled: false, revision: found.revision };
+  return { enabled: (row as { enabled: boolean }).enabled, revision: found.revision };
 }
 
 export function readAgentLinkJournal(reg: LifecycleRegistry, expected: LinkTarget) {
@@ -228,17 +227,58 @@ async function replaceWinner(kv: KV, value: LinkTarget & Record<string, unknown>
   }
 }
 
-/** The exact journal a bound lifecycle's binding names, with its proof pin checked. */
-async function boundJournal(reg: LifecycleRegistry, run: Run): Promise<{ target: LinkTarget; journal: SavedJournal }> {
+/** The link a lifecycle's stored binding names. Undefined only when no binding was ever written. */
+async function storedBinding(reg: LifecycleRegistry, run: Run): Promise<{ target: LinkTarget; revision: number } | undefined> {
   const { authKv, space } = registryStores(reg);
   const binding = await entry(authKv, bindingKey(run.lifecycleUid));
-  if (!binding) return refuseLink("has no binding for this lifecycle");
+  if (!binding) return undefined;
   const named = readJson(binding.value);
   if (!named || typeof named !== "object") return refuseLink("has an invalid binding row");
   const target = linkTarget(named as LinkTarget, space);
   if (target.owner !== run.owner || target.actor !== run.actor || target.lifecycleUid !== run.lifecycleUid) {
     return refuseLink("binding names another run");
   }
+  return { target, revision: binding.revision };
+}
+
+/** The link this lifecycle is bound to. A stop between the binding and its journal is finished first. */
+export async function boundAgentLink(reg: LifecycleRegistry, run: Run): Promise<LinkTarget | undefined> {
+  const binding = await storedBinding(reg, run);
+  if (!binding) return undefined;
+  const { target } = binding;
+  const journal = await descriptor(registryStores(reg).authKv, target);
+  if (!journal) return refuseLink("binding has no journal");
+  if (journal.row.stage === "reserved") await bindAgentLinkIncarnation(reg, target, journal.row.authorization.proofDigest, journal.row.custody);
+  return target;
+}
+
+/** Whether a link of this ID was ever committed or was being committed. Its binding was written before any of these rows. */
+export async function agentLinkWasCommitted(reg: LifecycleRegistry, agentUid: string): Promise<boolean> {
+  const { authKv } = registryStores(reg);
+  const rows = await Promise.all([agentIdentityKey(agentUid), agentChainKey(agentUid), winnerKey(agentUid)].map(key => entry(authKv, key)));
+  return rows.some(row => row !== null);
+}
+
+/** Record in a store that a restore left empty that its operator adopted it and that this exact link was one of those it
+ *  lost. A sign-in never writes this row, and links nothing again without it. */
+export async function adoptAgentLink(reg: LifecycleRegistry, link: LinkTarget): Promise<void> {
+  const { authKv, space } = registryStores(reg);
+  await createExact(authKv, adoptedKey(link.lifecycleUid), { v: 1, ...linkTarget(link, space) });
+}
+
+/** Whether the operator's adoption of this store recorded exactly this link. */
+export async function agentLinkWasAdopted(reg: LifecycleRegistry, link: LinkTarget): Promise<boolean> {
+  const { authKv, space } = registryStores(reg);
+  const found = await entry(authKv, adoptedKey(link.lifecycleUid));
+  return !!found && canonicalJson(readJson(found.value)) === canonicalJson({ v: 1, ...linkTarget(link, space) });
+}
+
+/** The exact journal a bound lifecycle's binding names, with its proof pin checked. */
+async function boundJournal(reg: LifecycleRegistry, run: Run): Promise<{ target: LinkTarget; journal: SavedJournal }> {
+  const { authKv } = registryStores(reg);
+  const binding = await storedBinding(reg, run);
+  if (!binding) return refuseLink("has no binding for this lifecycle");
+  const { target } = binding;
   const found = await descriptor(authKv, target);
   if (!found) return refuseLink("binding has no journal");
   const journal = await authorizedJournal(authKv, target, found.row.authorization.proofDigest);
@@ -329,9 +369,11 @@ async function nextIdentity(reg: LifecycleRegistry, row: LinkJournal, observed: 
     if (row.linkSeq !== 1 || row.expectedIdentityRevision !== 0) return refuseLink("expects an identity record that is absent");
     return firstIdentity(row, now);
   }
+  const authority = row.authorization.kind;
+  if (authority === "mint") return refuseLink("finds an identity record for an ID drawn at this sign-in");
   const predecessor = await predecessorSettlement(reg, observed.record);
   const decision = decideAgentLink(observed.record, {
-    agentUid: row.agentUid, owner: row.owner, authority: row.authorization.kind, actor: row.actor,
+    agentUid: row.agentUid, owner: row.owner, authority, actor: row.actor,
     lifecycleUid: row.lifecycleUid, now, operationId: row.operationId, predecessor,
     // A settled predecessor's winner does not occupy the ID. This operation's bound journal is
     // the pending claim, and the identity CAS below at the journal's revision is its fence.
@@ -391,6 +433,16 @@ async function currentPins(reg: LifecycleRegistry, row: LinkJournal, identityRev
   return releasePins({ rootId, identityRevision, headRevision: head.revision, gateRevision: gate.revision, rootRevision: root.revision });
 }
 
+/** How far a run has come: `unminted` before its head names a root, `stands` while its head, its gate and that root are live. */
+export async function agentRunState(reg: LifecycleRegistry, run: Run, now: number): Promise<"unminted" | "stands" | "ended"> {
+  const [head, gate] = await Promise.all([readLifecycleHeadForOperation(reg, run.owner, run.actor), observeGate(reg, run.lifecycleUid)]);
+  if (head?.mapping.lifecycleUid !== run.lifecycleUid || head.mapping.currentCredentialId === undefined) return "unminted";
+  const key = credRowKey(run.lifecycleUid, head.mapping.currentCredentialId);
+  const root = await entry(registryStores(reg).authKv, key);
+  const row = root ? parseLedgerRow(root.value, key) : undefined;
+  return head.mapping.state === "active" && gate?.row.state === "open" && row?.state === "active" && row.exp > now ? "stands" : "ended";
+}
+
 /** Create `agentchain.<agentUid>`. It is never rewritten: a retry is byte-identical, any other content conflicts. */
 function createChain(kv: KV, agentUid: string, startChain: AgentChainEntry[]): Promise<number> {
   return createExact(kv, agentChainKey(agentUid), { v: 1, agentUid, startChain });
@@ -427,17 +479,33 @@ async function fenceFirstLink(kv: KV, target: LinkTarget, row: LinkJournal): Pro
  * pin, reservation, journal and binding were written before the commit and stay.
  * Each step is create-only or revision-pinned, so a crash between them is finished by an exact
  * retry or refused. The chain goes first, so an identity record never exists without its chain.
+ * A sibling sign-in of the same run can move the gate, the journal or the winner in between, so a
+ * refusal is decided again on fresh reads, three times at most.
  */
 export async function commitAgentLinkAtRootMint(reg: LifecycleRegistry, run: Run, now: number): Promise<number> {
   if (!Number.isSafeInteger(now) || now < 1) return refuseLink("requires a valid authority clock");
+  for (let attempt = 1; ; attempt++) {
+    try { return await commitBoundLink(reg, run, now); }
+    catch (error) {
+      if (attempt === 3 || !(error instanceof EpEnvelopeError) || (error.code !== "failed-precondition" && error.code !== "conflict")) throw error;
+    }
+  }
+}
+
+async function commitBoundLink(reg: LifecycleRegistry, run: Run, now: number): Promise<number> {
   const { authKv } = registryStores(reg);
   const { target, journal } = await boundJournal(reg, run);
   const committed = await committedWinner(authKv, journal.row);
-  if (committed !== undefined) return committed;
+  if (committed !== undefined) {
+    if (await agentRunState(reg, run, now) !== "stands") return refuseLink("names a run that has ended");
+    return committed;
+  }
   if (journal.row.linkSeq === 1) await fenceFirstLink(authKv, target, journal.row);
   if (journal.row.startChain !== undefined) await createChain(authKv, journal.row.agentUid, journal.row.startChain);
   const identityRevision = await commitIdentity(reg, journal.row, now);
-  // A prepared release keeps its pins; recordAgentLinkWinner refuses unless they still hold.
-  const pins = journal.row.stage === "release-prepared" ? journal.row.pins : await currentPins(reg, journal.row, identityRevision);
+  const pins = await currentPins(reg, journal.row, identityRevision);
+  // No winner was written from the prepared pins, so a stop there is finished with the pins that hold now.
+  if (journal.row.stage === "release-prepared" && canonicalJson(journal.row.pins) !== canonicalJson(pins))
+    await updateJournal(authKv, target, { ...journal.row, pins }, journal.revision);
   return recordAgentLinkWinner(reg, target, journal.row.authorization.proofDigest, pins, now);
 }

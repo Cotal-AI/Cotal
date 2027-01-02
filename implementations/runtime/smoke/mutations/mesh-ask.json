@@ -72,8 +72,8 @@
     {
       "name": "the run driver's answer door refuses ask entries",
       "file": "packages/lang/src/pause-token.ts",
-      "find": "  if (!records.some((e) => e.hold !== undefined) && entry.kind !== \"checkpoint\" && entry.kind !== \"ask\")\n    throw new CheckpointNotOpen(runId, stepKey, \"not-a-checkpoint\");",
-      "replace": "  if (!records.some((e) => e.hold !== undefined) && entry.kind !== \"checkpoint\")\n    throw new CheckpointNotOpen(runId, stepKey, \"not-a-checkpoint\");",
+      "find": "  if (!records.some((e) => e.hold !== undefined) && entry.kind !== \"checkpoint\" && entry.kind !== \"ask\")\n    throw new CheckpointNotOpen(runId, stepKey, entry.kind === \"turn\" ? \"turn\" : \"not-a-checkpoint\");",
+      "replace": "  if (!records.some((e) => e.hold !== undefined) && entry.kind !== \"checkpoint\")\n    throw new CheckpointNotOpen(runId, stepKey, entry.kind === \"turn\" ? \"turn\" : \"not-a-checkpoint\");",
       "expectRed": "the run completes",
       "cell": "the run completes",
       "note": "The one door an answer has, closed to ask: nothing on the mesh can ever answer one. Measured 2026-09-02: thirteen reds — every driven block's answer is refused and its run parks to the block deadline; 15 passed, 13 failed, the suite reaching its own exit.",

@@ -1,7 +1,8 @@
 import { clearWindowsUpdateAfterManualSuccess } from "./update-windows-state.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { hasDuplicateNames, mkSecretDir, oneLine, writeSecretFileAtomic } from "@cotal-ai/core";
+import { hasDuplicateNames, oneLine, writeSecretFileAtomic } from "@cotal-ai/core";
+import { keepPrivateDir } from "./private-dir.js";
 import { homeCotalDir } from "./cotal-home.js";
 import { recoveryOwner, recoverySnapshotProblem } from "./update-recovery.js";
 import { readLocalRecordSource, shellPath } from "./local-record-source.js";
@@ -18,13 +19,23 @@ export function isWorkflowUpdateWait(reason: string | undefined): reason is `${t
   return reason?.startsWith(workflowUpdatePrefix) === true;
 }
 
+/** The background service was already down before the update, so its start doesn't decide whether the update is kept. The new version starts it as its last step. */
+export interface ServiceDown {
+  /** Digest of the service definition that this was read for. */
+  readonly unitSha256: string;
+  /** The updater reads `left` when the new version has ended. */
+  readonly parentReports?: true;
+  /** Set by the new version when something is left to do for the service. */
+  readonly left?: true;
+}
+
 /** Target-issued local update actions. Unknown work never grants restart or stop authority. */
 export type UpdateAdmission = {
   readonly hostedSpaces: readonly string[];
 } & (
   | { readonly disposition: "restart-empty"; readonly occupied: 0 }
   | { readonly disposition: "retain-hosted"; readonly occupied: null }
-  | { readonly disposition: "deferred"; readonly occupied: number | null; readonly reason: string }
+  | { readonly disposition: "deferred"; readonly occupied: number | null; readonly reason: string; readonly serviceDown?: ServiceDown }
   | { readonly disposition: "consent-stop"; readonly occupied: number; readonly inventory: readonly {
     readonly space: string; readonly instanceId: string;
     readonly agents: readonly { readonly name: string; readonly id: string; readonly lifecycleUid: string }[];
@@ -38,7 +49,8 @@ export function validUpdateAdmission(value: unknown): value is UpdateAdmission {
   if (!Array.isArray(row.hostedSpaces) || row.hostedSpaces.some(space => typeof space !== "string" || !space)) return false;
   if (row.disposition === "restart-empty") return row.occupied === 0;
   if (row.disposition === "retain-hosted") return row.occupied === null;
-  if (row.disposition === "deferred") return (row.occupied === null || Number.isSafeInteger(row.occupied) && row.occupied >= 0) && typeof row.reason === "string" && row.reason.length > 0 && row.reason.length <= 2000;
+  if (row.disposition === "deferred") return (row.occupied === null || Number.isSafeInteger(row.occupied) && row.occupied >= 0) && typeof row.reason === "string" && row.reason.length > 0 && row.reason.length <= 2000
+    && (row.serviceDown === undefined || /^[a-f0-9]{64}$/.test(row.serviceDown?.unitSha256 ?? ""));
   return row.disposition === "consent-stop" && Number.isSafeInteger(row.occupied) && row.occupied > 0 && Array.isArray(row.inventory)
     && row.inventory.every(manager => manager && typeof manager.space === "string" && !!manager.space && typeof manager.instanceId === "string" && !!manager.instanceId && Array.isArray(manager.agents)
       && manager.agents.every((agent: { name?: unknown; id?: unknown; lifecycleUid?: unknown }) => agent && [agent.name, agent.id, agent.lifecycleUid].every(field => typeof field === "string" && !!field)))
@@ -75,7 +87,7 @@ function readRecord(name: string): unknown {
 }
 
 function save(name: string, value: unknown): void {
-  mkSecretDir(homeCotalDir());
+  keepPrivateDir(homeCotalDir());
   writeSecretFileAtomic(join(homeCotalDir(), name), `${JSON.stringify(value, null, 2)}\n`);
 }
 
@@ -282,11 +294,11 @@ export function recordUpdateReplacement(version: string): void {
 }
 
 /** Record an automatic attempt that did not begin replacement. Refund a resolution-only install refusal. */
-export function recordUpdateDeferral(version: string, reason: string, registry = false, refundReplacement = false): void {
+export function recordUpdateDeferral(version: string, reason: string, registry = false, refundReplacement = false, checkRefusal?: string): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
   const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
   const failures = previous?.version === version ? previous.failures ?? 0 : 0;
-  saveAttempt({ version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
+  saveAttempt({ version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, ...(checkRefusal ? { checkRefusal } : {}), next: Date.now() + (registry ? 3600_000 : 60_000) });
 }
 
 export const updaterEndedBeforeCompleting = "Automatic updater ended before completing";
@@ -311,11 +323,11 @@ export function recordUpdateStartWait(version: string): void {
  *  until a person acts and left the record as the scheduler wrote it or as the update's start wrote it. It is counted
  *  once, under the release the scheduler targeted. Any other end changes nothing. An attempt that recorded a deferral,
  *  a failure or a result is left as it recorded it. */
-export function countUnrecordedFailure(): (failed: boolean, standing: boolean) => void {
+export function countUnrecordedFailure(): (failed: boolean, standing: boolean, reason?: string) => void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return () => {};
   const before = readAttempt();
   startWait = undefined;
-  return (failed, standing) => {
+  return (failed, standing, reason) => {
     const after = readAttempt();
     if (!failed || !standing || !before || !after) return;
     const now = outcomeOf(after);
@@ -325,7 +337,7 @@ export function countUnrecordedFailure(): (failed: boolean, standing: boolean) =
     if (!Number.isSafeInteger(earlier) || earlier < 0) return;
     const failures = earlier + 1;
     if (!Number.isSafeInteger(failures)) return;
-    saveAttempt({ version: before.version, failures, result: updaterEndedBeforeCompleting, next: Date.now() + (failures >= 2 ? 86400_000 : 3600_000) });
+    saveAttempt({ version: before.version, failures, result: updaterEndedBeforeCompleting, ...(reason ? { checkRefusal: reason } : {}), next: Date.now() + (failures >= 2 ? 86400_000 : 3600_000) });
   };
 }
 

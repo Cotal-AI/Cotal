@@ -1,5 +1,5 @@
 use crate::{update_receipt::Receipt, updater::UpdateView};
-use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_problem, setup_view, RequestError, ReceiptRevision, DNF_UNSUPPORTED};
+use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_problem, setup_view, start_end, unit_to_start, RequestError, ReceiptRevision, DNF_UNSUPPORTED};
 pub use crate::linux_update_decide::{apply_request, check_result, check_skips, resolve_starts};
 use crate::linux_update_decide::{Policy, Schedule};
 use crate::linux_update_read::{read_applied, read_policy, read_view};
@@ -26,7 +26,25 @@ fn snapshot_view(current: &str) -> UpdateView {
     if let Some(view) = setup_view(format.as_deref().map(str::trim), |path| Path::new(path).exists(), Path::new(STATE).is_dir(), dnf_status) {
         return view;
     }
-    read_view(Path::new(STATE), current, packaged, job_running, unit_answer)
+    std::thread::scope(|scope| {
+        let pause = scope.spawn(install_pause);
+        let mut view = read_view(Path::new(STATE), current, packaged, job_running, unit_answer);
+        view.install_pause = Some(pause.join().unwrap_or("unknown"));
+        view
+    })
+}
+
+fn install_pause() -> &'static str {
+    use std::io::Read;
+    // The worker sets PATH and locale itself; inherit no shell startup variables or exported functions.
+    let child = Command::new("/usr/bin/timeout").args(["--signal=KILL", "20", "/bin/bash", WORKER, "paused"])
+        .env_clear()
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    let Ok(mut child) = child else { return "unknown"; };
+    let mut output = Vec::new();
+    let read = child.stdout.take().map(|stdout| stdout.take(9).read_to_end(&mut output));
+    let status = child.wait();
+    super::linux_update_decide::pause_word(read.is_some_and(|read| read.is_ok()) && status.is_ok_and(|status| status.success()), &output)
 }
 
 pub fn receipt_revision() -> ReceiptRevision {
@@ -68,11 +86,10 @@ pub async fn request(mode: &'static str) -> Result<(), String> {
     if !packaged() { return Err(request_word(&RequestError::Unpackaged)); }
     let started = tauri::async_runtime::spawn_blocking(move || {
         if let Some(word) = unsupported_word() { return Err(RequestError::Unsupported(word)); }
-        let unit = format!("cotal-package-update@{mode}.service");
+        let unit = unit_to_start(mode);
         let args: &[&str] = if prompts(mode) { &["--system", "start", unit.as_str()] } else { &["--system", "--no-ask-password", "start", unit.as_str()] };
         match Command::new("/usr/bin/systemctl").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
-            Ok(status) if status.success() => Ok(()),
-            Ok(_) => Err(RequestError::Exit),
+            Ok(status) => start_end(status.code()),
             Err(_) => Err(RequestError::Spawn),
         }
     }).await.unwrap_or(Err(RequestError::Lost));

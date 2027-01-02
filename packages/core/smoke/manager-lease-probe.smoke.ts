@@ -119,6 +119,15 @@ try {
   check("limits-based removal writes NO DEL marker (a crashed manager cannot poison the probe)",
     afterExpiry !== "DEL", afterExpiry);
 
+  console.log("CELL 3b — a damaged row of another manager");
+  await kv.put(managerLeaseKey("ddd"), new TextEncoder().encode("{"));
+  await kv.put(managerLeaseKey("bbb"), enc(lease("bbb")));
+  const beside = await ep.readManagerLease();
+  check("it does not fail the probe, which reads the newest live lease", beside?.instanceId === "bbb", beside);
+  const all = await ep.readManagerLeases().then((rows) => rows.length, () => "threw");
+  check("it fails the read of all leases, which has to say who is live", all === "threw", all);
+  await kv.delete(managerLeaseKey("ddd"));
+
   console.log("CELL 4 — a genuinely empty space still reports absence");
   await kv.delete(managerLeaseKey("bbb"));
   const empty = await ep.readManagerLease();

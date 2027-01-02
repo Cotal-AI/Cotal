@@ -19,6 +19,8 @@ export const httpSidebarTitles = {
     'auth-health': 'Health',
     'auth-jwks': 'Verification keys',
     'auth-exchange': 'Exchange token',
+    'auth-channel-access': 'Wait for added channel access',
+    'auth-channel-access-admitted': 'Read admitted permissions',
     'auth-manager-service-authority': 'Manager authority',
     'auth-manager-instances': 'Manager instances',
     'auth-endpoint-deregister': 'Remove Manager registration',
@@ -31,6 +33,7 @@ export const httpSidebarTitles = {
     'auth-mesh-discovery': 'Mesh registration',
   },
   'auth-host': {
+    'auth-host-retained-status': 'Check retained grant',
     'auth-host-retained-expiry': 'Read retained expiry',
     'auth-host-retire-interactive': 'Retire interactive',
     'auth-host-activate-managed': 'Activate managed',
@@ -39,6 +42,8 @@ export const httpSidebarTitles = {
     'auth-host-verify-human-proof': 'Verify human proof',
     'auth-host-issue-consent': 'Issue consent',
     'auth-host-service-management': 'Manage service callers',
+    'auth-host-live-rights-review': 'Review live rights',
+    'auth-host-live-rights-edit': 'Edit live rights',
   },
   'manager-console': {
     'list-console-agents': 'Agents',

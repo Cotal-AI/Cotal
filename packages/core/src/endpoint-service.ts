@@ -380,13 +380,15 @@ export async function registerServiceInstance(
     const gov = await readEndpointGovernance(kv, spec.endpoint);
     let holdsSlot = false;
     if (gov.provisional) {
-      if (resuming) {
-        if (gov.provisional.instanceId !== args.instanceId || gov.provisional.generation !== obs.generation)
+      // A resumed registration that finds another one here never took the slot under this freeze: while its gate stays frozen,
+      // nobody can take the slot from it. So it waits or reclaims like a first attempt, and its gate stays frozen meanwhile.
+      if (gov.provisional.instanceId !== args.instanceId)
+        await assertForeignSlotIsOrphaned(gov.provisional, spec.endpoint, args.observeHolderGeneration);
+      else if (resuming) {
+        if (gov.provisional.generation !== obs.generation)
           throw new EpEnvelopeError("unavailable", `the resumed registration no longer holds endpoint "${spec.endpoint}" governance at generation ${obs.generation}; the gate stays frozen for reconciliation (SPEC 13.7/13.1)`);
         holdsSlot = true;
-      } else if (gov.provisional.instanceId !== args.instanceId)
-        await assertForeignSlotIsOrphaned(gov.provisional, spec.endpoint, args.observeHolderGeneration);
-      else if (gov.provisional.generation >= obs.generation)
+      } else if (gov.provisional.generation >= obs.generation)
         throw new EpEnvelopeError("internal", `the governance slot for endpoint "${spec.endpoint}" is held by this very instance at generation ${gov.provisional.generation} while its gate is frozen at ${obs.generation}; a live slot under a re-frozen gate cannot exist (every retry freezes at an advanced generation); reconcile the head before registering (SPEC 13.7)`);
       // else: this instance's OWN orphan from an aborted earlier attempt (the gate has reopened
       // past its stamp since) — the slot-take below replaces it.
@@ -415,7 +417,7 @@ export async function registerServiceInstance(
       // createRecordEntry/updateRecordEntry translate the broker CAS loss (err_code 10071/10164)
       // into EpEnvelopeError("conflict") — classify on THAT, the numeric code never reaches here.
       if (e instanceof EpEnvelopeError && e.code === "conflict")
-        throw new EpEnvelopeError("conflict", `a concurrent registration for endpoint "${spec.endpoint}" took the governance slot first (a definite no-write CAS loss); re-read and re-decide (SPEC 13.7/13.8)`);
+        throw new GovernanceSlotCasLost(spec.endpoint);
       throw new EpEnvelopeError("unavailable", `the governance slot-take for endpoint "${spec.endpoint}" is ambiguous; the registration aborts before any spec write and the gate reopens; a committed-but-unacked slot self-orphans at the reopened generation and this instance's retry replaces it (SPEC 13.7): ${(e as Error)?.message ?? String(e)}`);
     }
   } catch (err) {
@@ -838,6 +840,14 @@ export async function completeFrozenRegistrationFromSpec(
   return { completed: true, registrationRevision: specEntry.revision, processEpoch };
 }
 
+/** Another registration took the endpoint's governance slot first. This one wrote no spec and revoked nothing, so its caller may
+ *  read the head again and decide again (SPEC 13.8). */
+export class GovernanceSlotCasLost extends EpEnvelopeError {
+  constructor(endpoint: string) {
+    super("conflict", `a concurrent registration for endpoint "${endpoint}" took the governance slot first (a definite no-write CAS loss); re-read and re-decide (SPEC 13.7/13.8)`);
+  }
+}
+
 /** `details[].kind` on every refusal of {@link assertForeignSlotIsOrphaned}. A caller that repairs the
  *  holder decides on these facts, because the message is prose and the codes pair unlike cases. */
 export const EP_FOREIGN_SLOT_HELD = "ai.cotal.ep.foreign-slot-held";
@@ -1073,7 +1083,7 @@ export async function writeServiceStatus(
   if (!Number.isSafeInteger(current) || current < 0)
     throw new EpEnvelopeError("internal", `the authoritative mapping read returned ${JSON.stringify(current)}, not an unsigned processEpoch`);
   if (args.epoch !== current)
-    throw new EpEnvelopeError("expired", `status write from epoch ${args.epoch} is not the authoritative mapping's current processEpoch ${current}; stored-status monotonicity alone is insufficient during takeover (SPEC 13.9)`);
+    throw new EpEnvelopeError("expired", `${args.endpoint}/${args.instanceId}: status write from epoch ${args.epoch} is not the authoritative mapping's current processEpoch ${current}; stored-status monotonicity alone is insufficient during takeover (SPEC 13.9)`);
   const key = recordStatusKey(RECORD_KINDS.svc, [args.endpoint, iId]);
   const stored = await kv.get(key);
   if (args.expectedStatusRevision !== undefined) {
@@ -1091,7 +1101,7 @@ export async function writeServiceStatus(
     if (recorded.state === SERVICE_ESCALATED)
       throw new EpEnvelopeError("failed-precondition", `"${args.endpoint}/${args.instanceId}" is escalated; the state is terminal and a status write cannot clear it (SPEC 13.6)`);
     if (args.epoch < recorded.epoch)
-      throw new EpEnvelopeError("conflict", `status write from epoch ${args.epoch} is below the stored status epoch ${recorded.epoch} (SPEC 13.9)`);
+      throw new EpEnvelopeError("conflict", `${args.endpoint}/${args.instanceId}: status write from epoch ${args.epoch} is below the stored status epoch ${recorded.epoch} (SPEC 13.9)`);
     if (!bySupervisor) {
       // The supervisor-owned fields ride FORWARD through this instance-side write: they were
       // stripped above, so copy the stored values back (a successor's `ready` convergence
@@ -1333,12 +1343,12 @@ export async function freezeExpectedSet(jsm: JetStreamManager, space: string, en
  *  handle was opened, so the public reader seams do not depend on a caller passing a bind-only KV).
  *  `svc` records, unlike the never-deleted lifecycle families, MAY be deleted on deregistration
  *  (§13.5: a deleted spec is an explicit deregistration), so a DELETE/PURGE marker is reported as
- *  `{ deleted: true }`, never a corruption throw. Absent → `undefined`; malformed → loud. */
+ *  `{ deleted: true, revision }`. Absent → `undefined`; malformed → loud. */
 export async function readSvcRecordLeader(
   jsm: JetStreamManager,
   space: string,
   key: string,
-): Promise<{ value: unknown; revision: number } | { deleted: true } | undefined> {
+): Promise<{ value: unknown; revision: number } | { deleted: true; revision: number } | undefined> {
   const bucket = recordsBucket(space);
   let m;
   try {
@@ -1350,7 +1360,9 @@ export async function readSvcRecordLeader(
     throw wrapped;
   }
   if (!m) return undefined;
-  if (m.header?.get("KV-Operation")) return { deleted: true }; // a deregistration, not corruption (§13.5)
+  const operation = m.header?.get("KV-Operation");
+  if (operation === "DEL" || operation === "PURGE") return { deleted: true, revision: m.seq };
+  if (operation) throw new EpEnvelopeError("internal", `the service registry key ${key} has invalid KV operation ${operation}`);
   return { value: decodeRecordJson(m.data, key), revision: m.seq };
 }
 
@@ -1402,4 +1414,3 @@ export function serviceEpochReader(jsm: JetStreamManager, space: string, endpoin
     return parseServiceStatus(rec.value).epoch;
   };
 }
-

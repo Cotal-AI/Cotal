@@ -21,12 +21,18 @@ class FakeAgent extends EventEmitter {
     { id: "dm", recvKey: "dm", ts: 2, fromId: "d", fromName: "Direct", kind: "dm", mentionsMe: false, historical: false, text: "dm body" },
   ];
   pullOnly = new Set(["quiet"]);
+  // cotal_inbox names these channels in its reply. No earlier post failed to load here.
+  readonly earlierPostsUnread: MeshAgent["earlierPostsUnread"] = new Set();
 
   peekInbox(scope: InboxScope = "all"): InboxItem[] {
     return this.items.filter((item) => scope === "all" || (scope === "pull-only") === this.pullOnly.has(item.id));
   }
 
-  // No role request is held here, so the preview is the inbox and a take changes nothing.
+  // No role request is held here, so pending and preview both show the buffered items.
+  inboxPending(scope: InboxScope = "all"): InboxItem[] {
+    return this.peekInbox(scope);
+  }
+
   inboxPreview(scope: InboxScope = "all"): InboxItem[] {
     return this.peekInbox(scope);
   }
@@ -35,6 +41,8 @@ class FakeAgent extends EventEmitter {
     const live = new Set(this.peekInbox(scope).map((item) => item.recvKey));
     return choose(this.peekInbox(scope)).filter((item) => live.has(item.recvKey));
   }
+
+  notePeeked(): void {}
 
   inboxKeys(scope: InboxScope = "all"): string[] {
     return this.peekInbox(scope).map((item) => item.recvKey);
@@ -148,10 +156,19 @@ try {
   assert.equal(subscriptions, 1, "authenticated gateway subscription marks readiness");
   assert.equal((incoming.msg as { id?: string }).id, "dm", "older quiet ambient must not block or join automatic Hermes delivery");
 
+  client.write(JSON.stringify({ t: "tool", id: "peek", name: "cotal_inbox", args: { peek: true } }) + "\n");
+  const peeked = await waitFrame((frame) => frame.t === "tool_result" && frame.id === "peek");
+  assert.equal(peeked.ok, true, `inbox peek failed: ${String(peeked.error)}`);
+  assert.match(String(peeked.text), /quiet body[\s\S]*dm body|dm body[\s\S]*quiet body/, "a peek must show the queued automatic message too");
+  assert.deepEqual(agent.items.map((item) => item.id), ["quiet", "dm"], "a peek must clear nothing");
+
   client.write(JSON.stringify({ t: "tool", id: "pull", name: "cotal_inbox", args: {} }) + "\n");
   const tool = await waitFrame((frame) => frame.t === "tool_result" && frame.id === "pull");
   assert.match(String(tool.text), /quiet body/, "cotal_inbox must destructively surface quiet ambient");
   assert.deepEqual(agent.items.map((item) => item.id), ["dm"], "the pull must leave connector-managed automatic traffic untouched");
+
+  client.write(JSON.stringify({ t: "tool", id: "queued", name: "cotal_inbox", args: {} }) + "\n");
+  assert.match(String((await waitFrame((frame) => frame.t === "tool_result" && frame.id === "queued")).text), /1 connector-managed automatic message is still queued; peek to read it now/, "an empty pull must name the queued message and the peek that this host offers");
 
   client.write(JSON.stringify({ t: "delivered", recvKey: "dm" }) + "\n");
   for (let i = 0; i < 50 && agent.items.length; i++) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -164,7 +181,7 @@ try {
   assert.equal(bridge.answerPrompt({ t: "clarify_answer", id: "q1", response: "soon" }), true, "an answer goes to the subscribed adapter");
   assert.deepEqual(await waitFrame((frame) => frame.t === "clarify_answer"), { t: "clarify_answer", id: "q1", response: "soon" }, "the adapter must get the owner's answer as sent");
   client.destroy();
-  console.log("✓ hermes quiet bridge: pull-only traffic is isolated from automatic delivery");
+  console.log("✓ hermes quiet bridge: pull-only traffic is isolated from automatic delivery, and a peek shows both");
   console.log("✓ hermes bridge: clarify frames reach the question handler and its answers reach the adapter");
 } finally {
   bridge.close();

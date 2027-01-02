@@ -175,8 +175,20 @@ once the revocation is recorded, and it adds no log line. A cancel that does not
 the note, and recovery continues. A cancel during the ordinary backoff reports the revocation.
 Two runs can wait out a rate limit at the same time. Cancelling one leaves the other waiting.
 If the manager stops while a retry is still due, its next boot
-continues that recovery for the rest of the 30 minutes. Its next boot also takes back runs still
-recorded `running`.
+continues that recovery for the rest of the 30 minutes. Its next boot also takes back the runs it
+started that are still recorded `running`. A run whose record or journal cannot be read stays parked,
+and the log names it with the reason. The other runs are taken back.
+
+A run that is taken back keeps the `--timeout` it was started or last resumed with. The manager keeps
+that value in its own project folder, so a manager in another folder that takes the run over applies
+the default of 1h.
+
+A manager that starts leaves a run alone while another live manager has it, and its log says how many
+it left. In a space whose key the computer holds, the manager also looks at runs that no live manager
+has. It waits one minute after its start and then takes over the ones that still have none, also when
+the manager that started them is live again. In a space joined by signing in, a manager takes back only
+its own runs.
+
 The manager scans run records in batches. It checks programs, admissions and journals only for
 runs recorded `running`, so finished runs do not each require a separate broker round trip.
 
@@ -392,7 +404,15 @@ gets no warning, because it can change before the call; the run refuses it the s
 Plan lists validated static call sites in source order with their one-based line numbers. It counts
 JavaScript line breaks, including bare CR, the same way validation does. It labels calls through
 computed properties `derived call` without evaluating the property. It does not evaluate branches,
-loop counts or an execution schedule. Simulation uses the native simulator with a JSON
+loop counts or an execution schedule.
+
+If the program asks that an agent may edit channel tags, `run plan` and the receipt of `run start`
+name the lines: each `spawn` whose persona is written in the program and lists `tags` in its
+`capabilities`. The agent gets them only if the person who starts the workflow can edit channel tags.
+A saved persona's permissions are in its own file, so those agents aren't listed. With `--json`, the
+lines are in `result.channelTagEdits`.
+
+Simulation uses the native simulator with a JSON
 results script. It executes no JavaScript handler and invents no unscripted outcome. A scripted
 checkpoint result needs a `status` of `resolved` or `expired` and may carry `value`, `by` and
 `artifact`. An invalid checkpoint result is refused with `SCHEMA_INVALID`. The refusal names the

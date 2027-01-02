@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/cli",
   "description": "Cotal mesh CLI: up, join, watch, console, spawn, mint, channels, history, ext.",
-  "version": "0.229.1",
+  "version": "0.255.1",
   "homepage": "https://cotal.ai",
   "license": "Apache-2.0",
   "repository": {
@@ -31,6 +31,10 @@
     "./update": {
       "types": "./dist/commands/update.d.ts",
       "import": "./dist/commands/update.js"
+    },
+    "./update-rest": {
+      "types": "./dist/commands/update-rest.d.ts",
+      "import": "./dist/commands/update-rest.js"
     },
     "./self-exec": {
       "types": "./dist/lib/self-exec.d.ts",
@@ -79,7 +83,7 @@
   },
   "scripts": {
     "typecheck": "node scripts/seed-libc.mjs && tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
-    "test": "tsx --tsconfig ../../tsconfig.json smoke/console-tool-payloads.smoke.tsx && tsx --tsconfig ../../tsconfig.json smoke/console-cursor.smoke.tsx && tsx --tsconfig ../../tsconfig.json smoke/console-palette.smoke.tsx && tsx smoke/compose-label.smoke.ts && tsx --tsconfig ../../tsconfig.json smoke/console-launch.smoke.tsx && tsx smoke/manifest.smoke.ts && tsx smoke/idp-url-policy.smoke.ts && tsx smoke/persona-catalog-shared.smoke.ts && tsx smoke/backup.smoke.ts && tsx smoke/sparkline.smoke.ts && tsx smoke/topo-membership.smoke.ts && tsx smoke/console-status-row.smoke.ts && tsx smoke/status-no-service.smoke.ts && tsx --tsconfig ../../tsconfig.json smoke/console-render.smoke.tsx && tsx smoke/cli-pty.smoke.ts && tsx smoke/chat-pure.smoke.ts && tsx --tsconfig ../../tsconfig.json smoke/console-roster-head.smoke.tsx && tsx smoke/chat-shared-blank.smoke.ts && tsx --tsconfig ../../tsconfig.json smoke/console-blank-confirm.smoke.tsx && tsx smoke/space-presence-name.smoke.ts && tsx smoke/setup-zero-columns.smoke.ts && tsx smoke/windows-display-cmd.smoke.ts",
+    "test": "tsx --tsconfig ../../tsconfig.json smoke/console-tool-payloads.smoke.tsx && tsx --tsconfig ../../tsconfig.json smoke/console-cursor.smoke.tsx && tsx --tsconfig ../../tsconfig.json smoke/console-palette.smoke.tsx && tsx smoke/compose-label.smoke.ts && tsx --tsconfig ../../tsconfig.json smoke/console-launch.smoke.tsx && tsx smoke/manifest.smoke.ts && tsx smoke/desktop-app-programs.smoke.ts && tsx smoke/idp-url-policy.smoke.ts && tsx smoke/persona-catalog-shared.smoke.ts && tsx smoke/backup.smoke.ts && tsx smoke/sparkline.smoke.ts && tsx smoke/topo-membership.smoke.ts && tsx smoke/console-status-row.smoke.ts && tsx smoke/status-no-service.smoke.ts && tsx --tsconfig ../../tsconfig.json smoke/console-render.smoke.tsx && tsx smoke/cli-pty.smoke.ts && tsx smoke/chat-pure.smoke.ts && tsx --tsconfig ../../tsconfig.json smoke/console-roster-head.smoke.tsx && tsx smoke/chat-shared-blank.smoke.ts && tsx --tsconfig ../../tsconfig.json smoke/console-blank-confirm.smoke.tsx && tsx smoke/space-presence-name.smoke.ts && tsx smoke/setup-zero-columns.smoke.ts && tsx smoke/windows-display-cmd.smoke.ts",
     "smoke:chat-pure": "tsx smoke/chat-pure.smoke.ts",
     "smoke:cli-pty": "tsx smoke/cli-pty.smoke.ts",
     "smoke:console-attach": "tsx smoke/console-attach.smoke.ts",
@@ -107,10 +111,10 @@
     "@clack/prompts": "^1.0.0",
     "ink": "^6.0.0",
     "react": "^19.0.0",
-    "semver": "7.8.5",
+    "semver": "7.8.6",
     "yaml": "^2.9.0",
-    "zod": "^4.4.3",
-    "ws": "^8.21.0"
+    "zod": "^4.6.7",
+    "ws": "^8.23.4"
   },
   "optionalDependencies": {
     "@eplightning/nats-server-darwin-arm64": "^2.14.0",
@@ -130,6 +134,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "cotal-skills"
   ],
   "publishConfig": {

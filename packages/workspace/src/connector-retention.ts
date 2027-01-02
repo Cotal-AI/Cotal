@@ -54,6 +54,17 @@ function setHasHolders(path: string, unpublished = false): boolean {
   return liveHolderRoots(path, unpublished).size > 0;
 }
 
+/** Whether a Manager or an agent started under `version` of the installation at `logicalEntry` still runs, by the
+ *  holder files of that version's connector set alone. Anything unreadable counts as running. No set: nothing to hold. */
+export function connectorSetHeld(logicalEntry: string, version: string): boolean {
+  try {
+    const set = join(globalConfigDir(), "installs", connectorSetKey(logicalEntry), "sets", version);
+    if (!lstatSync(set, { throwIfNoEntry: false })) return false;
+    ownedAncestors(set);
+    return setHasHolders(set);
+  } catch { return true; }
+}
+
 /** Reserve before launch so even a Manager killed during spawn leaves a conservative holder. */
 export async function retainConnectorSeat(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
   if (!windowsPin()) {
@@ -418,7 +429,7 @@ function ownedDirectory(path: string): void {
 
 function assertWindowsRetentionPath(path: string, requireEntryOwner = true): void {
   const gap = localWriterGapWin32(path, requireEntryOwner);
-  if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
+  if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}${gap.wayOut ?? ""}`);
 }
 
 function readRetentionRecord(path: string, limit: number): Buffer | undefined {
@@ -1007,7 +1018,7 @@ export function copyConnectorTree(source: string, destination: string, mode = 0,
     return;
   }
   const gap = windowsTreeWriterGap(source, include);
-  if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
+  if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}${gap.wayOut ?? ""}`);
   const junctions: { target: string; path: string }[] = [];
   cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, filter: (path, copy) => {
     if (include && !include(path)) return false;
@@ -1023,7 +1034,7 @@ export function copyConnectorTree(source: string, destination: string, mode = 0,
 }
 
 /** The first entry in `source` that another account could write or replace. Links are read, not followed. Windows only. */
-export function windowsTreeWriterGap(source: string, include?: (path: string) => boolean): { path: string; reason: string } | undefined {
+export function windowsTreeWriterGap(source: string, include?: (path: string) => boolean): ReturnType<typeof localWriterGapWin32> {
   const started = process.env.COTAL_CONNECTOR_COPY_TIMING === "1" ? performance.now() : undefined;
   let entries = 0;
   let batch: { path: string; link: boolean }[] = [];

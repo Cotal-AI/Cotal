@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/delivery",
   "description": "Cotal delivery daemon: the server-side Plane-3 durable backstop (fan-out writer + trusted reader + membership/ACL authority), a scoped least-privilege NATS client co-located with the broker.",
-  "version": "0.229.1",
+  "version": "0.255.1",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -36,7 +36,8 @@
     "@nats-io/transport-node": "3.5.0"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "publishConfig": {
     "access": "public"

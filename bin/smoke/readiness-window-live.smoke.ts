@@ -31,6 +31,8 @@ const awaitExit = (p: ChildProcess, ms = 5000): Promise<void> =>
 
 const home = mkdtempSync(join(tmpdir(), "cotal-readiness-home-"));
 process.env.COTAL_HOME = home;
+// This Manager keeps its seat records here. In the real home their `.cotal` would stand above later scratch folders.
+process.env.COTAL_SEAT_ROOT = join(home, "seats");
 
 const { probeConnect, registry, CotalEndpoint, EpEnvelopeError, GOAL_ENTITY_RUNNING_DETAIL_KIND, EP_BIND_REFUSED, EP_UNANSWERED, BIND_SPLIT_REISSUES } = await import("@cotal-ai/core");
 const { clearCurrent, getCurrent, recordMesh, setCurrent } = await import("@cotal-ai/workspace");

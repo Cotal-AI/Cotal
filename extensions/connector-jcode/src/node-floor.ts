@@ -1,10 +1,6 @@
+/// <reference path="./semver.d.ts" />
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-
-const semver = createRequire(import.meta.url)("semver") as {
-  validRange(range: string): string | null;
-  satisfies(version: string, range: string, opts: { includePrerelease: boolean }): boolean;
-};
+import semver from "semver";
 
 function readDeclaredNodeEngines(): string {
   const pkgUrl = new URL("../package.json", import.meta.url);

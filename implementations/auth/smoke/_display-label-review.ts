@@ -19,8 +19,8 @@ export type ReviewCaller = Caller;
 const storeBroken = "The display label state could not be read.";
 const unavailable = { code: "unavailable", outcome: "not-executed", message: "Display label authority could not be checked." };
 
-const ask = (c: Caller, space: string, command: string, args: Record<string, unknown>) => invokeCommand(c.nc, space, c.resolved, command, args,
-  { caller: c.issued, noInstanceRepair: true, deadlineMs: 8000 }).then(result => result.reply);
+const ask = (c: Caller, space: string, command: string, args: Record<string, unknown>, deadlineMs = 8000) => invokeCommand(c.nc, space, c.resolved, command, args,
+  { caller: c.issued, noInstanceRepair: true, deadlineMs }).then(result => result.reply);
 const summary = (reply: { ok: boolean; error?: { code: string; outcome?: string; message: string } }) =>
   reply.ok ? "ok" : { code: reply.error?.code, outcome: reply.error?.outcome, message: reply.error?.message };
 
@@ -76,12 +76,14 @@ setTimeout(() => { held.release(); process.exit(0); }, 4000);`], { cwd: join(imp
   }
 }
 
+/** How long a held broker call may stay held. */
+const HOLD_MS = 60_000;
 type Held = { release(): void; paused: Promise<void>; wait(): Promise<void> };
 function hold(): Held {
   let release!: () => void, entered!: () => void;
   const paused = new Promise<void>(resolve => { entered = resolve; });
   const resumed = new Promise<void>(resolve => { release = resolve; });
-  return { release, paused, wait: async () => { entered(); await Promise.race([resumed, timeout(60_000, undefined, { ref: false }).then(() => { throw new Error("hold expired"); })]); } };
+  return { release, paused, wait: async () => { entered(); await Promise.race([resumed, timeout(HOLD_MS, undefined, { ref: false }).then(() => { throw new Error("hold expired"); })]); } };
 }
 
 type Purge = Base & { server: string; dataAccount: { pub: string; signingSeed: string }; caller: EpCaller; setAdmin(enabled: boolean): void;
@@ -123,10 +125,13 @@ export async function checkEditHeldAcrossPurge(f: Purge) {
       if (subject === key && ++held === 1) await gap.wait();
       return original.call(f.writer, subject, data, opts);
     };
-    const stale = ask(f.edit, f.space, "label-add", { channel: name, tag: "stale" });
+    // The caller waits as long as the hold may last: the time goes to two starts of the command line, not to the service.
+    const stale = ask(f.edit, f.space, "label-add", { channel: name, tag: "stale" }, HOLD_MS);
     await Promise.race([gap.paused, stale.then(() => { throw new Error("the edit never reached its write"); })]);
+    const heldAt = performance.now();
     const done = await p.purge(name);
     const recreated = await p.cli("channel", "set", name, "--desc", "Recreated after the held edit", "--space", f.space, "--plain");
+    console.log(`  the edit was held for ${Math.round(performance.now() - heldAt)} ms, over two starts of the command line`);
     gap.release();
     const old = await stale;
     const listed = await p.cli("tags", "list", name, "--space", f.space, "--json");

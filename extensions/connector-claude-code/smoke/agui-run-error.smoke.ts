@@ -221,10 +221,10 @@ try {
   await sleep(2_000);
   const failurePresence = (await agent.readRoster()).roster.find((p) => p.card.id === agent.ep.card.id)?.condition;
   check(
-    "presence:StopFailure relays the native code and detail as a rate-limit condition",
+    "presence:StopFailure relays the native code as a rate-limit condition, without claude's own text",
     failurePresence?.code === "rate_limit"
       && failurePresence.source === "rate_limit"
-      && failurePresence.message === "Claude AI usage limit reached",
+      && failurePresence.message === "The model provider limits the number of requests.",
     failurePresence,
   );
 

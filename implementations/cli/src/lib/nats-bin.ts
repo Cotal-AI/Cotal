@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { BROKER_FLOOR, meetsBrokerFloor } from "@cotal-ai/core";
-import { CommandFailure, isCommandFailure, protectedLocalEntry, resolveOnPath } from "@cotal-ai/workspace";
+import { CommandFailure, isBundledDesktopRuntime, isCommandFailure, protectedLocalEntry, resolveOnPath } from "@cotal-ai/workspace";
 
 /** Platform-package prefix the bundled binary ships under. Swapping providers
  *  (e.g. to our own @cotal-ai/nats-server-*) is a one-line change here. */
@@ -74,13 +74,18 @@ export function unreadVersion(server: NatsServer): CommandFailure {
   return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `cannot read the nats-server version from ${server.path}${server.versionError ? ` (${server.versionError})` : ""}, so the broker configuration was not rendered; nothing was started`, { target, remedy: `run \`${server.path} --version\` to see why it prints no version, or put nats-server ${FLOOR} or newer on PATH` });
 }
 
-/** The bundled platform package's nats-server path. Throws, naming the likely cause, when it is not installed. */
+/** The bundled platform package's nats-server path. Throws, naming the likely cause, when it is not installed.
+ *  The desktop app's runtime leaves the package out on purpose, so there it is a refusal of its own. */
 async function bundledBinaryPath(): Promise<string> {
   const pkg = `${BUNDLED_PKG_PREFIX}-${process.platform}-${process.arch}`;
   try {
     const mod = (await import(pkg)) as { getBinaryPath(): string };
     return mod.getBinaryPath();
   } catch {
+    if (isBundledDesktopRuntime())
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "nats-server not found on PATH, and the Cotal app does not include one, so it cannot run a local space; nothing was started", {
+        remedy: `install nats-server ${FLOOR} or newer (https://github.com/nats-io/nats-server/releases), put it on PATH, and run the command again`,
+      });
     // The bundled binary requires Node >= 22; npm silently skips an optional dependency whose
     // engine the running Node doesn't satisfy, so an install done under an older Node lacks it —
     // and npx reuses that binary-less tree even after Node is upgraded. Name the likely cause.

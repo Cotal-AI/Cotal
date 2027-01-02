@@ -41,7 +41,7 @@ export type RefusalCode = (typeof USAGE_CODES)[number] | (typeof BOUNDARY_CODES)
 
 /** Native boundary codes only. A code without a not-executed outcome is not proof of refusal. */
 export function nativeEndpointRefusal(code: string | undefined): RefusalCode | undefined {
-  const codes: Record<string, RefusalCode> = { "permission-denied": "PERMISSION_DENIED", "unauthenticated": "AUTH_REQUIRED", "not-found": "TARGET_NOT_FOUND", "unavailable": "TARGET_UNAVAILABLE", "bad-request": "SCHEMA_INVALID", "failed-precondition": "LIFECYCLE_BLOCKED", "unimplemented": "UNSUPPORTED", "already-exists": "CONFLICT", "expired": "LIFECYCLE_BLOCKED" };
+  const codes: Record<string, RefusalCode> = { "permission-denied": "PERMISSION_DENIED", "unauthenticated": "AUTH_REQUIRED", "not-found": "TARGET_NOT_FOUND", "unavailable": "TARGET_UNAVAILABLE", "bad-request": "SCHEMA_INVALID", "failed-precondition": "LIFECYCLE_BLOCKED", "unimplemented": "UNSUPPORTED", "already-exists": "CONFLICT", "conflict": "CONFLICT", "expired": "LIFECYCLE_BLOCKED", "resource-exhausted": "LIFECYCLE_BLOCKED" };
   return code === undefined ? undefined : codes[code];
 }
 
@@ -239,7 +239,8 @@ export function recordOperationWarning(warning: OutputWarning, { echo = true }: 
   (scope.warnings ??= []).push(warning);
   if (scope.quiet || !echo) return;
   // Wrapped to the terminal like the report it precedes, each continuation line under the text.
-  const lines = wrapWords(warning.message, terminalWidth(process.stderr) - 2);
+  const [message, ...instructions] = warning.message.split("\n");
+  const lines = [...wrapWords(message!, terminalWidth(process.stderr) - 2), ...instructions];
   process.stderr.write(`${lines.map((line, i) => `${i === 0 ? "!" : " "} ${line}`).join("\n")}\n`);
 }
 

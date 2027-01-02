@@ -9,7 +9,8 @@ import * as clack from "@clack/prompts";
 import type { ConfirmOptions, MultiSelectOptions, PasswordOptions, SelectOptions, TextOptions } from "@clack/prompts";
 import { terminalWidth, untilInputEnds, wrapWords } from "@cotal-ai/workspace";
 
-export * from "@clack/prompts";
+// Written out one by one, because the packing of the desktop app refuses `export *` from another package.
+export { cancel, intro, isCancel, log, outro, spinner } from "@clack/prompts";
 
 /** Columns a prompt lays out for. A terminal that has not been sized reports 0, and clack treats that
  *  as a real width, so a question is drawn one letter per line. Below 3 columns there is no room for

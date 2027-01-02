@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
-import { processRuntime, type PresenceCondition } from "@cotal-ai/core";
+import { processRuntime, reportedCondition, type PresenceCondition } from "@cotal-ai/core";
 import {
+  askBackgroundWork,
   connectorVersion,
   eventPlaneArmed,
   JsonlFileSource,
@@ -11,6 +12,7 @@ import {
 import type { ThreadItem } from "./app-server.js";
 import type { CodexRecord } from "./agui-map.js";
 import { waitForRollout } from "./agui-rollout.js";
+import { codexBackgroundWork } from "./background-work.js";
 import { codexCommands } from "./commands.js";
 import { codexEventBindings, type CodexEventBinding } from "./codex-events.js";
 import { codexForkSource } from "./fork-source.js";
@@ -167,14 +169,15 @@ function bindDriverListeners(
     events.flushEvents();
     surface.feed(`— turn ${status}`);
     if (status === "failed" && condition) void presence.safeCondition(condition);
-    turnLoop.completeTurn(status, owned);
+    turnLoop.completeTurn(status, owned, status === "failed" ? condition?.message ?? reportedCondition("failed").message : undefined);
   };
   const onItemStarted = (item: ThreadItem) => {
     agent.noteActivity();
     events.started(item);
+    // The feed is this terminal's. Presence is the whole space's, so it names the kind of work alone.
     if (item.type === "commandExecution" && typeof item.command === "string") {
       surface.feed(`$ ${item.command}`);
-      void presence.safeStatus("working", item.command.slice(0, 120));
+      void presence.safeStatus("working", "shell command");
     } else if (item.type === "mcpToolCall") {
       surface.feed(`⚒ ${item.tool ?? "?"}`);
       void presence.safeStatus("working", String(item.tool ?? ""));
@@ -248,6 +251,8 @@ function createWorkerHandle(d: WorkerHandleDeps): CodexWorkerHandle {
     boundThread: () => surface.isReady() && !surface.isStopping() && !agent.quiesced && !driver.stopped ? driver.thread : undefined,
     controlOpts: () => ({
       onSession: control.onSession,
+      sessionConfirmed: control.sessionConfirmed,
+      onSleepCheck: control.onSleepCheck,
       onQuiesce: async () => {
         quiesceInProgress = true;
         try { return await control.onQuiesce!(); }
@@ -280,15 +285,10 @@ function createWorkerHandle(d: WorkerHandleDeps): CodexWorkerHandle {
     onAppServerClosed(): void {
       recovery.held = surface.isPermissionRecoveryHeld?.() === true;
       recovery.refresh?.();
-      turnLoop.resetForCrash();
+      turnLoop.resetForCrash(recovery.held ? "permission recovery required" : undefined);
       events.abandonForCrash();
-      if (recovery.held) {
-        void (async () => {
-          await presence.safeStatus("waiting", "permission recovery required");
-          await presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
-            message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
-        })();
-      } else void presence.safeStatus("waiting", "restarting codex");
+      if (recovery.held) void presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
+        message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
     },
     async onAppServerRestarted(_threadId: string, gen: number): Promise<void> {
       await presence.safeStatus("idle");
@@ -414,6 +414,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
     stopping: () => surface.isStopping(),
     busyReason,
     confirmIdle: (threadId) => driver.confirmIdle(threadId),
+    background: (threadId) => askBackgroundWork(() => codexBackgroundWork(driver, threadId)),
     resume: () => { turnLoop.resume(); surface.onLatchCleared(); },
   });
   const forkSource = process.platform === "linux"
@@ -424,7 +425,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
         runtimeId: () => processRuntime(config.lifecycleUid).id,
       })
     : undefined;
-  const mcpDelegate = buildCodexMcpDelegate(agent, config);
+  const mcpDelegate = buildCodexMcpDelegate(agent, config, () => turnLoop.personsTurn);
 
   return createWorkerHandle({ surface, handoff, config, driver, checkpoint, agent, prompts, presence,
     turnLoop, events, sentRuns, control, forkSource, mcpDelegate, detachDriver, recovery });

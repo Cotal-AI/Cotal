@@ -34,6 +34,12 @@ const script = `
   control.receive(frame => {
     if (frame.kind === 'machine-generation') control.send({ ...frame, kind: 'machine-generation-result', ok: true, seats: 0 });
   });
+  if (process.argv[2] === 'refused' || process.argv[2] === 'recovered') {
+    control.send({ kind: 'manager-instance', instanceId: 'refused-instance' });
+    control.send({ kind: 'manager-refusal', reason: 'refused eyJtest.secret.signature ' + '\u00e9'.repeat(5000), terminal: true, status: 403, code: 'permission-denied', instanceId: 'refused-instance' });
+    if (process.argv[2] === 'recovered') control.send({ kind: 'manager-ready', instanceId: 'refused-instance' });
+    process.exit(1);
+  }
   if (process.argv[2] === 'deadline') {
     stampConsole();
     console.error('manager startup: binding the service endpoint');
@@ -53,6 +59,8 @@ try {
     ["failure", "SIGUSR2", [23, null, "first diagnostic\nfailed with <redacted>\nlast diagnostic"]],
     ["disappearance", "SIGKILL", [null, null]],
     ["deadline", undefined, [0, null]],
+    ["refused", undefined, [1, null, ""]],
+    ["recovered", undefined, [1, null, ""]],
   ] as const) {
     const where = linuxManagerHost.location(root, space, paths);
     mkdirSync(dirname(where.file), { recursive: true, mode: 0o700 });
@@ -61,8 +69,21 @@ try {
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), 10_000);
     try {
+      const heard: Record<string, unknown>[] = [];
+      manager.on("message", (frame: Record<string, unknown>) => heard.push(frame));
       const exited = once(manager, "exit", { signal: timeout.signal });
       if (signal) process.kill(manager.pid, signal);
+      else if (space === "recovered") {
+        await exited;
+        assert.deepEqual(heard, [], "a refusal that the Manager got over is no reason for its end");
+      }
+      else if (space === "refused") {
+        // It ended right after the refusal, before anyone asked it.
+        await exited;
+        const { reason, ...rest } = heard[0] as { reason: string };
+        assert.deepEqual([heard.length, rest], [1, { kind: "manager-refusal", terminal: true, status: 403, code: "permission-denied", instanceId: "refused-instance" }]);
+        assert.deepEqual([reason.length, reason.slice(0, 20)], [1500, "refused <redacted> \u00e9"]);
+      }
       else {
         const live: Live = { child: manager, stopping: false, failures: 0, exited: exited.then(() => {}),
           view: { space, state: "starting", restarts: 0 } };

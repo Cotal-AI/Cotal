@@ -21,6 +21,7 @@ import {
   type SignedInSpace,
 } from "@cotal-ai/core";
 import { ConnectorRefreshDeferredError, ENV_REFERENCE, isConfigProtected, isDirectoryProtected, npmProgram, setupCommandEnv } from "@cotal-ai/connector-core";
+import { claudeAppPrograms } from "./app-copy.js";
 import { CLI_RECORD } from "./cli-record.js";
 import { desktopConfigPath, desktopEntryCurrent, desktopNameClash, readDesktopEntry, writeDesktopEntry, type DesktopEntry } from "./desktop-config.js";
 import { claudeUserMcpPath, claudeUserMcpServers } from "./user-mcp.js";
@@ -230,32 +231,10 @@ function findClaudeCommand(): string | undefined {
   if (terminal.status === 0) return program;
   if (pinned !== undefined || (terminal.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
     throw new Error("The installed Claude Code command could not run. Repair it before running `cotal setup`.");
-  const config = desktopConfigPath();
-  const app = config ? dirname(config) : process.platform === "linux"
-    ? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "Claude")
-    : undefined;
-  if (!app || !existsSync(join(app, "claude-code"))) return undefined;
-  const cache = join(app, "claude-code");
-  const versions = readdirSync(cache, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && /^\d+\.\d+\.\d+$/.test(entry.name))
-    .sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
-  const executable = process.platform === "win32" ? "claude.exe" : "claude";
-  for (const version of versions) {
-    const root = join(cache, version.name);
-    for (const entry of readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isDirectory()) continue;
-      const candidates = process.platform === "darwin"
-        ? [join(root, entry.name, "claude.app", "Contents", "MacOS", "claude"), join(root, entry.name, executable)]
-        : [join(root, entry.name, executable)];
-      for (const candidate of candidates) {
-        if (!existsSync(candidate)) continue;
-        if (spawnSync(candidate, ["--version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true }).status !== 0)
-          throw new Error("Claude Desktop's bundled Code executable could not run. Update or reinstall Claude Desktop.");
-        return candidate;
-      }
-    }
-  }
-  return undefined;
+  const [bundled] = claudeAppPrograms();
+  if (bundled !== undefined && spawnSync(bundled, ["--version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true }).status !== 0)
+    throw new Error("Claude Desktop's bundled Code executable could not run. Update or reinstall Claude Desktop.");
+  return bundled;
 }
 
 function claudeCommand(): string {
@@ -638,6 +617,16 @@ function expectedCotalVersion(release: string): string | undefined | null {
   } catch (error) { return unreadable(error) ? null : undefined; }
 }
 
+const folderReadPath = (): string => join(marketplaceDir(), "folder-read.json");
+
+/** Claude Code loads a folder marketplace's plugins from the folder itself. Its record still names the copy it made at the install, and only its
+ *  listing names the folder. The refresh has that listing, so it keeps the answer for {@link pluginRefreshOwed}, which starts no process.
+ *  After someone moves the marketplace away from the folder by hand, the kept answer is wrong until the next refresh reads the listing again. */
+function keepFolderRead(entries: readonly PluginEntry[]): void {
+  if (entries.length && entries.every((entry) => typeof entry.readFromFolder === "string")) writePrivateRecord(folderReadPath(), '{"v":1}\n');
+  else rmSync(folderReadPath(), { force: true });
+}
+
 /** One recorded install: true when stale or its files are missing, false when current or for a deleted project, undefined
  *  when its project or copy cannot be read. */
 function entryOwed(name: string, entry: PluginEntry, release: string): boolean | undefined {
@@ -645,12 +634,12 @@ function entryOwed(name: string, entry: PluginEntry, release: string): boolean |
     if (typeof entry.projectPath !== "string") return undefined;
     try { if (!statSync(entry.projectPath, { throwIfNoEntry: false })?.isDirectory()) return false; } catch { return undefined; }
   }
-  const root = entry.readFromFolder ?? entry.installPath;
+  const root = entry.readFromFolder ?? (existsSync(folderReadPath()) ? join(marketplaceDir(), name) : entry.installPath);
   if (typeof root !== "string") return true;
   try { readdirSync(root); } catch (error) { return unreadable(error) ? undefined : true; }
   const version = name === "cotal" ? expectedCotalVersion(release) : release;
   if (version === null) return undefined;
-  return version === undefined || !resolvedPluginCurrent(entry, version, name);
+  return version === undefined || !resolvedPluginCurrent({ ...entry, readFromFolder: root }, version, name);
 }
 
 /** Whether the plugin refresh has work to do, from Claude's records and the installed bytes alone: it starts no process,
@@ -988,6 +977,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
           const warnings = refreshInstalls("cotal-skills", skillInstalls, skills!.version);
           parts.push(`cotal-skills@${MARKETPLACE} ${skills!.version}`, ...warnings);
         }
+        if (installs.length || skillInstalls.length) keepFolderRead([...installs, ...skillInstalls]);
         const desktopText = app ? desktop(hostNode(programs), false) : undefined;
         if (desktopText) parts.push(desktopText);
         return parts.join("; ");

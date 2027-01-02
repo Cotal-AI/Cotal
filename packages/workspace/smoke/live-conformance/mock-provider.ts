@@ -357,6 +357,7 @@ async function messages(res: ServerResponse, body: Json, p: Plan): Promise<void>
 export async function startMockProvider(
   models: readonly string[],
   toolForTurn?: (request: Readonly<SeenRequest>) => Plan["tool"] | Promise<Plan["tool"]>,
+  recordBody?: (body: Readonly<Json>) => void,
 ): Promise<MockProvider> {
   const seen: SeenRequest[] = [];
   let nextReplyDelay = 0;
@@ -381,6 +382,7 @@ export async function startMockProvider(
         }
         const api: SeenRequest["api"] | undefined = /\/responses$/.test(path) ? "responses" : /\/chat\/completions$/.test(path) ? "chat" : /\/messages$/.test(path) ? "messages" : undefined;
         if (!api) return void res.writeHead(404).end();
+        recordBody?.(body);
         const r = read(api, body);
         seen.push(r);
         const delay = nextReplyDelay;

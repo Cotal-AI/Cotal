@@ -130,7 +130,8 @@ function grantedBy(records: Records, { subject, action, object }: AccessQuery): 
   return [...rules.map(rule => rule.id).sort(), ...base];
 }
 
-function decide(records: Records, query: AccessQuery): AccessDecision {
+/** Decide one already-validated query against one already-read snapshot. */
+export function decideFromRecords(records: Records, query: AccessQuery): AccessDecision {
   const { subject, action, object } = query;
   if (forbids(records, subject, action, object)) {
     const by = hittingForbidRules(records, subject, action, object).map(rule => rule.id).sort();
@@ -189,19 +190,13 @@ export type ChannelRowsInput = Omit<AccessInput, "queries"> & {
 };
 
 /**
- * The live channel rows of one principal, compiled from the records `evaluateAccess` reads, by the
- * same `decide`, `forbids` and `holders`. Candidate names come from the tag assignments and the exact
- * IDs in the records, so a channel's existence changes no row. Only the patterns that can supply the
- * principal, or forbid it, are intersected. Returns `partial` when a pattern the evaluator allows in
- * part cannot be a row, and `over-limit` when those patterns pass the limit. Throws, releasing no row, when any record or the principal is unreadable.
+ * Compile one principal after the snapshot has already been read and indexed. This is the body of
+ * `compileChannelRows` after record reading, shared by comparisons that must read each snapshot once.
  */
-export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrincipal): ChannelRowsResult {
-  const { ownerActors, existingChannels: _existingChannels, observe, ...stored } = input;
-  const snapshot = readInput({ ...stored, queries: [] });
-  const records: Records = { ...readRecords(snapshot), ...(observe === undefined ? {} : { observe }) };
+export function compileChannelRowsFromRecords(records: Records, ownerActors: readonly string[], subject: AccessPrincipal): ChannelRowsResult {
   readQueries(records, [{ subject, action: "read", object: { kind: "channel", id: "any" } }]);
   const names = channelNames(records);
-  const decideOne = (query: AccessQuery): AccessDecision => decide(records, query);
+  const decideOne = (query: AccessQuery): AccessDecision => decideFromRecords(records, query);
   const owner = ownerOf(records, subject);
   const open = (actor: string): boolean => !forbids(records, subject, "read", { kind: "channel", id: `events.${owner}.${actor}` });
   const readRows = rowsFor(records, decideOne, subject, "read", names);
@@ -218,11 +213,25 @@ export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrinc
   return gaps.length === 0 ? { kind: "complete", rows } : { kind: "partial", narrower: rows, unrepresentable: gaps };
 }
 
+/**
+ * The live channel rows of one principal, compiled from the records `evaluateAccess` reads, by the
+ * same `decide`, `forbids` and `holders`. Candidate names come from the tag assignments and the exact
+ * IDs in the records, so a channel's existence changes no row. Only the patterns that can supply the
+ * principal, or forbid it, are intersected. Returns `partial` when a pattern the evaluator allows in
+ * part cannot be a row, and `over-limit` when those patterns pass the limit. Throws, releasing no row, when any record or the principal is unreadable.
+ */
+export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrincipal): ChannelRowsResult {
+  const { ownerActors, existingChannels: _existingChannels, observe, ...stored } = input;
+  const snapshot = readInput({ ...stored, queries: [] });
+  const records: Records = { ...readRecords(snapshot), ...(observe === undefined ? {} : { observe }) };
+  return compileChannelRowsFromRecords(records, ownerActors, subject);
+}
+
 const sortedUnique = (items: readonly string[]): string[] => [...new Set(items)].sort();
 
 /** One decision per query, in query order. Throws, releasing no decision, when any record is unreadable. */
 export function evaluateAccess(input: AccessInput): readonly AccessDecision[] {
   const snapshot = readInput(input);
   const records = readRecords(snapshot);
-  return readQueries(records, snapshot.queries).map(query => decide(records, query));
+  return readQueries(records, snapshot.queries).map(query => decideFromRecords(records, query));
 }

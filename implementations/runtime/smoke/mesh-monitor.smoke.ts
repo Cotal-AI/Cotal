@@ -271,6 +271,12 @@ const pendingEntry = async (runId: string, kind: string, ms = 15_000): Promise<J
     got === null, JSON.stringify(got));
   const settle = await readCheckpointSettle(jsm, SPACE, { endpoint: EP, token: T });
   c("the timeout pause settled expired on the plane", settle?.settle === "expired", settle?.settle);
+  // The timeout passes while its pause is being minted, as in a long broker outage.
+  const { pauseTimers } = h as unknown as { pauseTimers: { arm(ref: unknown, deadline: number): Promise<void> } };
+  const arm = pauseTimers.arm.bind(pauseTimers);
+  pauseTimers.arm = async (ref, deadline) => { await wait(600); await arm(ref, deadline); };
+  const due = await withDeadline(safe(h.wait({ event: { event: "down", agent: alive.handle }, timeout: "300ms" } as never, stepCtx(token("F")).ctx) as Promise<unknown>), 20_000, "the due down-wait");
+  c("a down-wait whose timeout passed before it was minted resolves null", due === null, JSON.stringify(due));
 }
 
 // ── 5) a re-entrant call ATTACHES to the recorded deadline instead of restarting the clock ─────
@@ -388,7 +394,7 @@ const pendingEntry = async (runId: string, kind: string, ms = 15_000): Promise<J
     JSON.stringify({ status: settled?.status, result: settled?.result }));
 }
 
-const EXPECTED_CELLS = 26;
+const EXPECTED_CELLS = 27;
 const ran = ok + fail;
 console.log(`mesh-monitor.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

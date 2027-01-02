@@ -219,10 +219,8 @@ export function aclEnv(opts: {
   if (opts.subscribe) env.COTAL_SUBSCRIBE = opts.subscribe.join(",");
   if (opts.allowSubscribe) env.COTAL_ALLOW_SUBSCRIBE = opts.allowSubscribe.join(",");
   if (opts.allowPublish) env.COTAL_ALLOW_PUBLISH = opts.allowPublish.join(",");
-  // Control-plane capabilities (e.g. `spawn`) gate cotal_spawn/cotal_persona in the connector's tool
-  // list. Forward them on the same rail as the read/post ACL, or a manifest-spawned agent (no persona
-  // file) gets `config.capabilities = []` and the tools stay hidden even though its creds authorize them.
-  if (opts.capabilities?.length) env.COTAL_CAPABILITIES = opts.capabilities.join(",");
+  // An empty resolved list clears the persona's capabilities, just like an empty channel list.
+  if (opts.capabilities !== undefined) env.COTAL_CAPABILITIES = opts.capabilities.join(",");
   // The endpoint commands the seat was handed at launch, as JSON, so the session can say what it holds.
   // An empty list is written too: the session then reads the launch's answer, not the persona file.
   if (opts.endpoints !== undefined) env.COTAL_ENDPOINTS = JSON.stringify(opts.endpoints);

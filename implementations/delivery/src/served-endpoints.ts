@@ -13,7 +13,7 @@
  * (`endpoint-bind.ts`).
  */
 import type { JetStreamManager } from "@nats-io/jetstream";
-import { ARTIFACT_STORE_KIND, ARTIFACTS_ENDPOINT, isArtifactStoreBlockBytes, isArtifactStoreMaterialKinds, registry, type ArtifactStore, type CotalEndpoint, type NativeConnectionBinding, type SecretStore } from "@cotal-ai/core";
+import { ARTIFACT_STORE_KIND, ARTIFACTS_ENDPOINT, LIVE_CHANNEL_ENDPOINT, isArtifactStoreBlockBytes, isArtifactStoreMaterialKinds, registry, type ArtifactStore, type CotalEndpoint, type EpServeContext, type NativeConnectionBinding, type SecretStore } from "@cotal-ai/core";
 import { daemonEndpointKey, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, manifestExtensionNames, materializeFromManifest, readArtifactStoreBinding, readDaemonEndpointInstanceId, readDaemonEndpointServeId } from "@cotal-ai/workspace";
 import { readFileSync } from "node:fs";
 
@@ -26,20 +26,30 @@ import { JETSTREAM_ARTIFACT_STORE } from "./stores/jetstream-name.js";
 /** Every endpoint a delivery daemon knows how to serve, by name. A name outside this list is refused
  *  at start, before anything dials. Names only: the factories are built per daemon, after what they
  *  depend on (the artifact store) is resolved. */
-export const SERVED_ENDPOINT_NAMES: readonly string[] = Object.freeze([ARTIFACTS_ENDPOINT]);
+export const SERVED_ENDPOINT_NAMES: readonly string[] = Object.freeze([ARTIFACTS_ENDPOINT, LIVE_CHANNEL_ENDPOINT]);
 
 /** One daemon's factories for the endpoints it serves, built once its dependencies are resolved. */
 type ServedEndpointCatalog = Readonly<Record<string, (ctx: ServedEndpointContext) => DaemonServedEndpoint>>;
 
+/** A read-only decision bound by the embedding authority to this account and space. */
+export type ArtifactGrantReader = (request: {
+  caller: { owner: string; actor: string; lifecycleUid: string };
+  command: string;
+  signal: AbortSignal;
+  deadline?: number;
+}) => Promise<"allowed" | "denied" | "unavailable">;
+
 /** What a served endpoint's factory is handed: where to dial, the store holding its material, the
  *  daemon's own endpoint for fresh ACL reads, and the daemon's log. */
 export interface ServedEndpointContext {
+  authorizeArtifacts?: ArtifactGrantReader;
+  authorizeChannelRead?: (context: EpServeContext, channel: string, guard: () => void) => Promise<boolean>;
   space: string;
   servers: string;
   tls: boolean;
   store: SecretStore;
-  /** The daemon's delivery endpoint: the live read ACL by alias rides its connection. */
-  delivery: Pick<CotalEndpoint, "aclForAlias">;
+  /** The daemon's delivery endpoint: the live read ACL by alias, and whether a lifecycle was retired, ride its connection. */
+  delivery: Pick<CotalEndpoint, "aclForAlias" | "lifecycleRetired">;
   /** The daemon's delivery connection's JetStream manager, for the leader reads the delivery
    *  credential holds (confirm-attach's chat entry). Throws before the first adoption. */
   deliveryJsm: () => JetStreamManager;
@@ -110,13 +120,17 @@ export class ServedEndpoints {
     tls: boolean;
     names: readonly string[];
     catalog: ServedEndpointCatalog;
+    authorizeArtifacts?: ArtifactGrantReader;
+    authorizeChannelRead?: ServedEndpointContext["authorizeChannelRead"];
     /** The store the signer holder writes each endpoint's material to: the delivery cred's store. */
     store: SecretStore;
-    delivery: Pick<CotalEndpoint, "aclForAlias">;
+    delivery: ServedEndpointContext["delivery"];
     log: (line: string) => void;
   }) {
     const ctx: ServedEndpointContext = {
       space: opts.space, servers: opts.servers, tls: opts.tls, store: opts.store, delivery: opts.delivery, log: opts.log,
+      authorizeArtifacts: opts.authorizeArtifacts,
+      authorizeChannelRead: opts.authorizeChannelRead,
       deliveryJsm: () => {
         if (this.deliveryJsm === undefined) throw new Error("the delivery connection has not handed over its JetStream manager yet");
         return this.deliveryJsm;

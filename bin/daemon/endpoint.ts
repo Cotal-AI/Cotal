@@ -29,7 +29,7 @@ import { closeSync, lstatSync, mkdirSync, statSync } from "node:fs";
 import { Socket } from "node:net";
 import { join } from "node:path";
 import { mkSecretDir } from "@cotal-ai/core";
-import { darwinUserCacheDir, localPeerCredentials, windowsDirSecurity, windowsUserSid } from "@cotal-ai/seat";
+import { checkUnixControlDir, checkUnixControlSocket, darwinUserCacheDir, ensureUnixControlDir, localPeerCredentials, lockExclusiveNb, unixControlUid, windowsDirSecurity, windowsUserSid } from "@cotal-ai/seat";
 import { CommandFailure, homeCotalDir } from "@cotal-ai/workspace";
 
 /** Wire protocol version. A request naming any other version is refused before any effect. */
@@ -268,22 +268,12 @@ function checkWindowsDir(dir: string): void {
  *  owned and accessible only as {@link checkWindowsDir} requires; `uid` is not used there). */
 export function checkDir(dir: string, uid?: number): void {
   if (process.platform === "win32") return checkWindowsDir(dir);
-  uid ??= euid();
-  const st = lstatSync(dir);
-  if (st.isSymbolicLink()) throw new EndpointRefusal("DIR_SYMLINK", `${dir} is a symlink; the daemon directory must be a real directory`);
-  if (!st.isDirectory()) throw new EndpointRefusal("DIR_NOT_DIRECTORY", `${dir} exists and is not a directory`);
-  if (st.uid !== uid) throw new EndpointRefusal("DIR_WRONG_OWNER", `${dir} is owned by uid ${st.uid}, not ${uid}`);
-  const mode = st.mode & 0o777;
-  if (mode !== 0o700) throw new EndpointRefusal("DIR_WRONG_MODE", `${dir} has mode ${mode.toString(8).padStart(4, "0")}, not 0700`);
+  checkUnixControlDir(dir, uid ?? euid(), (code, message) => new EndpointRefusal(code, message));
 }
 
 /** Refuse unless `path` is a socket owned by this uid with mode exactly 0600. */
 export function checkSocket(path: string, uid: number = euid()): void {
-  const st = lstatSync(path);
-  if (!st.isSocket()) throw new EndpointRefusal("SOCKET_NOT_SOCKET", `${path} exists and is not a socket`);
-  if (st.uid !== uid) throw new EndpointRefusal("SOCKET_WRONG_OWNER", `${path} is owned by uid ${st.uid}, not ${uid}`);
-  const mode = st.mode & 0o777;
-  if (mode !== 0o600) throw new EndpointRefusal("SOCKET_WRONG_MODE", `${path} has mode ${mode.toString(8).padStart(4, "0")}, not 0600`);
+  checkUnixControlSocket(path, uid, (code, message) => new EndpointRefusal(code, message));
 }
 
 function exists(path: string): boolean {
@@ -331,6 +321,16 @@ export type PeerPid = (sock: Socket) => number;
  *  the peer inside the native pipe open and accept). */
 export const defaultPeerUid: PeerUid = (sock) => localPeerCredentials(sock).uid;
 export const defaultPeerPid: PeerPid = (sock) => localPeerCredentials(sock).pid;
+
+export const localPolicyUnix = {
+  uid: unixControlUid,
+  peerUid: defaultPeerUid,
+  darwinUserCacheDir,
+  checkDir: checkUnixControlDir,
+  ensureDir: ensureUnixControlDir,
+  checkSocket: checkUnixControlSocket,
+  lock: lockExclusiveNb,
+};
 
 /** Wrap a pipe connection the native layer authenticated (Windows). Node reopens 0-2 at startup on
  *  Windows, so an adopted descriptor is never a standard stream; one that is would get stdout's

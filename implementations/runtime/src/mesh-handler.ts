@@ -29,8 +29,10 @@ import {
   writeRunNotice,
   actionContext,
   freshRelaySleepRefusal,
+  invokeCommand,
   invokeRepairingSplit,
   replyRefusedBeforeEffect,
+  replyTargetUnmapped,
   readGoalResult,
   readGoalStatus,
   resolveService,
@@ -83,6 +85,8 @@ import { PauseOverdue } from "./run-pause-host.js";
 import { loopLag, type LoopLagObserver } from "./host-starvation.js";
 import { observeToken, pauseTokens, waitTimeoutToken, waitTimers } from "./pause-tokens.js";
 import { delay } from "./delay.js";
+import { brokerAway } from "@cotal-ai/core";
+import { whenServed } from "./when-served.js";
 import { PauseTimers, decodeMessage } from "./mesh-pause-timers.js";
 import { SeatWatch, type DeathWatch } from "./mesh-seat-watch.js";
 import { TurnAsk } from "./mesh-turn-ask.js";
@@ -90,11 +94,12 @@ import {
   type AgentPermits,
   CheckpointAnswerMissing,
   GOAL_POLL_MS,
+  ALLOCATOR_TRIPS,
   MANAGER_ROUTE_ATTEMPTS,
   parseAgentHandle,
   readPermits,
   SPAWN_ACCEPT_DEADLINE_MS,
-  SPAWN_CWD_DESCRIBE_DEADLINE_MS,
+  DESCRIBE_DEADLINE_MS,
   spawnDespawnTarget,
   WAIT_POLL_MS,
 } from "./mesh-handler-shared.js";
@@ -155,7 +160,7 @@ export class MeshHandler {
    * contract closures.
    */
   private readonly managerServices = new Map<string, Promise<ResolvedService>>();
-  private manager(command: string, instanceId?: string): Promise<ResolvedService> {
+  private manager(command: string, instanceId?: string, limitMs = DESCRIBE_DEADLINE_MS): Promise<ResolvedService> {
     // #1616 ITEM 3 — PINNED DISPATCH. An explicit placement target resolves through the EXISTING
     // instance-dispatch API: `resolveService`'s `instanceId` opt becomes
     // `EpRoute { mode: "inst", instanceId }`, and the handle it returns carries
@@ -164,9 +169,10 @@ export class MeshHandler {
     // resolution, and handing a pinned caller the anycast handle would reinstate the exact fallback
     // this item removes. A wrong, unavailable or replaced instance therefore fails to resolve —
     // before a child exists — instead of quietly succeeding somewhere else.
-    if (instanceId !== undefined)
+    // A shortened describe is not shared either: it would end another branch's before its time.
+    if (instanceId !== undefined || limitMs < DESCRIBE_DEADLINE_MS)
       return resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, {
-        instanceId, commands: [command], ...(command === "resolve-cwd" ? { deadlineMs: SPAWN_CWD_DESCRIBE_DEADLINE_MS } : {}),
+        ...(instanceId !== undefined ? { instanceId } : {}), commands: [command], deadlineMs: Math.min(limitMs, DESCRIBE_DEADLINE_MS),
       });
     let service = this.managerServices.get(command);
     if (service === undefined) {
@@ -190,7 +196,10 @@ export class MeshHandler {
     if (fresh && (deadlineAt === undefined || this.now() < deadlineAt))
       throw new EffectError(asleep.code, kind, asleep.message);
     const { host } = seat;
-    try { return await this.manager("turn", host); }
+    if (seat.participant && host !== this.binding.instanceId)
+      throw new EpEnvelopeError("permission-denied", "the participant has no binding to the admitting Manager", undefined, "not-executed");
+    const accepted = async () => readGoalStatus(await this.actionCtx(), ref);
+    try { return await whenServed((limitMs) => this.manager("turn", host, limitMs), { nc: this.nc, own: this.binding.instanceId, host, accepted, ...(signal !== undefined ? { signal } : {}), ...(deadlineAt !== undefined ? { until: deadlineAt } : {}), now: () => this.now() }); }
     catch (err) {
       // A silent pinned describe is host reachability evidence, not seat death.
       if (host !== undefined && unansweredRequest(err) && (await readGoalStatus(await this.actionCtx(), ref)) === undefined)
@@ -216,12 +225,70 @@ export class MeshHandler {
     service: ResolvedService,
     command: string,
     args: Record<string, unknown> | undefined,
-    opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string },
+    opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string; participant?: boolean },
   ): Promise<EpAttributedReply> {
+    if (opts.participant) {
+      const managed = this.services?.managedParticipant?.();
+      if (service.pinnedInstanceId !== this.binding.instanceId || service.responder.instanceId !== this.binding.instanceId ||
+          (managed !== undefined && managed.servingEpoch() !== service.responder.epoch))
+        throw new EpEnvelopeError("unavailable", "the admitting Manager's managed relay generation is not serving", undefined, "not-executed");
+      return invokeCommand(this.nc, this.binding.space, service, command, args, opts);
+    }
+    if (command === "turn" && service.pinnedInstanceId === undefined && opts.target !== undefined && opts.target.mode !== "self") {
+      const first = await invokeCommand(this.nc, this.binding.space, service, command, args, opts);
+      const unmapped = replyTargetUnmapped(first.reply.error);
+      if (!unmapped && !replyRefusedBeforeEffect(first.reply.error)) return first;
+      // Nothing ran. Another member's word says nothing about the seat, so the manager that started it is asked.
+      const allocator = await this.allocatorOf(opts.target.lifecycleUid);
+      const reply = allocator === undefined || unmapped && first.responder.instanceId === allocator
+        ? undefined : await this.invokeAllocator(allocator, command, args, opts);
+      if (reply !== undefined) return reply;
+      if (unmapped) return first;
+    }
     return invokeRepairingSplit(this.nc, this.binding.space, service, command, args, opts, () => {
       this.managerServices.delete(command);
       return this.manager(command);
     });
+  }
+
+  /**
+   * One command to the manager that started a seat the program did not place, on the class rail.
+   *
+   * The class queue hands each request to one random member. {@link invokeRepairingSplit} describes
+   * again before every try, so both trips have to reach that manager: one chance in m^2 per try in a
+   * space of m managers. Here the bind stays on that manager and only the request is sent again, one
+   * chance in m. A member the bind does not name refuses before anything runs (SPEC 13.2), and the
+   * caller's request id makes the repeats one submission. `undefined` means that the manager did not
+   * answer, and says nothing about the seat.
+   */
+  private async invokeAllocator(
+    allocator: string,
+    command: string,
+    args: Record<string, unknown> | undefined,
+    opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string },
+  ): Promise<EpAttributedReply | undefined> {
+    const resolve = () => resolveService(this.nc, this.binding.space, this.binding.endpoint, this.binding.caller, {
+      classInstanceId: allocator, commands: [command], deadlineMs: Math.min(opts.deadlineMs ?? DESCRIBE_DEADLINE_MS, DESCRIBE_DEADLINE_MS),
+    }).catch((err: unknown) => {
+      if (unansweredRequest(err)) return undefined;
+      throw err;
+    });
+    let service = await resolve();
+    for (let trip = 0; service !== undefined && trip < ALLOCATOR_TRIPS; trip += 1) {
+      const reply = await invokeCommand(this.nc, this.binding.space, service, command, args, opts);
+      if (!replyRefusedBeforeEffect(reply.reply.error)) return reply;
+      // Its own refusal of the bind means that it restarted since the describe.
+      if (reply.responder.instanceId === allocator) service = await resolve();
+    }
+    return undefined;
+  }
+
+  /** The manager instance that started this run's seat `uid`, as the terminal of its spawn names it. */
+  private async allocatorOf(uid: string): Promise<string | undefined> {
+    const goalId = [...this.roster.values()].find((entry) => entry.uid === uid)?.goalId;
+    if (goalId === undefined) return undefined;
+    const spawned = await readGoalResult(await this.actionCtx(), { endpoint: this.binding.endpoint, caller: this.binding.caller, goalId });
+    return spawned?.committer?.instanceId;
   }
 
   /** The branded goal-fact context over this handler's own connection, memoized the same way. */
@@ -254,6 +321,15 @@ export class MeshHandler {
    *  the `host` instance it was placed on, which is where its turns are addressed.
    *  Seeded live by `spawn`, rebuilt at adoption from the journal's settled spawn entries. */
   private readonly roster = new Map<string, { handle: AgentHandleValue; owner?: string; actor?: string; uid: string; goalId?: string; permits?: AgentPermits; spawnedAt?: number; host?: string }>();
+  private readonly participantBindings = new Set<string>();
+
+  private async checkParticipantAdmission(): Promise<void> {
+    const view = await this.services?.admission().catch(() => {
+      throw new EpEnvelopeError("unavailable", "the run's current admission could not be read", undefined, "not-executed");
+    });
+    if (!view || view.revoked || view.admission.provenance.kind !== "issued" || view.admission.instanceId !== this.binding.instanceId)
+      throw new EpEnvelopeError("permission-denied", "the participant run does not have current admission", undefined, "not-executed");
+  }
   /** Turns this run has dispatched per handle composite, live and seeded — what a `turns` permit is spent against. */
   private readonly turnsTaken = new Map<string, number>();
   /** Handle composites a `monitor` registered, live and seeded — what makes `down(agent)` observable. */
@@ -343,6 +419,8 @@ export class MeshHandler {
         const { name, uid } = parseAgentHandle(handle.agent);
         const ext = e.external as { owner?: unknown; actor?: unknown; uid?: unknown; name?: unknown; host?: unknown } | undefined;
         if (ext?.uid !== uid || ext?.name !== name || typeof ext.owner !== "string" || typeof ext.actor !== "string") continue;
+        if (this.services?.managedParticipant?.() && (ext.host !== this.binding.instanceId || this.roster.has(name)))
+          throw new EffectError("L4000", "participant", `run roster cannot restore participant ${name} to the admitting Manager`);
         this.roster.set(name, { handle, owner: ext.owner, actor: ext.actor, uid,
           ...(typeof ext.host === "string" ? { host: ext.host } : {}) });
         continue;
@@ -357,6 +435,8 @@ export class MeshHandler {
         const handle = e.result as AgentHandleValue;
         if (typeof handle.agent !== "string") continue; // a garbled result seeds nothing; the turn that needs it refuses loudly
         const { name, uid } = parseAgentHandle(handle.agent);
+        if (this.roster.get(name)?.handle.kind === "participant" && this.services?.managedParticipant?.())
+          throw new EffectError("L4000", "participant", `run roster already binds participant name ${name}`);
         const ext = e.external as { goalId?: unknown; owner?: unknown; actor?: unknown; permits?: unknown; spawnedAt?: unknown; host?: unknown } | undefined;
         this.roster.set(name, {
           handle,
@@ -383,7 +463,9 @@ export class MeshHandler {
         this.turnsTaken.set(`${x.name}#${x.uid}`, (this.turnsTaken.get(`${x.name}#${x.uid}`) ?? 0) + 1);
       if (typeof x?.name === "string" && typeof x?.uid === "string" && typeof x?.goalId === "string" && (e.state === "pending" || e.status === "ok"))
         this.recordTurnGoal(`${x.name}#${x.uid}`, x.goalId);
-      this.handoffMemos.delete(e.scope); // its begin spent whatever was pending, honored or not
+      // Its begin spent whatever was pending, honored or not. A turn that is not bound yet begins again,
+      // and it has to send what it sent before: the Manager may hold its goal.
+      if (e.state === "settled" || typeof x?.goalId === "string") this.handoffMemos.delete(e.scope);
       if (e.state !== "settled" || e.status !== "ok" || e.result === undefined) continue;
       const r = e.result as TurnResultValue;
       if (r.status !== "handoff" || r.to === undefined || typeof r.to.agent !== "string") continue;
@@ -973,7 +1055,7 @@ export class MeshHandler {
       throw new Error(`wait(down(${name}#${uid})) observes a monitored agent, and this run never performed monitor() on that handle; register interest first (cotal-lang 6.5)`);
     const { primary: token } = waitTimers(req, ctx.requestId);
     const primary = token === undefined ? undefined : { endpoint: this.binding.endpoint, token };
-    if (primary !== undefined) await this.arm(primary, this.now() + parseDuration(req.timeout!));
+    if (primary !== undefined && await this.armUnlessDue(primary, this.now() + parseDuration(req.timeout!), ctx.signal)) return null;
     const watch: DeathWatch = {};
     const decided = async (): Promise<boolean> => ctx.signal.cancelled || (await this.expired(primary)) !== undefined;
     for (;;) {
@@ -1025,7 +1107,7 @@ export class MeshHandler {
     }
     const { primary: token } = waitTimers(req, ctx.requestId);
     const primary = token === undefined ? undefined : { endpoint: this.binding.endpoint, token };
-    if (primary !== undefined) await this.arm(primary, this.now() + parseDuration(req.timeout!));
+    if (primary !== undefined && await this.armUnlessDue(primary, this.now() + parseDuration(req.timeout!), ctx.signal)) return null;
     const actx = await this.actionCtx();
     for (;;) {
       if (ctx.signal.cancelled) {
@@ -1117,9 +1199,9 @@ export class MeshHandler {
     }
   }
 
-  /** Resolve the native personal session whose exact issued caller admitted this run. Its identity
-   * comes only from the immutable admission, never from program text. The manager separately requires
-   * a current finite participation lease when a turn is dispatched. */
+  /** Bind the issued conversation or running agent that started this run through the admitting Manager.
+   * The immutable admission supplies the caller identity. At dispatch, the Manager checks running
+   * custody for a managed agent or a current participation lease for a personal conversation. */
   async participant(_req: ParticipantRequest, ctx: EffectContext): Promise<AgentHandleValue> {
     if (!this.services)
       throw new EffectError("L4000", "participant", "participant() requires a hosted run with an admission reader");
@@ -1128,8 +1210,10 @@ export class MeshHandler {
       throw new EffectError("L4000", "participant", `participant() refused because run ${this.binding.runId} is revoked`);
     const admitted = view.admission;
     const caller = admitted.caller;
-    if (admitted.provenance.kind !== "issued" || !/^pa_[a-z2-7]{26}$/.test(caller.actor))
-      throw new EffectError("L4000", "participant", "participant() binds only an issued personal conversation that admitted this run");
+    const personal = /^pa_[a-z2-7]{26}$/.test(caller.actor);
+    const managed = personal ? undefined : this.services.managedParticipant?.();
+    if (admitted.provenance.kind !== "issued" || admitted.instanceId !== this.binding.instanceId || (!personal && managed === undefined))
+      throw new EffectError("L4000", "participant", "participant() binds the conversation or running agent that started this run, in the custody of the Manager that admitted it");
     const principal = `${caller.owner}.${caller.actor}`;
     const rows = (await this.presenceRows()).filter((p) =>
       p.card.id === principal && p.lifecycleUid === caller.uid && p.status !== "offline" && p.status !== "asleep");
@@ -1137,10 +1221,27 @@ export class MeshHandler {
       throw new EffectError("L4002", "participant", rows.length === 0
         ? `participant() found no live exact presence for ${principal}#${caller.uid}`
         : `participant() found multiple exact presence rows for ${principal}#${caller.uid}; no row was selected`);
-    const name = rows[0]!.card.name;
+    let name = rows[0]!.card.name;
+    if (!personal) {
+      try { name = await managed!.resolve(); }
+      catch (error) {
+        if (error instanceof EpEnvelopeError && error.code === "expired")
+          throw new EffectError("L4002", "participant", error.message);
+        throw error;
+      }
+    }
+    const external = { owner: caller.owner, actor: caller.actor, uid: caller.uid, name, host: admitted.instanceId };
+    if (ctx.resume && Object.entries(external).some(([field, value]) => ctx.resume?.[field] !== value))
+      throw new EffectError("L4000", "participant", "participant() cannot change a recorded binding");
+    if (this.roster.has(name) || this.participantBindings.has(name))
+      throw new EffectError("L4000", "participant", `participant() cannot replace roster name ${name}`);
     const handle: AgentHandleValue = { kind: "participant", agent: `${name}#${caller.uid}`, persona: "participant" };
-    await ctx.bind({ owner: caller.owner, actor: caller.actor, uid: caller.uid, name, host: admitted.instanceId });
-    this.roster.set(name, { handle, owner: caller.owner, actor: caller.actor, uid: caller.uid, host: admitted.instanceId });
+    this.participantBindings.add(name);
+    try {
+      if (!ctx.resume) await ctx.bind(external);
+      if (this.roster.has(name)) throw new EffectError("L4000", "participant", `participant() cannot replace roster name ${name}`);
+      this.roster.set(name, { handle, ...external });
+    } finally { this.participantBindings.delete(name); }
     return handle;
   }
 
@@ -1173,6 +1274,7 @@ export class MeshHandler {
   private readonly pauseTimers = new PauseTimers({
     binding: () => this.binding, kv: () => this.kv, js: () => this.js, jsm: () => this.jsm, watcher: () => this.watcher,
     services: () => this.services, lag: () => this.lag, onStarved: (note) => this.onStarved(note), now: () => this.now(),
+    awayUntil: (until) => this.awayUntil(until),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),
   });
 
@@ -1183,21 +1285,24 @@ export class MeshHandler {
   private async cancelTimer(ref: CheckpointRef): Promise<void> { return this.pauseTimers.cancelTimer(ref); }
   private async messageAt(seq: number, requestId: string): Promise<unknown> { return this.pauseTimers.messageAt(seq, requestId); }
   private async settle(ref: CheckpointRef, signal?: CancelSignal, relayed = false): Promise<CheckpointSettleFact> { return this.pauseTimers.settle(ref, signal, relayed); }
+  private async awayUntil(until: number): Promise<boolean> { return this.now() < until && await brokerAway(this.nc); }
 
   /** The relay and presence watch own no handler state: each input, the handler's own members
    *  included, is read through the handler at its use. */
   private readonly seatWatch = new SeatWatch({
+    checkParticipantAdmission: () => this.checkParticipantAdmission(),
     self: () => this,
     binding: () => this.binding,
-    roster: () => this.roster,
     managerServices: () => this.managerServices,
     now: () => this.now(),
+    nc: () => this.nc,
     actionCtx: () => this.actionCtx(),
     presenceRegistry: () => this.presenceRegistry(),
     seatAddress: (name, uid) => this.seatAddress(name, uid),
     manager: (command, instanceId) => this.manager(command, instanceId),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
     relayManagerBeforeSubmit: (...args) => this.relayManagerBeforeSubmit(...args),
+    allocatorOf: (uid) => this.allocatorOf(uid),
   });
 
   private async relayEscalation(req: CheckpointRequest, ctx: EffectContext, token: string, deadlineAt: number): Promise<void> { return this.seatWatch.relayEscalation(req, ctx, token, deadlineAt); }
@@ -1211,6 +1316,7 @@ export class MeshHandler {
    *  place through getters, and each input, the handler's own members included, is read through
    *  the handler at its use. */
   private readonly turnAsk = new TurnAsk({
+    checkParticipantAdmission: () => this.checkParticipantAdmission(),
     self: () => this,
     binding: () => this.binding,
     kv: () => this.kv,
@@ -1222,14 +1328,18 @@ export class MeshHandler {
     handoffMemos: () => this.handoffMemos,
     turnGoals: () => this.turnGoals,
     now: () => this.now(),
+    nc: () => this.nc,
     actionCtx: () => this.actionCtx(),
-    manager: (command, instanceId) => this.manager(command, instanceId),
+    manager: (command, instanceId, limitMs) => this.manager(command, instanceId, limitMs),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
     relayManagerBeforeSubmit: (...args) => this.relayManagerBeforeSubmit(...args),
+    allocatorOf: (uid) => this.allocatorOf(uid),
     arm: (ref, deadline) => this.arm(ref, deadline),
+    armUnlessDue: (ref, deadline, signal) => this.armUnlessDue(ref, deadline, signal),
     expired: (ref) => this.expired(ref),
     cancelTimer: (ref) => this.cancelTimer(ref),
     settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),
+    awayUntil: (until) => this.awayUntil(until),
     presenceDeath: (name, uid, watch, decided) => this.presenceDeath(name, uid, watch, decided),
     relayToSeat: (...args) => this.relayToSeat(...args),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),
@@ -1245,6 +1355,8 @@ export class MeshHandler {
 
   /** The spawn action and its worktree guard. Every dependency reads through at its use. */
   private readonly spawnComponent = new MeshSpawn({
+    participantBound: (name) => this.services?.managedParticipant?.() !== undefined &&
+      (this.participantBindings.has(name) || this.roster.get(name)?.handle.kind === "participant"),
     actionCtx: (...args) => this.actionCtx(...args),
     adoptable: () => this.adoptable,
     binding: () => this.binding,
@@ -1280,7 +1392,7 @@ export class MeshHandler {
 export { waitConsumerName, waitConsumerConfig } from "@cotal-ai/core";
 /** The seat an ask is told to: its roster identity and address.
  *  `host` pins a placed seat's turns to its placement instance; unplaced seats use the class rail. */
-export type SeatAddress = { name: string; uid: string; owner: string; actor: string; host?: string };
+export type SeatAddress = { name: string; uid: string; owner: string; actor: string; host?: string; participant?: true };
 /** A worktree's holder: the live seat spawned into it, or the spawn goal still bringing one up. */
 type WorktreeHolder = { name: string; uid: string } | { pending: string };
 /**

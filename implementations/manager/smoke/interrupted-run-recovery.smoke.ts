@@ -1,7 +1,7 @@
 /** One recovery loop per released run, and a note that belongs to one space.
  *  Run: pnpm smoke:interrupted-run-recovery */
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -129,6 +129,25 @@ async function until(label: string, ready: () => boolean, budget = 4_000): Promi
   const host = hosting("space-corrupt", dir, logs);
   await host.reconcile();
   check("a corrupt note is logged", logs.some((line) => line.includes("could not read its note") && line.includes("cotal run resume")), logs);
+  await host.stop();
+}
+
+// The mode stops neither root nor Windows from reading the file.
+if (process.platform === "win32" || process.getuid?.() === 0) console.log("  · skipped: a file this user cannot read");
+else {
+  const dir = join(root, ".cotal", spaceSegment("space-unreadable"));
+  mkdirSync(dir, { recursive: true });
+  writeInterruptedRunRecovery(dir, [note("run-one"), note("run-two")]);
+  const file = join(dir, "interrupted-run-recovery.json");
+  chmodSync(file, 0o000);
+  const logs: string[] = [];
+  const host = hosting("space-unreadable", dir, logs);
+  await host.reconcile();
+  const update = await updateInterruptedRunRecovery(dir, (read) => [...read.notes, note("run-three")]).then(() => "written", (error: NodeJS.ErrnoException) => error.code);
+  const kept = existsSync(file);
+  if (kept) chmodSync(file, 0o600);
+  check("a start that cannot read the note says so and names the file", logs.some((line) => line.includes("left the file as it is") && line.includes(file) && line.includes("cotal run resume")), logs);
+  check("neither that start nor a later note replaces the file", kept && update === "EACCES" && ids(dir).join() === "run-one,run-two", { kept, update, now: ids(dir) });
   await host.stop();
 }
 

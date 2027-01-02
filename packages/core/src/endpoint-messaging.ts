@@ -29,6 +29,11 @@ import type { CotalMessage, EndpointRef, HistoryMessage, Part } from "./types.js
 
 const DM_PUBLISH_TIMEOUT_MS = 5_000;
 
+/** The broker refused a DM to an agent that is away, because its address changed or expired since it was read. */
+export class OfflineAddressChanged extends Error {
+  constructor(cause: unknown) { super("the offline recipient address changed or expired; the message was not stored", { cause }); }
+}
+
 /** The options of a multicast: the concrete channel (default: the first concrete one joined), parts,
  *  thread and context links, and mentions. */
 export interface MulticastOptions {
@@ -57,11 +62,6 @@ export class EndpointMessaging {
   private notLiveMsg() { return this.deps.notLiveMsg(); }
   private ref() { return this.deps.ref(); }
   private emitRecoverable(err: Error) { this.deps.emitRecoverable(err); }
-
-  /** Multicast: broadcast to everyone on a channel. */
-  async multicast(text: string, opts?: MulticastOptions): Promise<CotalMessage> {
-    return (await this.multicastWithAck(text, opts)).msg;
-  }
 
   /** {@link multicast}, plus the chat stream sequence the broker acknowledged for the entry it wrote.
    *  A publisher that must later name its own entry uses the sequence: `confirm-attach` names the post
@@ -424,7 +424,7 @@ export class EndpointMessaging {
       const ack = await publish(DM_PUBLISH_TIMEOUT_MS / 2);
       return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
     } catch (error) {
-      if (fence && isCasLoss(error)) throw new Error("the offline recipient address changed or expired; the message was not stored", { cause: error });
+      if (fence && isCasLoss(error)) throw new OfflineAddressChanged(error);
       if (!(error instanceof TimeoutError)) throw error;
       const remaining = Math.floor(deadline - performance.now());
       if (remaining > 0) {

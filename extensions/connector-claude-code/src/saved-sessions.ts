@@ -1,4 +1,4 @@
-import { claudeRecordRevision, isClaudeSessionId, MAX_CLAUDE_FORK_BYTES, type ClaudeLocalStore } from "./saved-session-record.js";
+import { claudeRecordListed, isClaudeSessionId, type ClaudeLocalStore } from "./saved-session-record.js";
 
 const MAX_SESSIONS = 256;
 
@@ -8,6 +8,7 @@ export interface ListedSession {
   updatedAt: string;
   state: "archived" | "saved";
   revision: string;
+  size: number;
 }
 
 /** The read-only Claude Agent SDK call, run in the environment of the launch profile. */
@@ -27,15 +28,15 @@ function updatedAt(value: unknown): string | undefined {
  * a row must also name the canonical cwd itself. Never pass native summaries or title text to the
  * Manager: a summary can be the first prompt, and either field can contain a path or native id. */
 export async function listClaudeSavedSessions(cwd: string, store: ClaudeLocalStore, listSessions: ListNativeSessions): Promise<ListedSession[]> {
-  return projectClaudeSavedSessions(cwd, store, await listSessions({ dir: cwd, includeWorktrees: false, includeProgrammatic: false, limit: MAX_SESSIONS + 1 }), MAX_CLAUDE_FORK_BYTES);
+  return projectClaudeSavedSessions(cwd, store, await listSessions({ dir: cwd, includeWorktrees: false, includeProgrammatic: false, limit: MAX_SESSIONS + 1 }));
 }
 
 /** Treat SDK metadata as candidates, then check exact transcript custody before returning a row. */
-export async function projectClaudeSavedSessions(cwd: string, store: ClaudeLocalStore, rows: unknown, maxBytes?: number): Promise<ListedSession[]> {
+export async function projectClaudeSavedSessions(cwd: string, store: ClaudeLocalStore, rows: unknown): Promise<ListedSession[]> {
   if (!Array.isArray(rows) || rows.length > MAX_SESSIONS)
     throw new Error("Claude Code did not return a bounded saved-session listing");
 
-  const visible = new Map<string, Omit<ListedSession, "revision">>();
+  const visible = new Map<string, Omit<ListedSession, "revision" | "size">>();
   const seen = new Set<string>();
   for (const row of rows) {
     if (row === null || typeof row !== "object") continue;
@@ -54,8 +55,8 @@ export async function projectClaudeSavedSessions(cwd: string, store: ClaudeLocal
   }
   const qualified: ListedSession[] = [];
   for (const record of visible.values()) {
-    const revision = await claudeRecordRevision(store, cwd, record.id, maxBytes);
-    if (revision !== undefined) qualified.push({ ...record, revision });
+    const held = await claudeRecordListed(store, cwd, record.id);
+    if (held !== undefined) qualified.push({ ...record, ...held });
   }
   return qualified.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }

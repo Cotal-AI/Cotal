@@ -283,6 +283,13 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       const listed = await g.call("cotal_endpoints", connection);
       check("the signed-in session sees the registry and not the ungranted service",
         !listed.error && listed.text.includes('"endpoint": "registry"') && !listed.text.includes("private.example"), listed.text);
+      const hidden = await g.call("cotal_endpoints", { ...connection, query: "private" });
+      const visible = /^(\d+) endpoints/.exec(listed.text)?.[1];
+      check("a search neither shows nor counts the ungranted service", visible !== undefined && !hidden.error && !hidden.text.includes("private.example") &&
+        hidden.text.startsWith(`None of the ${visible} endpoints this session can call matches "private"`), hidden.text);
+      const found = await g.call("cotal_endpoints", { ...connection, query: "REGISTRY endpoints" });
+      check("a search finds a service by its name and a command", !found.error && found.text.startsWith(`1 of the ${visible} endpoints this session can call match`) &&
+        found.text.includes('"endpoint": "registry"'), found.text);
       const described = await g.call("cotal_describe", { ...connection, endpoint: "registry" });
       check("the session can read the registry contract", !described.error && described.text.includes('"command": "endpoints"'), described.text);
       const denied = await g.call("cotal_invoke", { ...connection, endpoint: "private.example", instance: grant.instanceId, command: "read", timeoutMs: 3000 });

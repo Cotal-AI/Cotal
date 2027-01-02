@@ -30,6 +30,8 @@ export interface OpenCode2Message {
    *  `*-switched` setting change. */
   type: string;
   time: { created: number; streamed?: number; completed?: number };
+  /** What a user message says. */
+  text?: string;
   /** An assistant message's elements, in the order they started. */
   content?: OpenCode2Element[];
   /** How the turn an `idle` message closes ended. */

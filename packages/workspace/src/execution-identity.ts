@@ -87,3 +87,15 @@ export function executionIdentity(): ExecutionIdentity | undefined {
 export function logicalExecutionEntry(): string | undefined {
   return executionIdentity()?.logicalEntry;
 }
+
+/** The start of an agent's sign-in renewal command: the Node and the Cotal entry that the agent runs for as long as it
+ *  lives. An installed Cotal names its installed entry, because the version this process loaded can lie in a folder that
+ *  goes with a later update. A hosted Manager names the Node and the entry of its private copy, which stays when the
+ *  installed Cotal moves. Both come from the checked identity, and no Node flag of this process is passed on. A source
+ *  checkout has no identity: it names the entry it was started from, with the loader flags that entry needs. */
+export function bearerEntryArgv(): string[] {
+  const identity = executionIdentity();
+  if (!identity) return [process.execPath, ...process.execArgv, realpathSync(process.argv[1]!)];
+  const hosted = identity.hostedManagerHome !== undefined || identity.daemonRuntimeHome !== undefined;
+  return [process.execPath, hosted ? identity.loadedEntry : identity.logicalEntry];
+}

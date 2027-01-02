@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 /** One process's kernel entry: its start time in microseconds as a decimal string, its process group,
  *  and whether a signal or a debugger has it stopped. */
 export interface DarwinProcess { token: string; pgid: number; stopped: boolean }
+export interface DarwinCoalitionProcess { pid: number; unique: string; version: number; coalition: string }
 
 /** The shipped macOS binding over sysctl and gethostuuid. `processInfo` is undefined for a process ID
  *  that names no process and for an argument that is not one; every other failed read throws. */
@@ -11,6 +12,16 @@ export interface DarwinProcessBinding {
   processInfo(pid: number): DarwinProcess | undefined;
   groupMembers(pgid: number): number[] | undefined;
   hostIdentity(): { machine: string; boot: string };
+  coalitionCapabilities(): true;
+  coalitionIdentity(pid: number): DarwinCoalitionProcess | undefined;
+  coalitionMembers(coalition: string): DarwinCoalitionProcess[] | undefined;
+  signalIdentity(pid: number, version: number, terminate: boolean): boolean;
+  workListen(socket: string): number;
+  workRelay(listener: number, pid: number, version: number, terminal: number): number;
+  workLaunch(socket: string, cwd: string, argv: string[], env: string[], paths: string[], relayPid: number, relayVersion: number): number;
+  workLock(fd: number): number;
+  workExit(status: number): never;
+  workFlush(fd: number): void;
 }
 
 const require = createRequire(import.meta.url);

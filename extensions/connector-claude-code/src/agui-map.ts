@@ -416,7 +416,7 @@ export interface ClaudeMapper {
    * send. A run that is not the one named is left exactly as it is.
    */
   forgetOpenRun: (runId: string) => void;
-  /** The `skipped` markers for the compactions still open in the run the holder is about to close out of
+  /** Ends for the streamed parts and compactions of the run the holder is about to close out of
    *  band. Leaves the state as it is; {@link forgetOpenRun} lets go once the close went through. */
   pendingEnds: (runId: string, timestamp: number) => AguiEvent[];
   /**
@@ -472,13 +472,13 @@ function mapWork(opts: ClaudeMapperOptions, state: RunState, events: AguiEvent[]
 export const steerMessageId = (uuid: string): string => `${uuid}#0`;
 
 /**
- * A user interrupt ends the open run as an interrupt, and ends a compaction still open in it as
- * `skipped` first. No hook reports an interrupt, so no later terminal closes this run, and a record
- * with no run open begins nothing.
+ * A user interrupt ends the open run after closing streamed parts and skipping any open compaction.
+ * No hook reports an interrupt, so no later terminal closes this run, and a record with no run
+ * open begins nothing.
  */
 function interruptedRun(
   state: RunState, attempts: CompactionAttempts, interrupt: string,
-  at: { uuid: string; ts: number; arrivalMeta: { tsSource: "arrival" } | undefined; threadId: string },
+  at: { uuid: string; ts: number; arrivalMeta: { tsSource: "arrival" } | undefined; threadId: string; parts?: ClaudeStreamState["parts"] },
 ): { runId: string; events: AguiEvent[] } | null {
   if (state.open === null) return null;
   const runId = state.open;
@@ -486,6 +486,7 @@ function interruptedRun(
   return {
     runId,
     events: [
+      ...(at.parts?.endAll(at.ts) ?? []),
       ...attempts.skipOpen(at.ts),
       runFinished({
         threadId: at.threadId,
@@ -573,7 +574,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       const interrupt = userInterrupt(entry);
       if (interrupt !== undefined) {
         opener = undefined;
-        return interruptedRun(state, attempts, interrupt, { uuid, ts, arrivalMeta, threadId: opts.threadId });
+        return interruptedRun(state, attempts, interrupt, { uuid, ts, arrivalMeta, threadId: opts.threadId, parts: opts.stream?.parts });
       }
 
       const content = entry.message?.content;
@@ -692,7 +693,11 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       return {
         runId,
         events: [
-          ...(prior === null ? [] : [...attempts.skipOpen(ts), runFinished({ threadId: opts.threadId, runId: prior, timestamp: ts })]),
+          ...(prior === null ? [] : [
+            ...(opts.stream?.parts.endAll(ts) ?? []),
+            ...attempts.skipOpen(ts),
+            runFinished({ threadId: opts.threadId, runId: prior, timestamp: ts }),
+          ]),
           runStarted({
             threadId: opts.threadId,
             runId,
@@ -762,6 +767,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
     if (state.open !== runId) return;
     state.open = null;
     attempts.reset();
+    opts.stream?.parts.rememberClosed();
   };
   const openTurn = (): { runId: string; promptId: string } | undefined => (state.open !== null && opener?.runId === state.open ? opener : undefined);
 
@@ -771,7 +777,9 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
     return map(record.harness);
   };
 
-  const pendingEnds = (runId: string, timestamp: number): AguiEvent[] => (state.open === runId ? attempts.pendingEnds(timestamp) : []);
+  const pendingEnds = (runId: string, timestamp: number): AguiEvent[] => state.open === runId
+    ? [...(opts.stream?.parts.pendingEnds(timestamp) ?? []), ...attempts.pendingEnds(timestamp)]
+    : [];
 
   return { map, mapMerged, forgetOpenRun, openTurn, pendingEnds };
 }

@@ -57,7 +57,9 @@ export function structuredInitFrameRefusal(frame: Record<string, unknown>, sessi
   return undefined;
 }
 
-export class ClaudeControlRefused extends Error {}
+export class ClaudeControlRefused extends Error {
+  constructor(message: string, readonly code?: string) { super(message); }
+}
 export class ClaudeFrameTooLarge extends Error {}
 
 type Frame = Record<string, unknown>;
@@ -89,6 +91,8 @@ export class ClaudeStructuredTransport {
   }
 
   readonly ask: AskClaude = (request) => this.control(request, CONTROL_MS);
+
+  readonly askSkills: AskClaude = (request) => this.control(request, 2_000);
 
   /** Open the session: the first request, which waits for Claude Code to start. */
   initialize(appendSystemPrompt: string): Promise<Frame> {
@@ -191,7 +195,7 @@ export class ClaudeStructuredTransport {
       if (!reply || !waiter) return;
       this.pending.delete(reply.id);
       clearTimeout(waiter.timer);
-      if (reply.error !== undefined) waiter.reject(new ClaudeControlRefused("Claude Code refused its control request."));
+      if (reply.error !== undefined) waiter.reject(new ClaudeControlRefused("Claude Code refused its control request.", reply.code));
       else waiter.resolve(reply.answer);
     } catch {
       this.fail(new Error("Claude Code produced an invalid structured output frame."));

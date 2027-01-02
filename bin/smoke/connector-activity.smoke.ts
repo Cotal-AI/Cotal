@@ -80,7 +80,8 @@ async function work(name: string, label: string, fire: () => unknown | Promise<u
   await sleep(2);
   const at = Date.now();
   await fire();
-  const value = await presence(name, (p) => p.ts >= at);
+  // A heartbeat that was already on its way can be newer than the event without knowing of it.
+  const value = await presence(name, (p) => (p.activeAt ?? 0) >= at).catch(() => presence(name));
   check(`${name}: ${label} records real work`, typeof value.activeAt === "number" && value.activeAt >= at && value.activeAt <= value.ts,
     { eventAt: at, activeAt: value.activeAt, heartbeat: value.ts });
   return value;
@@ -147,8 +148,18 @@ try {
   await unchanged("opencode1", "retry status", () => fire({ type: "session.status", properties: { sessionID: "oc1_session", status: { type: "retry", message: "provider unavailable" } } }));
 
   env("opencode2");
+  // The agent is on the mesh before its session exists, and an event of a session it hasn't adopted is not its work.
+  const write = process.stderr.write.bind(process.stderr);
+  const adopted = new Promise<void>((resolve) => {
+    process.stderr.write = ((chunk: string | Uint8Array, ...rest: []) => {
+      if (String(chunk).startsWith("[cotal-session] oc2_session")) resolve();
+      return write(chunk, ...rest);
+    }) as typeof process.stderr.write;
+  });
   stop2 = await setupCotal(context2);
   await presence("opencode2");
+  await Promise.race([adopted, sleep(10_000).then(() => { throw new Error("opencode2 adopted no session"); })]);
+  process.stderr.write = write;
   await work("opencode2", "owned execution start", () => context2.feed({ type: "session.execution.started", durable: { aggregateID: "oc2_session", seq: 1 }, data: { sessionID: "oc2_session" } }));
   await work("opencode2", "owned tool hook", () => context2.toolHooks.get("execute.before")!({ sessionID: "oc2_session", tool: "read" } as never));
   await work("opencode2", "owned completed model step", () => context2.feed({ type: "session.step.ended", durable: { aggregateID: "oc2_session", seq: 2 }, data: { sessionID: "oc2_session" } }));

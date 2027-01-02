@@ -270,7 +270,7 @@ async function saveAtBound(broker: HostedAuthFixture, account: HostedAuthAccount
 }
 
 async function saveAckAtCapacity(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 9 });
+  const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 10 });
   try {
     const original = await f.register(person, "7");
     const before = await f.read(), basis = await pin(f);

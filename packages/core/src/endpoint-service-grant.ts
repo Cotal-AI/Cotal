@@ -921,7 +921,9 @@ export async function finalizeServeIssuance(gate: EpIssuanceGate, serve: EpServe
       current = await gate.observe();
     } catch (err) {
       const revokeFailed = await revokeStaged();
-      throw new EpEnvelopeError("unavailable", `the issuance-gate CAS failed; refusing to release a serve credential (SPEC 13.1): ${(err as Error)?.message ?? String(err)}${revokeFailed ? `; ALSO the staged-row revoke failed and the row needs barrier reconciliation: ${revokeFailed}` : ""}`);
+      // The commit's own refusal says why. A row that is still active is the bigger news, so that stays `unavailable`.
+      const own = err instanceof EpEnvelopeError && revokeFailed === undefined ? err : undefined;
+      throw new EpEnvelopeError(own?.code ?? "unavailable", `the serve-issuance commit failed; refusing to release a serve credential (SPEC 13.1): ${(err as Error)?.message ?? String(err)}${revokeFailed ? `; ALSO the staged-row revoke failed and the row needs barrier reconciliation: ${revokeFailed}` : ""}`, own?.details, own?.outcome);
     }
     if (current === null || withoutRevision(current) !== pinnedTo) {
       const revokeFailed = await revokeStaged();

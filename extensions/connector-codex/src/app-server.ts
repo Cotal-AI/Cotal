@@ -43,7 +43,7 @@ import type { PresenceCondition, TurnImage } from "@cotal-ai/core";
 import type { OptionWriteLifecycle } from "@cotal-ai/connector-core";
 import { codexCondition } from "./agui-map.js";
 import { AppServerNotRunningError, CompactRefused } from "./app-server-errors.js";
-import { SEAT_ATTRIBUTION_ENV, writeTokenFile } from "./app-server-launch.js";
+import { codexChildEnv, writeTokenFile } from "./app-server-launch.js";
 import {
   AppServerRpcError,
   type CodexCollaborationMode, type CodexModel, type CodexSkill, type CodexThreadSettings,
@@ -164,6 +164,8 @@ interface DriverOpts {
   /** Settings every `turn/start` carries, such as the reasoning summary a reasoningEvents launch
    *  asks for. */
   turnSettings?: Readonly<Record<string, unknown>>;
+  /** The agent's skill list, watched until {@link AppServerDriver.stop}. */
+  skills?: { beforeTurn(): Promise<void> | undefined; stop(): void };
   /** Extra env for the child, applied AFTER the COTAL_* scrub. The MCP bearer token rides here:
    *  the child genuinely needs that one capability, while everything else COTAL_* stays hidden.
    *  (That token is host-lifetime — the endpoint outlives app-server restarts — unlike the
@@ -692,9 +694,7 @@ export class AppServerDriver extends EventEmitter {
     // The child inherits the host's (already allow-listed) env, keeping only the non-secret seat
     // attribution variables CLI control commands read (`cotal stop --self`), plus the per-agent
     // CODEX_HOME that keeps the operator's config/hooks/MCP servers out (see host.ts).
-    const env: Record<string, string> = { CODEX_HOME: this.opts.codexHome };
-    for (const [k, v] of Object.entries(process.env))
-      if (v !== undefined && (!k.startsWith("COTAL_") || SEAT_ATTRIBUTION_ENV.has(k)) && k !== "CODEX_HOME") env[k] = v;
+    const env = codexChildEnv(process.env, this.opts.codexHome);
     for (const [k, v] of Object.entries(this.opts.extraEnv ?? {})) env[k] = v;
     const child = spawn(this.opts.bin ?? "codex", args, {
       cwd: this.opts.cwd,
@@ -948,6 +948,11 @@ export class AppServerDriver extends EventEmitter {
     }
   }
 
+  /** Take a changed skill list before the next turn is chosen. Undefined when none waits. */
+  prepareTurn(): Promise<void> | undefined {
+    return this.opts.skills?.beforeTurn();
+  }
+
   /** Begin a new user turn — wakes the session. The active turn id is adopted from the
    *  `turn/started` NOTIFICATION, never from this response: notifications are processed in wire
    *  order inside the read loop, so `turn/started` always precedes `turn/completed`, and by the
@@ -1131,6 +1136,7 @@ export class AppServerDriver extends EventEmitter {
    */
   async stop(): Promise<void> {
     this.terminal = true;
+    this.opts.skills?.stop();
     try {
       this.ws?.close();
     } catch {
@@ -1448,6 +1454,7 @@ export class AppServerDriver extends EventEmitter {
             ? turn.status
             : "unknown";
         const condition = status === "failed" ? codexCondition(turn.error) : undefined;
+        if (condition) this.log(`turn ${turn.id} failed: ${JSON.stringify(turn.error)}`);
         if (!wasOwned) this.unmarkedEnd(turn.id, status);
         this.compactionTurns.delete(turn.id);
         // HOLD FIRST, decide later. While one of our `turn/start` requests is outstanding, an

@@ -51,6 +51,9 @@
  *
  * COTAL_HOME is sandboxed; kills only what it starts. Needs nats-server on PATH.
  * Run: pnpm smoke:user-auth-launch:live   (pnpm build first — the subprocesses run built dist)
+ * pnpm smoke:default-persona-launch:live runs the narrower launch matrix on this same stack, and
+ * pnpm smoke:team-boot-again-login:live starts a team again that a signed-in person booted before.
+ * pnpm smoke:manager-ended-early:live kills the Manager in the middle of a stop and starts the next one. It needs tmux, and with Herdr on PATH it checks that too.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
@@ -67,8 +70,11 @@ import { deviceAuthorization } from "better-auth/plugins/device-authorization";
 import { bearer } from "better-auth/plugins/bearer";
 import { toNodeHandler } from "better-auth/node";
 import { DEFAULT_AGENT } from "../../cli/src/lib/default-persona.js";
+import { checkDefaultPersonaLaunches, checkLocalDefaultPersona, checkTeamFilePermission, installLaunchWitness } from "./_default-persona-launch.js";
 import { pickFreePort } from "./_free-port.js";
 import { approveDevice } from "./_device-approval.js";
+import { checkTeamBootAgain } from "./_team-boot-again.js";
+import { checkManagerEndedEarly } from "./_manager-ended-early.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 
 const home = mkdtempSync(join(tmpdir(), "cotal-ua-home-"));
@@ -118,6 +124,7 @@ const SPACE = `ua-launch-${Math.floor(Math.random() * 1e6)}`;
 const CLIENT_ID = "cotal-cli";
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
 const CLAUDE = join(import.meta.dirname, "..", "..", "..", "extensions", "connector-claude-code");
+const personaOnly = process.argv.includes("--default-persona");
 
 /** Run the REAL binary (built dist through bin/cotal.ts) in the sandboxed workspace. ASYNC on
  *  purpose: a sync child would block this process's event loop — and the in-process IdP with it —
@@ -188,7 +195,85 @@ let other: { root: string; home: string; env: Record<string, string>; sandbox: S
 let second: { home: string; env: Record<string, string>; roots: { root: string; sandbox: SmokeSandboxAnchor }[]; bare?: string } | undefined;
 // E5's TLS host, its proxy and the participant that joined it, likewise.
 let caRig: { hostRoot: string; hostHome: string; hostEnv: Record<string, string>; sandbox: SmokeSandboxAnchor; joinRoot: string; joinHome: string; joinEnv: Record<string, string>; proxy: HttpsServer } | undefined;
+async function teamBootAgainScenario(): Promise<void> {
+  delete childEnv.COTAL_NAME;
+  delete childEnv.COTAL_ID;
+  childEnv.COTAL_NO_PROMPT = "1";
+  writeFileSync(join(root, ".mcp.json"), '{"mcpServers":{"cotal":{"command":"node"}}}\n');
+  childEnv.PATH = `${installLaunchWitness(home)}:${childEnv.PATH}`;
+  const ext = await cotal(["ext", "add", CLAUDE]);
+  if (ext.status !== 0) throw new Error(ext.out);
+  const another = await ba.api.signUpEmail({ body: { email: "another@example.test", password: "correct-horse-battery", name: "Another 43" }, returnHeaders: true });
+  const cookies = { first: cookie, second: another.headers.get("set-cookie")!.split(";")[0]! };
+  const signIn = async (person: "first" | "second") =>
+    (await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p) => approveDevice({ base, cookie: cookies[person], origin }, p.userCode) })).sub;
+  await checkTeamBootAgain({ cotal, check, home, root, space: SPACE, server: SERVER, idp: base, signIn, firstName: "human", reachable: () => isReachable(SERVER),
+    readScope: (actor, owner) => loadActorLedger(userAuthStateDir(root, SPACE)).find((row) => row.actor === actor && (owner === undefined || row.owner === owner))?.scope });
+  console.log(`TEAM BOOT AGAIN, SIGNED IN: ${pass} passed, ${fail} failed`);
+  process.exitCode = fail || pass !== 7 ? 1 : 0;
+}
+
+async function managerEndedEarlyScenario(): Promise<void> {
+  delete childEnv.COTAL_NAME;
+  delete childEnv.COTAL_ID;
+  writeFileSync(join(root, ".mcp.json"), '{"mcpServers":{"cotal":{"command":"node"}}}\n');
+  const bin = installLaunchWitness(home);
+  childEnv.PATH = `${bin}:${childEnv.PATH}`;
+  for (const from of [CLAUDE, ...["tmux", "herdr"].map((name) => join(import.meta.dirname, "..", "..", "..", "extensions", name))]) {
+    const ext = await cotal(["ext", "add", from]);
+    if (ext.status !== 0) throw new Error(ext.out);
+  }
+  const { sub } = await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: p => approve(p.userCode) });
+  const up = await cotal(["up", "--user-auth", "--idp", base, "--detach", "--server", SERVER, "--space", SPACE]);
+  if (up.status !== 0 && up.status !== 4) throw new Error(up.out);
+  const grant = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--allow-subscribe", "general", "--allow-publish", "general"]);
+  if (grant.status !== 0) throw new Error(grant.out);
+  const manager = await cotal(["manager", "start", "--space", SPACE]);
+  if (manager.status !== 0) throw new Error(manager.out);
+  const checks = await checkManagerEndedEarly({ cotal, check, home, root, space: SPACE, bin, managerPid: join(root, ".cotal", `manager.${spaceKey(SPACE)}.pid`) });
+  console.log(`MANAGER ENDED EARLY: ${pass} passed, ${fail} failed`);
+  process.exitCode = fail || pass !== checks ? 1 : 0;
+}
+
+async function defaultPersonaScenario(): Promise<void> {
+  delete childEnv.COTAL_NAME;
+  delete childEnv.COTAL_ID;
+  writeFileSync(join(root, ".mcp.json"), '{"mcpServers":{"cotal":{"command":"node"}}}\n');
+  childEnv.PATH = `${installLaunchWitness(home)}:${childEnv.PATH}`;
+  const ext = await cotal(["ext", "add", CLAUDE]);
+  if (ext.status !== 0) throw new Error(ext.out);
+  const { sub } = await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: p => approve(p.userCode) });
+  const up = await cotal(["up", "--user-auth", "--idp", base, "--detach", "--server", SERVER, "--space", SPACE]);
+  if (up.status !== 0 && up.status !== 4) throw new Error(up.out);
+  const grant = async (channels: string[]) => {
+    const result = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", ...channels]);
+    if (result.status !== 0) throw new Error(result.out);
+  };
+  await grant(["--allow-subscribe", "general", "--allow-publish", "general"]);
+  const manager = await cotal(["manager", "start", "--space", SPACE]);
+  if (manager.status !== 0) throw new Error(manager.out);
+  const rig = { cotal, check, home, root, space: SPACE,
+    grantScope: (scope: string) => grant(["--scope", scope, "--allow-subscribe", "general", "--allow-publish", "general"]),
+    readGrant: (actor: string) => loadActorLedger(userAuthStateDir(root, SPACE)).find(row => row.actor === actor) };
+  await checkDefaultPersonaLaunches({ ...rig, grantFull: () => grant([]) });
+  await checkTeamFilePermission({ ...rig, server: SERVER, idp: base });
+  await cotal(["down", "--yes"]);
+  for (const [mode, flags] of [["open", ["--open"]], ["fixed", []]] as const) {
+    const localRoot = mkdtempSync(join(tmpdir(), "cotal-default-local-"));
+    const localSandbox = recordSmokeSandbox({ root: localRoot, cotalHome: home, xdgConfigHome: configDir });
+    try {
+      await checkLocalDefaultPersona(args => cotal(args, { cwd: localRoot, sandbox: localSandbox }), check, home, `${SPACE}-${mode}`, SERVER, [...flags]);
+    } finally { rmSync(localRoot, { recursive: true, force: true }); }
+  }
+  console.log(`DEFAULT PERSONA LAUNCH: ${pass} passed, ${fail} failed`);
+  process.exitCode = fail || pass !== 27 ? 1 : 0;
+}
+
 try {
+  if (process.argv.includes("--ended-early")) await managerEndedEarlyScenario(); else
+  if (process.argv.includes("--team-again")) await teamBootAgainScenario();
+  else if (personaOnly) await defaultPersonaScenario();
+  else {
   // ---------- A. up --user-auth ----------
   console.log("A) cotal up --user-auth --idp <real IdP> --auth-timeout 3 --detach");
   const malformed = await cotal(["up", "--user-auth", "--idp", `${origin}/bad-key`, "--detach", "--no-manager", "--space", SPACE, "--server", SERVER]);
@@ -311,8 +396,8 @@ try {
   check("interactive lifecycle retirement refuses a UID other than the current actor row",
     retireWrongUid.status === 409 && wrongUidBody?.outcome === "not-executed", wrongUidBody);
   // The --full grant covers the persona that up actually wrote; an explicit scope still narrows it.
-  check("--full grant takes the full envelope, scope spawn, run, tags and role:default",
-    field(grant.out, "May read", ">") && field(grant.out, "May post", ">") && field(grant.out, "Capabilities", "spawn, run, tags, role:default"), grant.out);
+  check("--full grant takes the full envelope, scope spawn, run, tags, artifacts and role:default",
+    field(grant.out, "May read", ">") && field(grant.out, "May post", ">") && field(grant.out, "Capabilities", "spawn, run, tags, artifacts, role:default"), grant.out);
   const shippedDefault = loadLaunchPersonaFile(join(root, ".cotal", "agents", "default.md"));
   const defaultIdentity = newIdentity();
   const defaultLifecycle = mintLifecycleUid();
@@ -323,7 +408,7 @@ try {
       broker: { server: SERVER },
       owner: cliRow!.owner, actor: defaultIdentity.id, lifecycleUid: defaultLifecycle,
       scope: shippedDefault.capabilities ?? [], role: shippedDefault.role,
-      allowSubscribe: shippedDefault.allowSubscribe ?? [], allowPublish: shippedDefault.allowPublish ?? [],
+      allowSubscribe: shippedDefault.allowSubscribe ?? cliRow!.allowSubscribe, allowPublish: shippedDefault.allowPublish ?? cliRow!.allowPublish,
       parent: `${cliRow!.owner}.cli`, custody: { kind: "foreground" }, fresh: true,
     });
     defaultGranted = true;
@@ -366,9 +451,6 @@ try {
   await cotal(["actor", "revoke", "widenprobe", "--sub", sub]);
   mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
   writeFileSync(join(root, ".cotal", "agents", "probe.md"), "---\nname: probe\nsubscribe: [general]\nallowPublish: [general]\n---\nprobe persona.\n");
-  // Isolated XDG + skip-seed: this suite is not a first-run seeder. Foreground
-  // spawn still materializes the default `claude` connector, so install THIS
-  // WORKTREE's connector into the sandbox prefix, never the operator store.
   const extAdd = await cotal(["ext", "add", CLAUDE]);
   check("sandbox ext add of the worktree claude connector succeeds", extAdd.status === 0, extAdd.out);
   const nativeBin = join(home, "bin");
@@ -1198,6 +1280,7 @@ try {
 
   console.log(`\nUSER-AUTH LAUNCH SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
   if (fail) process.exitCode = 1;
+  }
 } catch (e) {
   fail++;
   console.error("  ✗ scenario threw:", e);

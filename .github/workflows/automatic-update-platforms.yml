@@ -711,6 +711,11 @@ jobs:
     needs: [select, release-pack, release-next]
     if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-pack.result == 'success' && needs.release-next.result == 'success' }}
     name: upgrade-${{ matrix.id }}
+    # Of each cell only one published release is in line for a Mac and one waits behind it; a newer release replaces the
+    # one behind. A started cell always finishes, and a cell of a pull request or of a manual run waits for nobody.
+    concurrency:
+      group: ${{ github.event_name == 'workflow_run' && format('upgrade-published-{0}', matrix.id) || format('upgrade-{0}-{1}', matrix.id, github.run_id) }}
+      cancel-in-progress: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.platform == 'win32' && startsWith(matrix.scenario, 'project-trust-migration') && 45 || matrix.scenario == 'aged-state' && 60 || 30 }}
     strategy:

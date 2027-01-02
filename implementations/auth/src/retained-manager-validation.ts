@@ -19,7 +19,7 @@ import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { findManagedActor } from "./ledger.js";
 import { readRevocationTombstone } from "./managed-revocations.js";
 import type { ObserveManagerGate } from "./managed-agent-enrollment.js";
-import { ManagerAuthorityDenied } from "./manager-authority-denial.js";
+import { ManagerAuthorityDenied, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 import { requireManagerAuthorityHolder, type ManagerAuthorityHolder } from "./platform-control.js";
 
 /** Host-authenticated, stateless proof for one activated manager registration. The account signing
@@ -53,10 +53,12 @@ export function assertManagerGatePrincipal(gate: Pick<EpGateState, "principal">,
     throw new ManagerAuthorityDenied("instance-owned-by-another", `${what} gate belongs to ${gate.principal}, not serve principal ${servePrincipal}`);
 }
 
-/** A retired manager gate is terminal: nothing is issued against it again. */
-export function assertManagerGateNotRetired(gate: Pick<EpGateState, "state">, instanceId: string, what: string): void {
-  if (gate.state === "retired")
-    throw new EpEnvelopeError("failed-precondition", `${what} found the manager gate for instance ${instanceId} retired; a retired instance is never issued again`);
+/** A retired manager gate is terminal: nothing is issued against it again. A `refusal` names the
+ *  caller's own next step beside the same sentence. */
+export function assertManagerGateNotRetired(gate: Pick<EpGateState, "state">, instanceId: string, what: string, refusal?: ManagerAuthorityDenialKind): void {
+  if (gate.state !== "retired") return;
+  const reason = `${what} found the manager gate for instance ${instanceId} retired; a retired instance is never issued again`;
+  throw refusal !== undefined ? new ManagerAuthorityDenied(refusal, reason) : new EpEnvelopeError("failed-precondition", reason);
 }
 
 /**
@@ -114,9 +116,11 @@ export function parseRemoteRetainedAgentValidationRequest(raw: unknown, opts: { 
   const o = raw as Record<string, unknown>;
   const allowed = new Set([
     "v", "kind", "space", "actor", "instanceId", "managerLifecycleUid", "requestId",
-    "registrationProof", "serveEpoch", "identities", "target", "actorToken", "sentinelCreds",
+    "registrationProof", "serveEpoch", "identities", "target", "actorToken", "sentinelCreds", "includeRootExpiresAt",
   ]);
   for (const key of Object.keys(o)) if (!allowed.has(key)) requestError(`carries unknown field ${JSON.stringify(key)} (the protocol is closed)`);
+  if (Object.hasOwn(o, "includeRootExpiresAt") && typeof o.includeRootExpiresAt !== "boolean")
+    requestError("includeRootExpiresAt must be a boolean");
   const envelope = parseRemoteManagerEnvelope(o, "manager-retained-agent-validation", "manager retained-agent validation");
   for (const key of ["actorToken", "sentinelCreds"] as const)
     if (typeof o[key] !== "string" || o[key].length === 0) requestError(`requires non-empty ${key}`);
@@ -146,6 +150,7 @@ export function parseRemoteRetainedAgentValidationRequest(raw: unknown, opts: { 
     target: parsedTarget,
     actorToken: o.actorToken as string,
     sentinelCreds: o.sentinelCreds as string,
+    ...(typeof o.includeRootExpiresAt === "boolean" ? { includeRootExpiresAt: o.includeRootExpiresAt } : {}),
   };
 }
 
@@ -264,3 +269,4 @@ export function retainedAgentRefusalAuditLine(refusal: RemoteRetainedAgentRefusa
 }
 
 export const LOCAL_RETAINED_EXPIRY_PATH = "/managed-lifecycle/retained-expiry";
+export const LOCAL_RETAINED_STATUS_PATH = "/managed-lifecycle/retained-status";

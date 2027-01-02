@@ -142,19 +142,25 @@ export function assertChatParentPinCurrent(
   pluginChannelsEnabled = false,
   pinnedRoot?: Pick<CredentialLedgerRow, "state">,
 ): void {
-  const deny = (why: string): never => {
-    throw new EpEnvelopeError("permission-denied", `the chat session's parent moved (${why}); this session has ended - open a new one`);
-  };
-  if (row === undefined) deny("the parent row is gone");
-  if (row!.lifecycleUid !== pin.lifecycleUid) deny("the parent row was re-granted");
-  if (head === undefined) deny("the parent head is absent");
-  if (head!.mapping.state !== "active") deny(`the parent head is ${head!.mapping.state}`);
-  if (head!.mapping.lifecycleUid !== pin.lifecycleUid) deny("the parent head names another incarnation");
-  if (head!.revision !== pin.headRevision) {
-    const restampOnly = pin.headDigest !== undefined && pin.rootCredentialId !== undefined && pinnedRoot?.state === "active" &&
-      head!.mapping.currentCredentialId !== undefined && chatParentHeadDigest(head!.mapping) === pin.headDigest;
-    if (!restampOnly) deny(`the parent head revision is ${head!.revision}, pinned ${pin.headRevision}`);
-  }
-  if (chatParentRowDigest(row!) !== pin.rowDigest) deny("the parent row's authority fields changed");
+  const problem = chatParentPinProblem(pin, row, head, pinnedRoot);
+  if (problem) throw new EpEnvelopeError("permission-denied", `the chat session's parent moved (${problem.message}); this session has ended - open a new one`);
   assertChatListsContained(row!, lists, pluginChannelsEnabled);
+}
+
+/** Distinguish a changed grant on the same verified parent from an unverified parent. */
+export function chatParentPinProblem(
+  pin: ChatParentPin, row: ActorRow | undefined, head: Awaited<ReturnType<typeof readChatParentHeadLeader>>,
+  pinnedRoot?: Pick<CredentialLedgerRow, "state">,
+): { message: string; sameParent: boolean } | undefined {
+  if (row === undefined) return { message: "the parent row is gone", sameParent: false };
+  if (row.lifecycleUid !== pin.lifecycleUid) return { message: "the parent row was re-granted", sameParent: false };
+  if (head === undefined) return { message: "the parent head is absent", sameParent: false };
+  if (head.mapping.state !== "active") return { message: `the parent head is ${head.mapping.state}`, sameParent: false };
+  if (head.mapping.lifecycleUid !== pin.lifecycleUid) return { message: "the parent head names another incarnation", sameParent: false };
+  if (head.revision !== pin.headRevision) {
+    const restampOnly = pin.headDigest !== undefined && pin.rootCredentialId !== undefined && pinnedRoot?.state === "active" &&
+      head.mapping.currentCredentialId !== undefined && chatParentHeadDigest(head.mapping) === pin.headDigest;
+    if (!restampOnly) return { message: `the parent head revision is ${head.revision}, pinned ${pin.headRevision}`, sameParent: false };
+  }
+  if (chatParentRowDigest(row) !== pin.rowDigest) return { message: "the parent row's authority fields changed", sameParent: true };
 }

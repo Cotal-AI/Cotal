@@ -12,7 +12,18 @@ The `codex` connector runs a host process that owns one mesh endpoint and drives
 
 `cotal setup` uses `codex` on PATH first. If it is absent, setup looks for the ChatGPT desktop app's Codex at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` on macOS or `/usr/lib/chatgpt/resources/codex` on Linux. Setup reports which executable it used. Install the Codex CLI or, on macOS and Linux, the ChatGPT desktop app if setup cannot find either.
 
-This search applies to the personal plugin. Managed Codex agents still require `codex` on PATH, and the Codex harness row in `cotal status` reports that requirement separately from the plugin's status.
+This search applies to the personal plugin. The next section says which Codex your agents run. The Codex harness row in `cotal status` is separate from the plugin's status.
+
+## The Codex inside the ChatGPT app [#chatgpt-app]
+
+An installed `codex` command always comes first. Without one, agents run the Codex inside the ChatGPT desktop app on macOS and Linux. That holds for agents that a Manager starts, such as the one in Cotal's background service, and for `cotal spawn` in your terminal. `cotal status` and `cotal up -f` count that Codex too.
+
+- The app must be installed for all users, at the place that setup looks at too. An app in a person's own `Applications` folder isn't used. Neither is the one on Windows, which doesn't let other programs run the Codex inside a packaged app.
+- With `COTAL_CODEX_BIN` set, the app's Codex isn't used. The Manager still looks for a `codex` command on your `PATH` before it starts an agent, so that variable doesn't replace an installed one.
+- An update of the app replaces its Codex, so the Manager looks it up again for each start. If it goes away in the moment a new agent's program starts, the error says so. Start the agent again.
+- The Manager takes a `codex` command that you install later, and then keeps it until it restarts. If you remove that command, the Manager refuses to start Codex agents until it restarts. It doesn't change to the app's Codex by itself.
+- The app's folder goes into no agent's `PATH`. The app updates its Codex itself, so Cotal refuses to update or remove it, also when a link on your `PATH` leads to it. If Cotal can't read the app's folder, it can't tell whose Codex a `codex` command is, and it changes nothing.
+- An agent needs your sign-in in Codex's own file, as with an installed Codex ([Connect Codex](connect-codex.mdx)). **Agent apps** in the Cotal desktop app says whether Codex is signed in, and signs you in with the app's Codex.
 
 ## Tool connection
 
@@ -26,15 +37,23 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   (DM, anycast, @mention) arriving during a connector-started turn is injected into that turn
   (`turn/steer`). During an externally started turn, the connector buffers the message and starts
   a delivery turn after the external turn ends. The external turn's completion cannot acknowledge
-  a connector batch it did not carry. In focus mode, an @mention's pull hint can still steer an
-  external turn; the message body stays on the inbox recall path. Ambient channel chatter waits
-  for the turn boundary so it can't derail work in flight.
+  a connector batch it did not carry. The agent can read the buffered messages during that turn: a
+  plain `cotal_inbox` returns them and clears the ones it returned, and a peek clears nothing. A
+  read that is cancelled, or still waits when that turn ends, clears nothing either. In
+  focus mode, an @mention's pull hint can still steer an external turn; the message body stays on
+  the inbox recall path. Ambient channel chatter waits for the turn boundary so it can't derail work
+  in flight.
 - **Native tools, one endpoint.** The host serves the shared `cotal_*` tools itself, on a
   bearer-authenticated loopback MCP endpoint (the token is passed by env name, so it never appears
   in the process table; see [Limits](#trust-boundaries) for what that token does and does not protect). The model calls them like any tool and they
   execute against the host's single mesh endpoint: no sidecar process, no second identity. The
   app-server is the MCP client, so the tools work the same on a turn a peer message started and
   on one **you** typed into the TUI.
+- **Cotal tools run beside a shell command.** Codex runs the calls of one model response together only
+  when each tool allows it. The connector and the personal plugin set `supports_parallel_tool_calls`
+  for the Cotal server, so a message sent in the same response as a long command goes out at once.
+  Calls of one response don't wait for each other either, so two messages whose order matters
+  belong in two steps.
 - **One managed conversation.** Only the thread the host drives can use its Cotal tools. Codex's
   native MCP request metadata identifies that thread, including turns typed in the attached TUI.
   Cotal tool calls from a second root thread are refused, rather than speaking with the managed
@@ -60,38 +79,56 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   presence publish). If the broker cannot be reached, startup fails within 15 seconds with the
   broker address and latest connection error. If the app-server restarted during startup, the
   host stops the replacement on the same failure. It does not open the TUI.
-- **At-least-once delivery.** A turn's surfaced messages are acked (by exact id) when the turn
+- **At-least-once delivery.** While a turn runs, the host keeps the messages it carries: the broker
+  does not deliver them again, no other holder of the role is handed a role request among them, and
+  the bounded inbox does not drop them. A role request that the current turn accepted does not
+  count toward a stalled inbox while that turn runs. Messages are acked (by exact id) when the turn
   completes, and also when the operator interrupts it (Escape in the attached TUI): that dismisses
   the batch rather than redelivering it. A failed turn retries with backoff for three turns total,
-  counting the first attempt and two retries for each buffered message. Broker redelivery of the
-  same nonempty message id does not reset that budget. At the limit, the host log and seat status
+  counting the first attempt and two retries for each buffered message. Codex keeps the words of a
+  failed turn in its thread, so a retry tells the agent to go on where it stopped. The host reads the
+  thread first and sends in full only a message the thread does not hold. The same holds after the
+  app-server died in a turn. While the thread cannot be read, nothing is sent and no role request is
+  taken. Broker redelivery of the same nonempty message id does not reset that budget. At the limit, the host log and seat status
   name the paused message ids and `cotal_inbox` as the way to read them. The messages stay
   unacknowledged, not discarded or reported as handled, and new messages can still start turns.
-  The pause lasts while those messages remain in this host's bounded inbox, across app-server
-  restarts but not a host-process restart. An empty message id has no cross-delivery identity and
+  The pause lasts until those messages are read, also when one left this host's bounded inbox and the
+  broker delivers it again. It lasts across app-server restarts but not a host-process restart. An empty message id has no cross-delivery identity and
   cannot share a retry budget across broker copies. An unknown terminal
   outcome (a missing or unrecognized status) leaves the batch un-acked with no retry of its own. If
   the app-server dies during a turn, the host keeps its mesh identity, credential and durable
-  consumer. It retries the unacknowledged batch on the resumed thread. More than three crashes in
+  consumer. It retries the unacknowledged batch on the resumed thread. A run turn that the dead turn
+  carried yields `blocked`, with "The turn failed." as the note. More than three crashes in
   two minutes stop the seat. A retirement (the host shutting itself down)
   interrupts any live turn too, but that batch stays un-acked and redelivery to it is not promised:
-  a later same-name spawn is a successor with its own delivery frontier. (The shared bounded-inbox
-  overflow rule applies: under extreme bursts an evicted in-flight id cannot redeliver.)
+  a later same-name spawn is a successor with its own delivery frontier.
 - **Isolated, never written.** Each agent gets a private `CODEX_HOME` (one hashed directory
   per space+name under `.cotal/codex/`, rooted at the manager's workspace): your `~/.codex`
   config.toml, hooks, and MCP servers never load into a managed agent, and Codex's per-project
   trust records never touch your real config. Your `auth.json` is symlinked in (re-linked each
-  launch), so ChatGPT-plan token refreshes never fork. Without an `auth.json` the launch fails
-  loud at thread start; `OPENAI_API_KEY` in the environment does not count, because Codex's
-  app-server does not read it. Keyring-stored credentials are not wired through the isolated
-  home; use the file store (a saved API key is one) for managed agents. That
-  symlink is why managed Codex agents are **POSIX-only** today: on Windows without Developer
-  Mode the link fails, and the launch fails loud rather than copying `auth.json` (a copy would
-  fork the token and break plan refreshes).
+  launch), so ChatGPT-plan token refreshes never fork. When `CODEX_HOME` leads to the agent's own
+  folder over a link, the sign-in in it stays. Without a sign-in the launch fails with that
+  reason once Codex reports it, unless the model provider needs no OpenAI sign-in.
+  `OPENAI_API_KEY` in the environment does not count, because Codex's app-server does not read it.
+  When Cotal can't tell whether `auth.json` is there, the launch stops and says so. Keyring-stored credentials are not wired through the isolated
+  home; use the file store (a saved API key is one) for managed agents.
   The app-server and TUI inherit non-secret seat attribution for `cotal stop --self`:
   `COTAL_SPACE`, `COTAL_MANAGER_INSTANCE`, `COTAL_NAME`, `COTAL_ID`, `COTAL_LIFECYCLE_UID`,
   `COTAL_ACCEPTED_TOKEN` and `COTAL_HOME`. Broker credentials and the launch-material pointer
   remain private to the connector host.
+- **The link on Windows.** Windows lets a program make that link when Developer Mode is on, or
+  when the program holds the right to create symbolic links, as an administrator's does. When there
+  is an `auth.json` to link, Cotal asks Windows about the first with `reg.exe` and, unless that
+  is a clear yes, about the second with `whoami.exe`. When both are a clear no, the agent is refused. A
+  start through the Manager is refused before the agent is created. A start in the terminal, a restart,
+  a wake and a resume are refused before Codex starts, and may have prepared other things by then.
+  The check is an early answer and no permission. The launch goes on when Windows gives no clear
+  answer, when `CODEX_HOME` is a relative path or an agent's own folder, and when the agent starts on
+  another computer. A link that then fails stops it with the reason. Cotal never copies `auth.json`
+  instead, because a copy would fork the token and break plan refreshes. `cotal setup` is not affected.
+  The Cotal app shows the same answer on the Codex row of **Agent apps** before you start an agent. When
+  both are a clear no, the row offers **Open Windows Settings**, which opens the page with Developer Mode
+  and changes nothing. When Windows gives no clear answer, the row says so and offers no setting.
 - **Autonomy defaults.** Spawned agents run `approval_policy=never` unless asked otherwise,
   `sandbox_mode=workspace-write`, and `sandbox_workspace_write={network_access=true}`.
   See [Sandbox autonomy](#sandbox-options) for what each one means and how to
@@ -124,20 +161,24 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
 - **Presence from events.** working/idle/waiting are derived from the app-server event stream;
   a user-input request's temporary waiting presence does not end the host turn. A completed
   native turn still yields `done` for its surfaced workflow turn after the host answers a
-  user-input request, even if no later command or MCP item runs. Explicit `blocked` and
+  user-input request, even if no later command or MCP item runs. A failed native turn yields
+  `blocked`, with the sentence of its condition as the note. Explicit `blocked` and
   `handoff` yields remain unchanged.
   Approval requests relay an `approval` condition. A failed turn maps its native
   `codexErrorInfo` into the closed condition vocabulary and preserves that value in
-  `condition.source`. Presence writes leave the host in the order the events arrived, so a
+  `condition.source`. `condition.message` is a fixed sentence for the code, with the HTTP status
+  when Codex reports one. Codex's own error text goes to the host log. Presence writes leave the host in the order the events arrived, so a
   turn that fails or asks for approval in the tick it started keeps its condition until the
   next turn starts. The model id is reported from the started thread.
 
   `contextWindowExceeded` maps to `context`; `sessionBudgetExceeded` to `budget`;
   `usageLimitExceeded` to `billing`; `rateLimitExceeded` to `rate_limit`;
-  `serverOverloaded` to `overloaded`; `internalServerError` and `httpConnectionFailed` to
-  `server`; `unauthorized` to `auth`; `badRequest`, `cyberPolicy`, and
-  `misalignmentPolicyViolation` to `request`; and rollback, sandbox, `other`, or an unrecognized
-  value to `failed`. An error marked `willRetry` maps to `retrying` while keeping its native source.
+  `serverOverloaded` to `overloaded`; `internalServerError` to `server`; `unauthorized` to `auth`;
+  `badRequest`, `cyberPolicy`, and `misalignmentPolicyViolation` to `request`; and rollback, sandbox,
+  `other`, or an unrecognized value to `failed`. Two things go before that kind. An error marked
+  `willRetry` is always `retrying`. For any other error, an HTTP status from 400 to 599 decides: 401 is
+  `auth`, 402 is `billing`, 429 is `rate_limit`, any other 4xx is `request`, and 5xx is `server`. The
+  native source stays.
 
 `--opt k=v` launch options render as codex `-c k=v` config overrides on the app-server child
 (top-level keys, scalar values; write TOML inline-table text yourself for nested values). The

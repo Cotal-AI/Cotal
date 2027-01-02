@@ -263,15 +263,13 @@ try {
       FAKE_JCODE_TURN_DELAY_MS: "10",
       // The measured busy-agent behaviour of jcode 0.81.5: a plain send against a busy agent is
       // ACCEPTED and queued (message_accepted, then run as its own turn), while the no-reply form is
-      // refused. The fallback depends on exactly that asymmetry, so the fixture must model it rather
+      // not taken. The fallback depends on exactly that asymmetry, so the fixture must model it rather
       // than answer every frame ok — which would make the fallback look viable even if it were not.
       FAKE_JCODE_BUSY_MODEL: "1",
-      // The measured v8 boot: the session is busy immediately after readiness, and the host learns
-      // it from session_status rather than from a turn it started. This is the live shape — a seat
-      // that is busy without a Cotal-owned run — and it makes the busy window independent of turn
-      // pacing, so readiness stays fast.
+      // The first turn stays open after its orientation call. This is the live shape, a seat that is
+      // busy without a Cotal-owned run, and it makes the busy window independent of turn pacing, so
+      // readiness stays fast.
       FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-      FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1",
       FAKE_JCODE_BUSY_HOLD_MS: String(busyHoldMs),
       // Lets the fixture end the busy window ON DEMAND rather than by clock (Cell B3). The whole
       // race depends on the idle edge landing INSIDE the fallback's acceptance await, which is a
@@ -303,10 +301,8 @@ try {
       COTAL_ALLOW_PUBLISH: "team",
       COTAL_JCODE_HOME: root,
       COTAL_JCODE_TUI: "0",
-      // Keeps the post-join notice a noReply append (#2001's pendingKickoff path is for launches
-      // with no spawn prompt). The busy window below must be a seat that is busy WITHOUT a
-      // Cotal-owned turn, which only holds if the host's next send after readiness is the append
-      // the fake refuses, not a driven turn it queues; see issue #2029.
+      // The kickoff waits while the first turn is open. So the busy window below is a seat that is busy
+      // WITHOUT a Cotal-owned turn; see issue #2029.
       COTAL_JCODE_PROMPT: "FX26-KICKOFF-AFTER-BUSY-WINDOW-2029",
       COTAL_JCODE_REQUEST_TIMEOUT_MS: String(softInterruptTimeoutMs),
       COTAL_CONTROL_SOCKET: join(controlDir, "control.sock"),
@@ -319,8 +315,8 @@ try {
   await waitFor("mesh presence", () => peerId);
   check("the Jcode recipient is live before the probe", Boolean(peerId));
 
-  // The seat is now BUSY without a Cotal-owned turn, which is the live shape: the host learns it
-  // from session_status. Everything below happens inside this window.
+  // The seat is now BUSY without a Cotal-owned turn, which is the live shape: its first turn is open.
+  // Everything below happens inside this window.
   await waitFor("the recipient session to be busy", () =>
     entries().find((entry) => entry.ev === "busy_after_readiness_status" && entry.status === "working") ? true : undefined,
   );

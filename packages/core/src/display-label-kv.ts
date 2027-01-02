@@ -33,7 +33,9 @@ function validateLabelInfo(space: string, name: string, config: StreamConfig, al
   validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels });
 }
 
-async function readDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{ config: StreamConfig; restore?: DisplayLabelRestore; lost: boolean } | undefined> {
+export async function readDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{
+  config: StreamConfig; created: string; lastSeq: number; restore?: DisplayLabelRestore; lost: boolean;
+} | undefined> {
   const name = displayLabelStream(space);
   // Only the INFO request that asks for deleted details carries the broker's loss record.
   const info = await jsm.streams.info(name, { deleted_details: true }).catch(error => {
@@ -41,15 +43,15 @@ async function readDisplayLabelStream(jsm: JetStreamManager, space: string): Pro
     return undefined;
   });
   if (!info) return undefined;
-  const lost = info.state.lost !== undefined;
-  const { config } = info;
+  const { config, created, state } = info;
+  const store = { config, created, lastSeq: state.last_seq, lost: state.lost !== undefined };
   validateLabelInfo(space, name, config, true);
   const cut = restoredDisplayLabelCut({ ...config });
-  if (cut === undefined) return { config, lost };
+  if (cut === undefined) return store;
   const restore: DisplayLabelRestore = config.description === DISPLAY_LABEL_RESTORE_EMPTY
     ? { restored: true, readOnly: true, history: "empty", cut: null }
     : { restored: true, readOnly: true, history: "snapshot", cut };
-  return { config, restore, lost };
+  return { ...store, restore };
 }
 
 export async function inspectDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{ config: StreamConfig; restore?: DisplayLabelRestore } | undefined> {
@@ -140,22 +142,22 @@ export async function inspectDisplayLabelPurge(store: Store, space: string, chan
   return before;
 }
 
-/** Record an empty generation even if a known channel has never carried labels. */
+/** Record an empty generation even if a known channel has never carried labels. With `existingOnly` a missing row stays missing. Answers whether a row was written. */
 export async function clearDisplayLabels(store: Store, space: string, channel: string, existingOnly: boolean,
-  principal?: Extract<DisplayLabelRecord["audit"], { operation: "purge" }>["principal"], beforeWrite?: () => Promise<void>): Promise<void> {
+  principal?: Extract<DisplayLabelRecord["audit"], { operation: "purge" }>["principal"], beforeWrite?: () => Promise<void>): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const before = await inspectDisplayLabelPurge(store, space, channel).catch(error => {
       if (error instanceof EpEnvelopeError) throw error;
       throw new EpEnvelopeError("failed-precondition", (error as Error).message, undefined, "not-executed");
     });
-    if (existingOnly && before.revision === 0) return;
+    if (existingOnly && before.revision === 0) return false;
     const version = before.version + 1;
     await beforeWrite?.();
     const outcome = await writeDisplayLabels(store, {
       kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, generation: version, labels: [],
       audit: { operation: "purge", ...(principal && { principal }) },
     }, before.revision);
-    if (outcome === "stored") return;
+    if (outcome === "stored") return true;
     if (outcome === "unknown") throw new EpEnvelopeError("unavailable", "Display label clearing could not be confirmed.", undefined, "unknown");
     if (outcome !== "conflict") throw new EpEnvelopeError("resource-exhausted", "The display label fence would exceed the broker limit.", undefined, "not-executed");
   }

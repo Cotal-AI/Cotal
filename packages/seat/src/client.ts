@@ -105,7 +105,7 @@ export class SeatClient {
   /** Which protocol this client holds the seat under, and its generation under protocol 2. A seat held
    *  under protocol 1 has no fence against a second controller, so it is not proven survivable. */
   custody(): { protocol: number; gen?: number } {
-    if (!this.helloInfo) throw new Error("seat client is not connected");
+    if (!this.helloInfo || this.closed || this.lost || this.sock?.destroyed !== false) throw new Error("seat client does not hold a live claim");
     return this.gen === undefined ? { protocol: 1 } : { protocol: 2, gen: this.gen };
   }
 

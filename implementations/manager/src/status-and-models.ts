@@ -1,6 +1,6 @@
 import { EpEnvelopeError, loadCotalConfig, rejectionText, resolveAuthProvider, spawnEnvAllow } from "@cotal-ai/core";
 import type { ConnectorModelCatalog, ControlReply, EpCaller } from "@cotal-ai/core";
-import { agentAuthState, agentLifecycleSecretFilePaths, ExtensionLoadError, isTrustedProject, managerMachineId, userAuthStateDir } from "@cotal-ai/workspace";
+import { agentAuthState, agentLifecycleSecretFilePaths, bootIdentity, ExtensionLoadError, isTrustedProject, managerMachineId, userAuthStateDir } from "@cotal-ai/workspace";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -10,12 +10,21 @@ import { observeSeat } from "./runtime/seat-observation.js";
 import { HostedPtyRuntime } from "./runtime/hosted-pty.js";
 import type { ManagerStatus, ManagerStopImpact } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
+import type { EndedAccess } from "./ended-access.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 // Capture the loaded package version before an installation can replace its files.
 export const MANAGER_VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+
+/** The version that is installed now where this Manager was loaded from, when it is another one. */
+export function replacedByVersion(): string | undefined {
+  try {
+    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: unknown };
+    return typeof version === "string" && version !== MANAGER_VERSION ? version : undefined;
+  } catch { return undefined; }
+}
 
 let machineRead: { machine?: string } | undefined;
 
@@ -38,6 +47,7 @@ export function hostMachine(): string | undefined {
 const NO_OWNER_MATCHES = "-no-owner-";
 
 import type { AsleepPsRow } from "./sleep-relaunch.js";
+import type { RecoveryResult } from "./restart-recovery.js";
 
 /** A catalog probe that ran out of the read's budget. */
 class ProbeBudgetSpent extends Error {}
@@ -49,8 +59,10 @@ const bootRefusal = (): EpEnvelopeError =>
 /** What {@link StatusAndModels} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface StatusAndModelsDeps {
+  accessReason: (...args: Parameters<EndedAccess["reason"]>) => ReturnType<EndedAccess["reason"]>;
   agents: () => Manager["agents"];
   asleepRows: (ownerFilter?: string) => AsleepPsRow[];
+  recoveryFor: (uid: string) => RecoveryResult | { state: "waiting" } | undefined;
   ep: () => Manager["ep"];
   leaseStopping: () => Manager["leaseStopping"];
   maintenanceState: () => Manager["maintenanceState"];
@@ -75,8 +87,10 @@ export interface StatusAndModelsDeps {
  *  field the Manager assigns later is current and a member a test replaces on the instance is the one that runs. */
 export function statusAndModelsDeps(m: Manager): StatusAndModelsDeps {
   return {
+    accessReason: (...args) => m["endedAccess"].reason(...args),
     agents: () => m["agents"],
     asleepRows: (ownerFilter) => m["sleepComponent"].listRows(ownerFilter),
+    recoveryFor: uid => m["sleepComponent"]["recoveryResults"].get(uid),
     ep: () => m["ep"],
     leaseStopping: () => m["leaseStopping"],
     maintenanceState: () => m["maintenanceState"],
@@ -174,13 +188,13 @@ export class StatusAndModels {
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
-    // An application whose programs are not on PATH has no catalog to list. Across all applications it
-    // reads as unavailable; a read of that one application keeps the refusal.
+    // An application whose programs are not on PATH, or whose agents can't run on this system, has no catalog
+    // to list. Across all applications it reads as unavailable; a read of that one application keeps the refusal.
     const one = async (connector: ExecutionConnector, all = false): Promise<ConnectorModelCatalog | { readError: string }> => {
       await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
-      if ("refusal" in harness && all && harness.notInstalled) return { agent: connector.name, supported: false, models: [], unavailable: harness.refusal };
+      if ("refusal" in harness && all && (harness.notInstalled || this.parts.connectorInventory.isUnmanaged(connector.name))) return { agent: connector.name, supported: false, models: [], unavailable: harness.refusal };
       if ("refusal" in harness) return { agent: connector.name, supported: true, models: [], error: harness.refusal };
       try {
         const catalog = await this.parts.harnessResolution.readCatalog(connector, harness.binaries, envAllow, refresh, held, harness.path);
@@ -261,10 +275,12 @@ export class StatusAndModels {
   hostedSeatCount(): number { return this.agents.size; }
 
   /** Public local-seat facts for the owning machine daemon. No mesh or secret reads. */
-  hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited"; terminal?: false }[] {
+  hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited"; terminal?: false; terminalReason?: "claude-first-run"; networkStop?: true }[] {
     return [...this.agents.values()].map(a => ({
       name: a.name, id: a.id, lifecycleUid: a.lifecycleUid, application: a.agent, ...(a.launch.model ? { model: a.launch.model } : {}),
       cwd: a.launch.cwd, startedAt: new Date(a.startedAt).toISOString(), state: a.handle.status(), ...(a.handle.headless ? { terminal: false as const } : {}),
+      ...(a.handedOff || a.delegated ? { networkStop: true as const } : {}),
+      ...(a.launch.seatMode === "first-run-structured" ? { terminalReason: "claude-first-run" as const } : {}),
     }));
   }
 
@@ -350,7 +366,7 @@ export class StatusAndModels {
    *
    *  `ownerFilter`: restrict to agents whose spawn-time stored `userOwner` equals it (the ps/status
    *  owner-domain bound); undefined = unbounded. {@link NO_OWNER_MATCHES} matches nothing. */
-  list(ownerFilter?: string) {
+  list(ownerFilter?: string, includeRecovery = false) {
     const records = this.ep.getRoster();
     const roster = new Map(records.map((p) => [p.card.name, p]));
     const observedAt = Date.now();
@@ -466,9 +482,21 @@ export class StatusAndModels {
         // #1500: the session a `--resume` seat forked, with its title and transcript hash once the
         // seat has recorded them.
         ...(a.launch.forkSource ? { resume: this.forkProvenance(a) ?? { source: a.launch.forkSource } } : {}),
-        ...(health && health.state !== "ok" ? { authHealth: health.state, authReason: health.reason } : {}),
+        ...(health && health.state !== "ok" ? { authHealth: health.state, authReason: this.deps.accessReason(a, health.reason) } : {}),
       };
     });
-    return [...liveRows, ...this.deps.asleepRows(ownerFilter)];
+    type Detail = { boot: string } & (RecoveryResult | { state: "waiting" });
+    const rows: ((typeof liveRows[number] | AsleepPsRow) & { recovery?: Detail })[] =
+      [...liveRows, ...this.deps.asleepRows(ownerFilter)];
+    const identity = includeRecovery && bootIdentity();
+    if (!identity) return rows;
+    // Only decorate visible lifecycles. Never expose the host's raw boot identifier.
+    const boot = createHash("sha256").update(JSON.stringify([this.config.space, this.managerInstanceId, identity])).digest("hex");
+    return rows.map(row => {
+      const result = this.deps.recoveryFor(row.lifecycleUid);
+      if (!result) return row;
+      const recovery: Detail = result.state === "not-started" ? { boot, state: result.state, reason: result.reason } : { boot, state: result.state };
+      return { ...row, recovery };
+    });
   }
 }

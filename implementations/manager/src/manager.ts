@@ -1,15 +1,16 @@
 import { UserProvision, userProvisionDeps, type ProvisionUserAgentOpts, type ProvisionedUserAgent, type UserAgentRefusal } from "./user-provision.js";
 import { TurnRelay, goalKey, TURN_ANSWER_RETENTION_MS, type PendingTurn, type OnceRetire, type OnceStopper, type TurnAcceptance } from "./turn-relay.js";
+import { authorizeManagedRelay } from "./managed-run-participant.js";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { CotalEndpoint, accountFromCreds, DEFAULT_SERVER, DEV_OWNER, injectedSecretStoreIdentity, type DeprovisionResourceAccounting, type IssuedBinding, type IssuedStore, mintLifecycleUid, parsePrincipalKey, principalKey, probeConnect, resolveAuthProvider } from "@cotal-ai/core";
+import { CotalEndpoint, accountFromCreds, DEFAULT_SERVER, DEV_OWNER, injectedSecretStoreIdentity, type DeprovisionResourceAccounting, type IssuedStore, mintLifecycleUid, parsePrincipalKey, principalKey, probeConnect, resolveAuthProvider } from "@cotal-ai/core";
 import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, spaceKey, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
-import type { PersonaEndpoint, RunAdmission, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
+import type { RunAdmission, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import { createRuntime, isCustodialRuntime, materializeSeatRuntime, requireRuntimeAdopt, type AgentHandle, type ExecutionRuntime, type Runtime, type RuntimeMode } from "./runtime/index.js";
 import { Retirement, retirementDeps, type TeardownTarget } from "./retirement.js";
-import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
-export type { ManagedAgent, SpawnAcceptance, SpawnHooks, StartAgentOpts } from "./seat-types.js";
+import type { ForkProvenance, ManagedAgent, ManagerResumeAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
+export type { ForkProvenance, ManagedAgent, ManagerResumeAgent, ManagerResumeIdentity, SpawnAcceptance, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { ServePlane, servePlaneDeps } from "./serve-plane.js";
 import { NamesCapacity, namesCapacityDeps, type Occupancy } from "./names-capacity.js";
 import { AttachEndpoint } from "./attach-endpoint.js";
@@ -20,6 +21,8 @@ import { LeaseKeeper, leaseKeeperDeps } from "./lease-keeper.js";
 export { ManagerInstanceLeaseHeld } from "./lease-keeper.js";
 import { SessionRecovery, sessionRecoveryDeps } from "./session-recovery.js";
 import { SeatCustody, seatCustodyDeps, watchConnectorHolder } from "./seat-custody.js";
+import { EndingNote, hostShutdownObserved } from "@cotal-ai/seat";
+import { seatEndingOf, stopSeatRun } from "./seat-ending.js";
 import { GoalWriter, goalWriterDeps } from "./goal-writer.js";
 import { SeatStop, seatStopDeps } from "./seat-stop.js";
 import { CommandDispatch, commandDispatchDeps, participantKey } from "./command-dispatch.js";
@@ -27,6 +30,7 @@ import { SpawnGoal, spawnGoalDeps } from "./spawn-goal.js";
 import { PersonaCatalog, personaCatalogDeps } from "./persona-catalog.js";
 import { TerminalInput, terminalInputDeps } from "./terminal-input.js";
 import { StatusAndModels, statusAndModelsDeps, MANAGER_VERSION } from "./status-and-models.js";
+import { EndedAccess, endedAccessDeps } from "./ended-access.js";
 import { ReadinessWait, readinessWaitDeps } from "./readiness-wait.js";
 import { BrokerTransport, brokerTransportDeps } from "./broker-transport.js";
 import { StartDoors, startDoorsDeps } from "./start-doors.js";
@@ -39,11 +43,12 @@ import { PreservedResume, preservedResumeDeps } from "./preserved-resume.js";
 export { PASTE_END, PASTE_START, RUNTIME_NO_TERMINAL_DETAIL } from "./terminal-input.js";
 import { CredentialRenewal, credentialRenewalDeps, REMOTE_STANDING_STOP_WAIT_MS } from "./credential-renewal.js";
 import { SeatLaunch, seatLaunchDeps, type SpawnRun, type StaticSpawnBound } from "./seat-launch.js";
-import { ManagerSleep, type SleepCaller } from "./sleep.js";
+import { ManagerSleep, type FailedReplacement, type SleepCaller } from "./sleep.js";
 import { ManagerBoot, bootDeps } from "./boot.js";
 import { withTimeout } from "./manager-timeout.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { authorizeNamedControl } from "./authorize.js";
+import { assertRunAmendGrant, requiresAddressedRunAnswer } from "./current-grant.js";
 import { RunHosting } from "./run-hosting.js";
 import { IdleExit, type IdleExitOptions } from "./idle-exit.js";
 import { rejectionText, attemptCleanup, type CleanupFailure } from "@cotal-ai/core";
@@ -116,6 +121,7 @@ export interface ManagerOptions {
   /** Trusted embedding hook after native identity selection, before endpoint construction.
    *  It receives no key, credential or readiness claim. A rejection aborts this start. */
   onServiceIdentity?: (identity: ManagerServiceIdentity) => void | Promise<void>;
+  liveManagerAuthority?: import("./live-ingress-authority.js").LiveManagerAuthority;
   /** The selected registration requires every launched connector session to publish events. */
   eventsRequired?: boolean;
   /** Trusted registration policy withholds tool payloads for every seat. */
@@ -152,6 +158,7 @@ export interface ManagerOptions {
   machineSetupCommand?: string;
   /** Only the machine service can answer for the applications on this computer. */
   readAgentApps?: (space: string, instanceId: string) => Promise<unknown>;
+  manageAgentApp?: import("./manager-agent-apps.js").ManageAgentApp;
   /** Optional, same-user application PATH reader supplied by the hosted composition root. */
   readApplicationPath?: () => Promise<ApplicationPathRead>;
   /** The {@link SecretStore} for EVERY secret this manager touches — the daemon-cred renewal write side
@@ -177,7 +184,7 @@ export interface ManagerOptions {
    *  {@link ManagerSessionPlaneDeps.maxSessions} carries the per-caller-scoping residual. */
   maxSessions?: number;
   /** Total managed, reserved and cooling slots. Defaults to 50. */
-  maxAgents?: number; maxAgentsWarning?: string; maxAgentsReady?: () => boolean;
+  maxAgents?: number; maxAgentsWarning?: string; maxAgentsReady?: () => boolean; waitingStarts?: ManagerConfig["waitingStarts"];
   /** Live seats for one owner, independent of the host ceiling. Defaults to unlimited. */
   seatCap?: SeatCap;
   /** Stop once the manager has been idle for `afterMs`: it holds no seat, no spawn or control call
@@ -187,8 +194,11 @@ export interface ManagerOptions {
   /** Remote manager-service prepare material. The participant owns every private seed; the host
    * returned only scoped JWTs. When present, local signer/static trust is forbidden and the
    * manager follows the remote authority path. */
-  remoteAuthority?: import("./session-signer.js").RemoteSessionSigner & {
+  remoteAuthority?: import("./session-signer.js").RemoteSessionSigner & import("./other-person.js").RegisteredAccount & {
     owner: string;
+    /** The actor of the sign-in this Manager's requests name. The service stores that sign-in as the starter of an agent
+     *  that nobody else asked for (SPEC 13.6). Absent: this Manager can't name it. */
+    signInActor?: string;
     actors: import("@cotal-ai/core").RemoteManagerActors;
     instanceId: string;
     lifecycleUid: string;
@@ -262,16 +272,10 @@ export interface ManagerOptions {
        *  makes the caller it saw publish that subject the helper's parent, or the run's starter for
        *  a run's spawn (SPEC 13.6). */
       spawn?: { served: string; runId?: string };
-    }) => Promise<{
-      owner: string;
-      actor: string;
-      lifecycleUid: string;
-      sentinelCreds: string;
-      subscribe: string[];
-      allowSubscribe: string[];
-      allowPublish: string[];
-      agentBearerExchangeUrl: string;
-    }>;
+    }) => Promise<Omit<import("@cotal-ai/core").RemoteManagedAgentEnrollmentResult["material"], "rootExpiresAt">>;
+    /** One fresh bearer for a name this Manager holds itself, from the exchange its enrollment named. The token never
+     * reaches the disk. Absent: this Manager takes part in no session transfer (SPEC 13.22). */
+    exchangeAgentToken?: (args: { exchangeUrl: string; owner: string; actor: string; actorToken: string }) => Promise<string>;
     /** Host-owned continuity check for a retained managed actor. A signerless participant cannot
      * validate the actor token or sentinel from public material alone, and must never receive the
      * provider's issuer/callout private records. Hosted compositions keep those records host-side
@@ -282,12 +286,15 @@ export interface ManagerOptions {
       lifecycleUid: string;
       actorToken: string;
       sentinelCreds: string;
+      includeRootExpiresAt?: boolean;
     }) => Promise<import("@cotal-ai/core").RetainedAgentAuthority>;
     /** Host-owned boot enumeration. It returns parsed, owner-scoped manager goal-index entries and
      * never hands the participant records-stream consumer authority. */
     scanGoalIndex: () => Promise<import("@cotal-ai/core").GoalIndexEntry[]>;
     /** Fresh host-owned serve-time admin decision for a broker-authenticated caller tuple. */
     authorizeAdmin: (caller: { owner: string; actor: string; lifecycleUid: string }) => Promise<boolean>;
+    readCurrentGrant?: import("./current-grant.js").ManagerGrantReader; // Bound once by matching v1 capability-authorization activation.
+    authorizeSkills?: (subject: string) => Promise<boolean>;
     /** Fresh host-owned participation decision for one exact personal caller lifecycle. The host
      * verifies the current foreground grant and `run` scope. The manager still proves live exact
      * presence before it issues its finite local lease. */
@@ -314,6 +321,11 @@ export interface ManagerStopOptions {
   withAgents?: boolean;
   /** Quit on this computer without retiring broker-side authority. */
   local?: boolean;
+  /** This computer withdraws from the space, so no next manager here adopts a released seat. Every running agent is stopped and
+   *  deprovisioned, as it is where a seat cannot outlive the manager. A sleeping agent stays as it is. */
+  withdrawn?: boolean;
+  /** An observed process exit request without a person's or a command's stop intent. */
+  unasked?: "signal" | "idle" | "lost-service";
 }
 
 /** Public identity selected by this manager before constructing its endpoint. Not a grant. */
@@ -363,98 +375,14 @@ export type FreeSlotCause =
   | "supervise-record-failed"
   | "inline-snapshot-changed";
 
-export type ManagerResumeIdentity =
-  // lifecycleUid is the agent's ORIGINAL incarnation uid (its durables are keyed by it): the resume
-  // must recover it, not mint a fresh one, or a later teardown would orphan the real durables. It is
-  // recorded here (from the live ManagedAgent) so recovery is uniform across all three modes.
-  | { mode: "open"; id: string; lifecycleUid: string }
-  | { mode: "static"; id: string; lifecycleUid: string; credential: { kind: "file"; path: string; sha256: string }; issued?: IssuedBinding }
-  | {
-      mode: "user";
-      owner: string;
-      actor: string;
-      lifecycleUid: string;
-      actorToken: { kind: "file"; path: string; sha256: string };
-      sentinelCredential: { kind: "file"; path: string; sha256: string };
-      health: { kind: "file"; path: string };
-    };
-
-/** A resumed seat's fork provenance: the session it forked, that session's title when it has one,
- *  and the SHA-256 the connector took over the source transcript it read. */
-export interface ForkProvenance {
-  source: string;
-  title?: string;
-  transcriptSha256: string;
-  /** A carried resume (#1499): the host the transcript came from, and when its bytes were staged. */
-  host?: string;
-  transferredAt?: string;
-}
-
-export interface ManagerResumeAgent {
-  space: string;
-  name: string;
-  /** The display name `set-name` last gave the seat; a relaunch restores it. Absent: `name`. */
-  displayName?: string;
-  role?: string;
-  identity: ManagerResumeIdentity;
-  launch: {
-    connector: string; staticManagerInstanceRoutes?: true;
-    runtime: string;
-    cwd: string;
-    source:
-      | { kind: "persona"; ref: string; configPath: string; configSha256: string }
-      // An inline persona's seat: `ref` is the requested name and `configPath` its lifecycle's snapshot.
-      | { kind: "inline"; ref: string; configPath: string; configSha256: string }
-      | { kind: "manifest"; runId?: string; requested: string; hash: string; configPath: string; configSha256: string; manifestSha256?: string };
-    model?: string;
-    variant?: string;
-    modes?: LaunchModes;
-    /** Kickoff prompt from the persona/manifest launch form; a stale-restart re-submits it. */
-    prompt?: string;
-    subscribe?: string[];
-    allowSubscribe: string[];
-    allowPublish?: string[];
-    capabilities?: string[];
-    endpoints?: PersonaEndpoint[];
-    events: boolean;
-    eventPayloads?: boolean;
-    askPermissions?: true;
-    reasoningEvents?: true;
-    fixedOptions?: FixedOptions;
-    shareTools?: readonly string[];
-    /** Original connector fork source, not a captured id for the currently running host session. */
-    forkSource?: string;
-    /** Where the fork came from, as the seat recorded it once it forked (#1500). */
-    resumed?: ForkProvenance;
-    /** Exact current host session reported by a continuation-capable connector. */
-    sessionId?: string;
-    /** The connector's session pointer file on THIS host, when it declares one. Non-secret like
-     *  every other reference this document carries: a path, never the session bytes. A preservation
-     *  cut captures it so the destination can reopen the same session; without it the checkpoint
-     *  carries no pointer and the continuity class is capped below what the connector declares. */
-    sessionStatePath?: string;
-    /** Values are deliberately not persisted: connector launch options are opaque and may be secrets. */
-    unresolvedLaunchOptionKeys?: string[];
-  };
-  /** Host-local files that must survive the maintenance cut, including `.cotal/run` artifacts. */
-  dependencies: string[];
-  spawner: string;
-  /** User-auth ledger delegation parent; distinct from manager process-ownership spawner. */
-  authorityParent?: string;
-  startedAt: string;
-  /** The CHAT stream frontier at the preservation cut (issue #545): the resumed launch carries it
-   *  as the seat's backfill floor so its boot backfill reads only what came after this incarnation
-   *  had already consumed, instead of replaying the whole retained window. Absent when the manager
-   *  held no local space authority to read the frontier at the cut (a remote-authority manager). */
-  backfillFloor?: number;
-}
-
 /** A crash restart of a supervised seat (#4094): its policy, the deaths counted against it including
  *  this one, and the roster timestamp a new heartbeat must pass to count as its readiness. */
 export interface SupervisedRestart {
   policy: { restarts: number; windowMs: number };
   crashes: number[];
   joinedAfter: number;
+  /** What this restart may have started. If it fails, a later start must prove that this ended too. */
+  attempt?: FailedReplacement;
 }
 
 export interface ManagerResumeInventory {
@@ -616,16 +544,20 @@ export class Manager {
       managerInstanceId: () => this.managerInstanceId,
       execution: this.execution,
       executionRefusal: this.executionRefusal(),
-      goalReconcileDone: () => this.goalWriterComponent.goalReconcileDone,
+      goalReconcileDone: () => this.goalWriterComponent.goalReconcileDone, stopping: () => this.leaseStopping,
       readinessTimeoutMs: () => this.config.readinessTimeoutMs,
       adoptsSeats: () => this.auth !== undefined && !this.userMode,
       onceSeatReconciling: (uid) => this.staticLifecycle.pendingLifecycle(uid),
+      lastStoppedAt: (seat) => this.sleepComponent.lastStoppedAt(seat),
+      sleepRefusal: (seat) => this.sleepComponent.turnRefusal(seat),
+      takingOver: (seat) => this.preservationComponent.takingOver(seat.name, seat.uid),
       assertGoalWriterEpochCurrent: (epoch) => this.assertGoalWriterEpochCurrent(epoch),
       emitGoalProgress: (ref, epoch, event) => this.emitGoalProgress(ref, epoch, event),
       noticeSeatTurns: (seat) => this.noticeSeatTurns(seat),
       turnExecutorEpoch: (name, owner, actor, uid) => this.turnExecutorEpoch(name, owner, actor, uid),
       endOnceSeat: (pending, reason) => this.endOnceSeat(pending, reason),
       findManagedByTarget: (target) => this.findManagedByTarget(target),
+      authorizeManagedRelay: (runId, caller, seat) => authorizeManagedRelay(this, runId, caller, seat),
       stopOnceSeat: (agent, reason) => this.stopOnceSeat(agent, reason),
       watchOnceExit: (agent) => this.watchOnceExit(agent),
       retireOnceSeat: (seat) => this.retireOnceSeat(seat),
@@ -643,7 +575,7 @@ export class Manager {
   /** The one stop this manager runs, with the agent policy it was asked for. A stop takes seats out
    *  of `agents` before they have exited, so a second teardown would find none and report success
    *  while the first still waits on a live seat. */
-  private stopTask?: { withAgents: boolean; local: boolean; done: Promise<void> };
+  private stopTask?: { withAgents: boolean; local: boolean; withdrawn: boolean; unasked?: ManagerStopOptions["unasked"]; done: Promise<void> };
   /** Retirements holding one of the {@link RETIREMENT_CONCURRENCY} slots. */
   private retirementsRunning = 0;
   /** Retirements waiting for a slot, oldest first. */
@@ -670,27 +602,21 @@ export class Manager {
   private readonly servePlane = new ServePlane(this.config, servePlaneDeps(this), this.parts, this.startState);
 
   protected resolveServeTarget(t: { owner: string; actor: string }): { lifecycleUid: string; mappingRevision: number } | undefined {
-          if (this.config.remoteAuthority) {
-            const key = principalKey(t.owner, t.actor).key;
-            for (const a of this.agents.values()) if (a.id === key) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
-            const asleep = this.sleepComponent.findAsleepByActor(t);
-            if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
-            const participant = [...this.participants.values()].find((p) =>
-              p.owner === t.owner && p.actor === t.actor && this.currentParticipant(p.owner, p.actor, p.uid) === p);
-            return participant ? { lifecycleUid: participant.uid, mappingRevision: 0 } : undefined;
-          }
-          if (t.owner === DEV_OWNER) {
-            for (const a of this.agents.values()) if (!a.userOwner && a.id === t.actor) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
-            const asleep = this.sleepComponent.findAsleepByActor(t);
-            if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
-            return undefined;
-          }
-          const key = principalKey(t.owner, t.actor).key;
-          for (const a of this.agents.values()) if (a.userOwner && a.id === key) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
-          const asleep = this.sleepComponent.findAsleepByActor(t);
-          if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
-          return undefined;
-
+    const remote = this.config.remoteAuthority;
+    const local = !remote && t.owner === DEV_OWNER;
+    const id = local ? t.actor : principalKey(t.owner, t.actor).key;
+    for (const a of this.agents.values()) {
+      if (a.id === id && (remote || local === !a.userOwner)) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
+    }
+    const asleep = this.sleepComponent.findAsleepByActor(t);
+    if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
+    if (remote) {
+      const participant = [...this.participants.values()].find((p) =>
+        p.owner === t.owner && p.actor === t.actor && this.currentParticipant(p.owner, p.actor, p.uid) === p);
+      if (participant) return { lifecycleUid: participant.uid, mappingRevision: 0 };
+    }
+    const failed = this.seatStopComponent.failedExplicitStop(t.owner, t.actor);
+    return failed && { lifecycleUid: failed.lifecycleUid, mappingRevision: 0 };
   }
   protected readonly retirement = new Retirement(this.config, retirementDeps(this), this.startState);
   private readonly lease = new LeaseKeeper(this.config, leaseKeeperDeps(this), this.startState);
@@ -708,7 +634,7 @@ export class Manager {
   private readonly idleExit: IdleExit | undefined;
   private lifecycleDrainWaiters: Array<() => void> = [];
   protected preservationGeneration = 0;
-  protected preservationAttemptId?: string;
+  preservationAttemptId?: string;
   protected unverifiedStops: Array<{ name: string; id: string; handle: AgentHandle; authoritative?: boolean; error?: string }> = [];
   protected preservationInventory?: ManagerResumeInventory;
   protected resumeRequired = false;
@@ -772,6 +698,9 @@ export class Manager {
   /** Status, seat list and model catalog reads. Every dependency reads through at its use. */
   private readonly statusAndModelsComponent = new StatusAndModels(this.config, statusAndModelsDeps(this), this.parts, this.startState);
 
+  /** Whether the access of an agent off the mesh was taken away, for its row. Every dependency reads through at its use. */
+  private readonly endedAccess = new EndedAccess(this.config, endedAccessDeps(this));
+
   /** The launch readiness race and exit watch. Every dependency reads through at its use. */
   private readonly readinessWaitComponent = new ReadinessWait(this.config, readinessWaitDeps(this));
 
@@ -832,12 +761,12 @@ export class Manager {
     config.servers = opts.servers;
     config.name = opts.name ?? "manager";
     config.workspaceRoot = opts.workspaceRoot ?? findCotalRoot();
-    config.onServiceIdentity = opts.onServiceIdentity;
+    config.onServiceIdentity = opts.onServiceIdentity; config.liveManagerAuthority = opts.liveManagerAuthority;
     config.eventsRequired = opts.eventsRequired === true;
     config.eventPayloadsWithheld = opts.eventPayloadsWithheld === true;
     config.maxSessions = opts.maxSessions;
     config.seatCap = opts.seatCap ?? DEFAULT_SEAT_CAP;
-    config.maxAgents = normalizeManagerMaxAgents(opts.maxAgents); config.maxAgentsWarning = opts.maxAgentsWarning; config.maxAgentsReady = opts.maxAgentsReady;
+    config.maxAgents = normalizeManagerMaxAgents(opts.maxAgents); config.maxAgentsWarning = opts.maxAgentsWarning; config.maxAgentsReady = opts.maxAgentsReady; config.waitingStarts = opts.waitingStarts;
     this.idleExit = opts.idleExit && new IdleExit(opts.idleExit, () => this.agents.size === 0 && !this.sleepComponent.hasAny() && Object.values(this.pendingWork()).every((n) => n === 0) &&
       this.maintenanceState === "active" && !this.resumeRequired && !this.leaseStopping && !this.runHosting?.liveRunId, () => this.stop());
     config.remoteAuthority = opts.remoteAuthority;
@@ -853,6 +782,7 @@ export class Manager {
     config.expectedConnectorGeneration = MANAGER_VERSION;
     config.machineSetupCommand = opts.machineSetupCommand;
     config.readAgentApps = opts.readAgentApps;
+    config.manageAgentApp = opts.manageAgentApp;
     config.pooled = opts.pooled === true;
     config.execution = opts.execution === "none" ? "none" : "runtime";
     if (!this.config.remoteAuthority) {
@@ -905,7 +835,8 @@ export class Manager {
       opts.attachHost ?? "127.0.0.1",
     );
     this.connectorInventory = new ConnectorInventory(
-      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath },
+      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath,
+        stopping: this.config.shutdownReadiness.signal, startsElsewhere: () => this.execution === "runtime" && this.requiredRuntime.spawnDelegated !== undefined },
       this.parts,
       (resumeOperation) => this.beginLifecycle(resumeOperation),
     );
@@ -965,7 +896,7 @@ export class Manager {
    *  for every later seat of that kind. The manager's own runtime is never replaced. An unknown or
    *  unreachable runtime throws, and pooled control refuses a custodial one by the same rule the
    *  constructor applied to the manager's own. */
-  protected runtimeFor(kind: string | undefined): ExecutionRuntime {
+  protected runtimeFor(kind: string | undefined, recorded = false): ExecutionRuntime {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
     const asked = kind?.trim();
     if (!asked) return this.runtime;
@@ -974,12 +905,15 @@ export class Manager {
     if (asked === this.runtime.kind) return this.runtime;
     const cached = this.runtimes.get(asked);
     if (cached) return cached;
-    const runtime = createRuntime(asked, `cotal-${this.config.space}`);
+    const runtime = createRuntime(asked, `cotal-${this.config.space}`, undefined, recorded);
     if (this.config.pooled && isCustodialRuntime(runtime))
       throw new Error(`pooled control refuses custodial runtime "${runtime.kind}" before starting agents`);
     this.runtimes.set(runtime.kind, runtime);
     return runtime;
   }
+
+  /** The backend of a recorded seat. This manager may run on another one, so its extension is loaded first, and its program may be closed. */
+  protected async recordedRuntime(kind: string): Promise<ExecutionRuntime> { await this.loadSeatRuntime(kind); return this.runtimeFor(kind, true); }
 
   /** What a default process stop does with this manager's seats. `release` drops manager-local
    *  custody and leaves every seat running. `stop` means this runtime keeps its PTYs inside the
@@ -1038,7 +972,7 @@ export class Manager {
    * reads `--allow-subscribe` only for the agent profile while the observer arm of `permissionsFor`
    * hardcodes `chat.>`: an operator narrowing a reader to one event plane was handed a reader of every
    * channel in the space. The user half named a bare `cotal actor grant`, and an omitted flag there is
-   * not "leave it alone" but the WIDE default (`>` read, `>` post, `spawn,run,tags,role:default` scope), so the same
+   * not "leave it alone" but the WIDE default (`>` read, `>` post, `spawn,run,tags,artifacts,role:default` scope), so the same
    * sentence handed out a full-mesh reader-writer with spawn and workflow scope. The static half was found by RUNNING
    * the printed command and decoding what it produced; the user half was found by READING it against
    * `runActor`'s defaults. Neither is the only way in, and a remedy string is not proved by either
@@ -1079,7 +1013,7 @@ export class Manager {
         return (
           `\`cotal actor grant <reader> --owner ${owner} --scope '' --allow-subscribe '${channel}' ` +
           `--allow-publish ''\`, with every field spelled out: \`actor grant\` is an upsert of the ` +
-          `WHOLE row, and an omitted flag is refused, or with \`--full\` is the WIDE default (\`>\` read, \`>\` post, \`spawn,run,tags,role:default\` ` +
+          `WHOLE row, and an omitted flag is refused, or with \`--full\` is the WIDE default (\`>\` read, \`>\` post, \`spawn,run,tags,artifacts,role:default\` ` +
           `scope).`
         );
       case "static":
@@ -1102,7 +1036,11 @@ export class Manager {
 
   start(): Promise<void> {
     if (this.startTask) return this.startTask;
-    const task = this.bootComponent.runStart().then(() => this.idleExit?.arm()).catch(async error => {
+    const task = this.bootComponent.runStart().then(() => {
+      this.idleExit?.arm();
+      this.sleepComponent.recoverAfterBoot();
+      this.endedAccess.start();
+    }).catch(async error => {
       await this.connectorInventory.stopConfiguredHost();
       throw error;
     });
@@ -1215,6 +1153,8 @@ export class Manager {
   /** {@link Preservation.isProcessBoundSeat}. */
   protected isProcessBoundSeat(...args: Parameters<Preservation["isProcessBoundSeat"]>): ReturnType<Preservation["isProcessBoundSeat"]> { return this.preservationComponent.isProcessBoundSeat(...args); }
 
+  protected hostShuttingDown(): boolean { return hostShutdownObserved(); }
+
 
 
   private async stopRetainedAgentsOnExit(local = false): Promise<void> {
@@ -1222,10 +1162,12 @@ export class Manager {
     for (const a of managed) a.suppressCleanup = true;
     const failures: string[] = [];
     await Promise.all(managed.map(async (a) => {
+      const ending = seatEndingOf(a.handle);
+      const note = EndingNote.requested(ending, "retained-manager-stop");
       try {
         // No cut holds a delegated seat (runPreparation refuses one), so stopping it is its retirement.
         if (a.handedOff && !local) await this.deprovision(this.seatStopComponent.teardownTarget(a));
-        else a.handle.stop({ graceful: false });
+        else stopSeatRun(a.handle, note, false);
       } catch (e) {
         failures.push(`${a.name}: stop failed: ${rejectionText(e)}`);
         // A refused hard stop never reached the child, so waiting for its exit could only time out
@@ -1236,6 +1178,7 @@ export class Manager {
       try {
         await this.awaitHandleExit(a.handle);
         if (this.agents.get(a.name) === a) this.agents.delete(a.name);
+        if (ending && !note.confirmed) failures.push(`${a.name}: the agent ended, but its ending could not be saved and it may start again after a computer restart`);
       } catch (e) {
         failures.push(`${a.name}: ${rejectionText(e)}`);
       }
@@ -1248,17 +1191,21 @@ export class Manager {
   stop(options: ManagerStopOptions = {}): Promise<void> {
     const withAgents = options.withAgents === true;
     const local = options.local === true;
-    this.stopTask ??= { withAgents, local, done: this.stopOnce(withAgents, local) };
-    if (this.stopTask.withAgents === withAgents && this.stopTask.local === local) return this.stopTask.done;
-    return Promise.reject(new Error(this.stopTask.local !== local ? "manager is already stopping with a different authority policy" : `manager is already stopping ${this.stopTask.withAgents ? "with" : "without"} its agents`));
+    const withdrawn = options.withdrawn === true;
+    this.stopTask ??= { withAgents, local, withdrawn, unasked: options.unasked, done: this.stopOnce(withAgents, local, withdrawn, options.unasked) };
+    if (this.stopTask.withAgents === withAgents && this.stopTask.local === local && this.stopTask.withdrawn === withdrawn && this.stopTask.unasked === options.unasked) return this.stopTask.done;
+    return Promise.reject(new Error(this.stopTask.local !== local || this.stopTask.withdrawn !== withdrawn ? "manager is already stopping with a different authority policy" : `manager is already stopping ${this.stopTask.withAgents ? "with" : "without"} its agents`));
   }
 
-  private async stopOnce(withAgents: boolean, local: boolean): Promise<void> {
+  private async stopOnce(withAgents: boolean, local: boolean, withdrawn: boolean, unasked?: ManagerStopOptions["unasked"]): Promise<void> {
     this.leaseStopping = true;
     this.idleExit?.disarm();
     this.config.shutdownReadiness.abort();
     this.credentialRenewal.stopRetries();
+    this.retirement.pending.stop();
     this.transcripts?.stop();
+    this.endedAccess.stop();
+    this.seatLaunch.sessionTransfers.stop();
     this.staticLifecycle.stop();
     const starting = this.startTask;
     await this.staticLifecycle.awaitStaticReconcileDrain();
@@ -1281,7 +1228,12 @@ export class Manager {
     let releaseFailures: string[] = [];
     let seatFailure: string | undefined;
     try {
-      if (local) {
+      if (unasked && !local && !withdrawn && !withAgents && this.userMode && this.maintenanceState === "active" && !this.resumeRequired) {
+        await this.sleepComponent.stopKeepersForShutdown(false);
+        const detached = await this.preservationComponent.releaseManagedAgents();
+        releaseFailures = detached.failures;
+        await this.stopForUnaskedExit(unasked, detached.stop);
+      } else if (local) {
         await this.sleepComponent.stopKeepersForShutdown(false);
         await this.stopRetainedAgentsOnExit(true);
       } else if (this.maintenanceState === "active" && !this.resumeRequired) {
@@ -1293,9 +1245,9 @@ export class Manager {
           // An in-process seat cannot be detached from the process that is exiting, and a released
           // seat that already exited cannot come back, so the default stop stops and deprovisions
           // both as `withAgents` does instead of orphaning their footprints.
-          const detached = await this.preservationComponent.releaseManagedAgents();
-          releaseFailures = detached.failures;
-          await this.teardownManagedAgents(detached.stop);
+          const detached = withdrawn ? undefined : await this.preservationComponent.releaseManagedAgents();
+          releaseFailures = detached?.failures ?? [];
+          await this.teardownManagedAgents(detached?.stop);
         }
       } else {
         await this.sleepComponent.stopKeepersForShutdown(false);
@@ -1350,6 +1302,40 @@ export class Manager {
     if (releaseFailures.length)
       throw new Error(`manager shutdown could not release every detachable seat: ${releaseFailures.join("; ")}${also}`);
     if (failures.length) throw new Error(`manager shutdown incomplete: ${failures.join("; ")}`);
+  }
+
+  private async stopForUnaskedExit(cause: NonNullable<ManagerStopOptions["unasked"]>, seats: ManagedAgent[]): Promise<void> {
+    const observedAt = Date.now();
+    const state = cause === "signal" && this.hostShuttingDown() ? "shutdown" : "unexplained";
+    const processBound: ManagedAgent[] = [];
+    const stranded: ManagedAgent[] = [];
+    for (const seat of seats) {
+      let exited = false;
+      try { exited = seat.handle.status() === "exited"; }
+      catch { /* An unreadable handle has not proved its exit. */ }
+      if (exited) {
+        seat.suppressCleanup = true;
+        EndingNote.unasked(seatEndingOf(seat.handle), state, `manager-${cause}`, observedAt);
+        this.agents.delete(seat.name);
+      } else if (this.isProcessBoundSeat(seat)) processBound.push(seat);
+      else stranded.push(seat);
+    }
+    const stops = processBound.map(async (seat) => {
+      seat.suppressCleanup = true;
+      if (state === "shutdown") return;
+      seat.terminalizing = true;
+      const ending = EndingNote.unasked(seatEndingOf(seat.handle), state, `manager-${cause}`, observedAt);
+      stopSeatRun(seat.handle, ending, true);
+      await this.awaitHandleExit(seat.handle);
+      if (this.agents.get(seat.name) === seat) this.agents.delete(seat.name);
+    });
+    const results = await Promise.allSettled([...stops, this.teardownManagedAgents(stranded)]);
+    const failures = results.flatMap((result, index) => {
+      if (result.status !== "rejected") return [];
+      const seat = processBound[index];
+      return [seat ? `${seat.name}: ${rejectionText(result.reason)}` : rejectionText(result.reason)];
+    });
+    if (failures.length) throw new Error(failures.join("; "));
   }
 
   /**
@@ -1502,15 +1488,14 @@ export class Manager {
   /** {@link TurnRelay.afterRunAnswer}. */
   protected afterRunAnswer(input: { runId: string; stepKey: string }, result: unknown): Promise<unknown> { return this.turnRelay.afterRunAnswer(input, result); }
 
-  /** A baseline seat may answer only the pause whose relay is pending on that exact incarnation.
-   *  Explicit `run` holders and unmanaged operator instruments keep the run capability's existing
-   *  answer reach. The relay payload is manager-held state written by the runtime, never request
-   *  input, and its token is checked against the open checkpoint before any answer is filed. */
+  /** A baseline seat may answer only the pending relay on its exact incarnation. The runtime's
+   *  stored relay token must match the open pause. Current `run` holders keep their ordinary reach. */
   protected authorizeRunAnswer(ctx: EpServeContext, args: { runId: string; stepKey: string }, open: { token: string }): void {
     const caller = principalKey(ctx.subject.caller.owner, ctx.subject.caller.actor).key;
     const agent = [...this.agents.values()].find((a) =>
       this.managedPrincipal(a) === caller && a.lifecycleUid === ctx.subject.caller.uid);
-    if (agent === undefined || agent.launch.capabilities?.includes("run")) return;
+    if (!requiresAddressedRunAnswer(ctx) && (agent === undefined || agent.launch.capabilities?.includes("run"))) return;
+    if (!agent) throw new EpEnvelopeError("permission-denied", "run-answer has no local addressed seat", undefined, "not-executed");
     const pending = this.turnRelay.pendingForSeat(ctx.subject.caller);
     if (pending === undefined)
       throw new EpEnvelopeError("permission-denied", `run-answer is allowed to this baseline seat only for a pending ask or escalation addressed to its own incarnation; none is pending for ${agent.name}`);
@@ -1597,10 +1582,9 @@ export class Manager {
     return this.currentParticipant(owner, actor, uid)?.name === name ? 0 : null;
   }
 
-  /** A baseline seat may amend only an answer recorded under its own name: it changes its own
-   *  position, never another answerer's. Explicit `run` holders and unmanaged operator instruments
-   *  keep the reach they have to answer, as {@link authorizeRunAnswer} does. */
+  /** Baseline seats can amend their own answers; current `run` holders keep their full reach. */
   protected authorizeRunAmend(ctx: EpServeContext, accepted: { by: string }): void {
+    assertRunAmendGrant(ctx);
     const caller = principalKey(ctx.subject.caller.owner, ctx.subject.caller.actor).key;
     const agent = [...this.agents.values()].find((a) =>
       this.managedPrincipal(a) === caller && a.lifecycleUid === ctx.subject.caller.uid);
@@ -1859,7 +1843,7 @@ export class Manager {
 
 
   /** {@link ManagerSleep.sleep}. */
-  sleep(name: string, callerOpts?: SleepCaller): Promise<ControlReply> { return this.sleepComponent.sleep(name, callerOpts); }
+  sleep(...args: Parameters<ManagerSleep["sleep"]>): Promise<ControlReply> { return this.sleepComponent.sleep(...args); }
 
   /** {@link ManagerSleep.wake}. */
   wake(name: string, callerOpts?: SleepCaller): Promise<ControlReply> { return this.sleepComponent.wake(name, callerOpts); }
@@ -1924,7 +1908,7 @@ export class Manager {
     return true;
   }
 
-  /** {@link StatusAndModels.hostedAgents}. */
+  stopHostedAgent(...args: Parameters<SeatStop["stopHostedAgent"]>): Promise<boolean> { return this.seatStopComponent.stopHostedAgent(...args); }
   hostedAgents(...args: Parameters<StatusAndModels["hostedAgents"]>): ReturnType<StatusAndModels["hostedAgents"]> { return this.statusAndModelsComponent.hostedAgents(...args); }
 
   /** {@link StatusAndModels.hostedConnectors}. */
@@ -1967,25 +1951,17 @@ export class Manager {
   /** {@link SpawnGoal.serveSpawnGoal}. */
   protected serveSpawnGoal(...args: Parameters<SpawnGoal["serveSpawnGoal"]>): ReturnType<SpawnGoal["serveSpawnGoal"]> { return this.spawnGoalComponent.serveSpawnGoal(...args); }
   // ---- the turn relay (§8 durable actions) ------------------------------------------------------
-  //
-  // A seat is NOT an endpoint: a run's `turn(agent, payload)` rides the manager, which accepts it
-  // as a goal (the spawn-as-action pattern minus the launch closure), parks the payload durably on
-  // the goal-index entry's note, and lets the seat PULL it (`turn-pending`) and answer it
-  // (`turn-yield`) under its own `manager.self` reach. The deadline is a goal-bound HOLD minted at
-  // accept: the delivery daemon's timer writer pumps its schedule, the fire settles it `expired`,
-  // and THIS manager commits the deny (`hold-expired` is the predicate core verifies). Three
-  // endings, one each: yield -> succeeded (the TurnResult rides the terminal's data), deadline ->
-  // failed `turn-deadline`, and a seat death before that is stamped by the reap hook so the same
-  // terminal carries `agentDownAt` (the run reads it as L4002). The adoption sweep stamps nothing.
 
-  /** Accept one `turn` goal against a live managed seat. Mirrors {@link serveSpawnGoal}'s accept
-   *  path (idempotent retry map, index-CAS-before-bind, create-only bindGoal) but runs it INLINE:
-   *  there is no launch to hand off, so the accept either completes durably or unwinds its own
-   *  bound goal with a `failed` terminal before refusing. */
+  /** {@link TurnRelay.serveTurnGoal}. */
   protected serveTurnGoal(
     ctx: EpServeContext,
     target: { kind: "managed"; agent: ManagedAgent; name: string } | { kind: "personal"; participant: PersonalTurnParticipant; name: string },
-  ): Promise<TurnAcceptance> { return this.turnRelay.serveTurnGoal(ctx, target); }
+  ): Promise<TurnAcceptance> {
+    const { owner, actor, lifecycleUid: uid } = ctx.request.target!;
+    const managedRun = target.kind === "managed" && this.config.remoteAuthority
+      ? this.runHosting?.selfParticipantRun(ctx.subject.caller, { owner, actor, uid }) : undefined;
+    return this.turnRelay.serveTurnGoal(ctx, target, managedRun);
+  }
 
   /** The current in-memory pending snapshot, used by answer authorization and focused relay probes. */
   protected turnPendingFor(c: { owner: string; actor: string; uid: string }): { turns: { goalId: string; payload: string; acceptedAt: number; deadlineAt?: number; once?: true }[]; notices: true; stop?: true } { return this.turnRelay.turnPendingFor(c); }
@@ -2097,7 +2073,7 @@ export class Manager {
     const cause = { kind: "stopped-once", reason } as const;
     this.stopHandle(a, true, cause);
     this.seatStopComponent.trackStoppedHandle(a, false, cause);
-    void this.seatStopComponent.cancelAgentGoal(a.name, "graceful");
+    void this.seatStopComponent.cancelAgentGoal(a.name, "graceful", cause);
   }
 
   /** Stop a seat this spawn just placed and track its exit: the stop first, so the terminalizing
@@ -2183,19 +2159,17 @@ export class Manager {
     return this.seatCustody.refreshSeatRecord(a);
   }
 
-  protected dropSeatRecord(a: { name: string; lifecycleUid: string }): void {
-    return this.seatCustody.dropSeatRecord(a);
+  protected dropSeatRecord(a: { name: string; lifecycleUid: string }, asleep?: boolean): void {
+    return this.seatCustody.dropSeatRecord(a, asleep);
   }
 
-  /** True when a default stop wrote a runtime reference for this exact lifecycle and it is still
-   *  there. That file is what a later manager adopts, so a slot free must not remove it before the
-   *  retirement that confirms the lifecycle is gone. */
+  /** True when a default stop wrote a runtime reference for this exact lifecycle and it is still there. A later
+   *  manager adopts that file, so a slot free must not remove it before the retirement that confirms the lifecycle
+   *  is gone. Once that retirement is pending, a later manager goes on with it and adopts no seat of the lifecycle. */
   protected releasedSeatPending(a: { name: string; lifecycleUid: string }): boolean {
     try {
-      return readReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name)?.lifecycleUid === a.lifecycleUid;
-    } catch {
-      return false;
-    }
+      return !this.retirement.pending.has(a.lifecycleUid) && readReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name)?.lifecycleUid === a.lifecycleUid;
+    } catch { return false; }
   }
 
   protected seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | "asleep" | undefined {
@@ -2210,7 +2184,7 @@ export class Manager {
     return this.seatCustody.restartSupervisedSeat(row, record);
   }
 
-  protected reapOrphanSeat(a: { name: string; runtime?: RuntimeReference }): Promise<void> {
+  protected reapOrphanSeat(a: { name: string; lifecycleUid?: string; runtime?: RuntimeReference }): Promise<void> {
     return this.seatCustody.reapOrphanSeat(a);
   }
 
@@ -2259,13 +2233,14 @@ export class Manager {
   /** {@link PersonaCatalog.canReadPersona}. */
   protected canReadPersona(...args: Parameters<PersonaCatalog["canReadPersona"]>): ReturnType<PersonaCatalog["canReadPersona"]> { return this.personaCatalogComponent.canReadPersona(...args); }
 
-
-
   /** {@link TerminalInput.inputAuthorized}. */
   protected inputAuthorized(...args: Parameters<TerminalInput["inputAuthorized"]>): ReturnType<TerminalInput["inputAuthorized"]> { return this.terminalInputComponent.inputAuthorized(...args); }
 
   /** {@link TerminalInput.attachAuthorized}. */
   protected attachAuthorized(...args: Parameters<TerminalInput["attachAuthorized"]>): ReturnType<TerminalInput["attachAuthorized"]> { return this.terminalInputComponent.attachAuthorized(...args); }
+
+  /** {@link TerminalInput.openDirect}. */
+  openDirectTerminal(...args: Parameters<TerminalInput["openDirect"]>): void { this.terminalInputComponent.openDirect(...args); }
 
   /** {@link TerminalInput.establishConsoleSession}. */
   private establishConsoleSession(...args: Parameters<TerminalInput["establishConsoleSession"]>): ReturnType<TerminalInput["establishConsoleSession"]> { return this.terminalInputComponent.establishConsoleSession(...args); }

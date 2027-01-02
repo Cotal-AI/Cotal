@@ -4,11 +4,21 @@
  */
 
 import { AGENT_COMMAND_INPUT_SCHEMA } from "./agent-endpoint.js";
+import { PERSONA_TAGS_SCHEMA } from "./display-label-contract.js";
 
 /** Optional spawn strings must be nonblank when present. Omission can inherit a value;
  *  a blank string must not silently select that value. A fresh object per field is needed because
  *  the canonical serializer refuses a shared reference as circular. */
 const nonBlank = () => ({ type: "string", pattern: "^\\s*\\S" }) as const;
+
+const STOPPED_REASONS = ["exited", "killed", "out-of-memory", "host-restarted", "requested"] as const;
+
+export interface AgentStopped {
+  at: number;
+  reason: typeof STOPPED_REASONS[number];
+  exitCode?: number;
+  signal?: string;
+}
 
 /** One managed-agent row (`ps`/`inspect`), the ctl `list()` shape plus `lifecycleUid` — the
  *  coordinate an ep caller needs to build a targeted (`despawn`/`attach`) request. The two
@@ -19,6 +29,8 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
   type: "object",
   additionalProperties: false,
   required: ["name", "id", "agent", "space", "mode", "status", "uptimeMs", "mesh", "lifecycleUid"],
+  if: { required: ["stopped"] },
+  then: { properties: { status: { const: "asleep" } } },
   properties: {
     name: { type: "string" },
     id: { type: "string" },
@@ -27,6 +39,30 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
     space: { type: "string" },
     mode: { type: "string" },
     status: { type: "string" },
+    recovery: {
+      type: "object", additionalProperties: false, required: ["boot", "state"],
+      properties: {
+        boot: { type: "string", minLength: 1, maxLength: 128 },
+        state: { enum: ["waiting", "started", "not-started", "unknown"] },
+        reason: { enum: [
+          "off", "setting-unreadable", "stop-requested", "end-not-explained", "record-missing", "one-task",
+          "conversation-not-reopenable", "former-run-not-proved-ended", "authority-ended", "authority-unreadable",
+          "deadline-passed", "permission-hold", "other-manager", "no-room", "restarted-again", "failed",
+        ] },
+      },
+      if: { properties: { state: { const: "not-started" } } },
+      then: { required: ["reason"] },
+      else: { not: { required: ["reason"] } },
+    },
+    stopped: {
+      type: "object", additionalProperties: false, required: ["at", "reason"],
+      properties: {
+        at: { type: "integer", minimum: 0 },
+        reason: { enum: STOPPED_REASONS },
+        exitCode: { type: "integer" },
+        signal: { type: "string" },
+      },
+    },
     uptimeMs: { type: "integer", minimum: 0 },
     mesh: { type: "string" },
     // A bounded launch wait elapsed without the exact incarnation joining. Process status stays
@@ -51,8 +87,7 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
         since: { type: "number" },
       },
     },
-    // The connector's clause when the seat's startup showed that mesh traffic does not wake it while
-    // idle (SPEC §13.6 item 6). Optional: absent when it does, or when the manager could not tell.
+    // A non-secret connector notice from startup, including an idle-wake caveat (SPEC §13.6 item 6).
     startupNotice: { type: "string", minLength: 1, maxLength: 1024 },
     startupDiagnostics: {
       type: "object", additionalProperties: false,
@@ -122,7 +157,7 @@ export const AGENT_ROW_SCHEMA = deepFreeze({
 /** The name-keyed input to the manager's `inspect` command. */
 export const INSPECT_INPUT_SCHEMA = deepFreeze({
   type: "object", additionalProperties: false, required: ["name"],
-  properties: { name: { type: "string", minLength: 1 } },
+  properties: { name: { type: "string", minLength: 1 }, recovery: { const: true } },
 } as const);
 
 /** A persona's `endpoints` (SPEC 13.15): `[{ endpoint, commands, instanceId? }]`, on the inline
@@ -193,6 +228,7 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
         allowPublish: { type: "array", items: { type: "string" } },
         capabilities: { type: "array", items: { type: "string" } },
         endpoints: PERSONA_ENDPOINTS_SCHEMA,
+        tags: PERSONA_TAGS_SCHEMA,
         save: { type: "boolean" },
       },
     },
@@ -215,6 +251,11 @@ export const SPAWN_INPUT_SCHEMA = deepFreeze({
         allowPublish: { type: "array", items: { type: "string" } },
       },
     },
+    // `false` starts the agent without a file permission, whatever its persona or its starter would give it.
+    files: { type: "boolean" },
+    // The caller's own capabilities. Used only when the persona names no `capabilities`, to give its
+    // helper the caller's file permission; what the caller really holds still bounds the helper.
+    callerCapabilities: { type: "array", items: { type: "string" } },
     shareTools: { type: "array", items: { type: "string" } },
     runtime: nonBlank(),
     supervise: {

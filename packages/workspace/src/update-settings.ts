@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { acquireLock, hasDuplicateNames, mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
+import { acquireLock, hasDuplicateNames, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
+import { keepPrivateDir } from "./private-dir.js";
 import { homeCotalDir } from "./cotal-home.js";
 import { CommandFailure } from "./output.js";
 import { readLocalRecordSource } from "./local-record-source.js";
@@ -48,7 +49,7 @@ export function readUpdateSettings(): UpdateSettings {
  *  file. Damaged bytes are kept once in a create-only copy first. An unreadable, ambiguous or unsupported file is refused. */
 export function writeUpdateChoices(choices: { readonly auto?: boolean; readonly notify?: boolean }): { readonly settings: UpdateSettings; readonly saved: UpdateChoices; readonly backup?: string } {
   if (choices.auto === undefined && choices.notify === undefined) { const saved = readUpdateChoices(); return { settings: effective(saved), saved }; }
-  mkSecretDir(homeCotalDir());
+  keepPrivateDir(homeCotalDir());
   // A short wait: the hold is one read, at most one copy and one atomic write, and the daemon's event loop waits with it.
   const lock = acquireLock(join(homeCotalDir(), "update-settings.lock"), { label: "update settings", waitMs: 2_000, onTimeout: () => new UpdateSettingsRefusal("busy", "CONFLICT", SETTINGS_BUSY) });
   try {

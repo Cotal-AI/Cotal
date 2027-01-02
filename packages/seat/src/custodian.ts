@@ -6,10 +6,13 @@ import Headless from "@xterm/headless";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { discardSeatArtifacts } from "./artifacts.js";
 import { ControllerFence, assignmentOf } from "./controller-fence.js";
+import { correctEndedNote, EndingNote, readRunEnding, type RunEnding, type RunEndingTarget } from "./ending-file.js";
+import { hostShutdownObserved } from "./host-shutdown.js";
 import { SeatHold, holdLifecycleOf, holdPath } from "./hold.js";
 import { peerCredentials } from "./peercred.js";
 import { preferSeatForOomKill } from "./oom.js";
 import { keepPtyRest } from "./pty-rest.js";
+import { awaitGroupEnd } from "./reap.js";
 import {
   DEFAULT_COLS,
   DEFAULT_ROWS,
@@ -25,8 +28,9 @@ import {
   type ServerMessage,
 } from "./protocol.js";
 import { ConnectorDiagnosticReader } from "./diagnostic.js";
-import { RECORD_VERSION, appendPrivate, bootToken, exitPath, processStartToken, processStatFields, writePrivate, writeRecord, type SeatRecord } from "./record.js";
+import { RECORD_VERSION, appendPrivate, bootToken, exitPath, processStartToken, processStatFields, statRuns, writePrivate, writeRecord, type SeatRecord } from "./record.js";
 import { StartupConfirmGate } from "./startup-confirm.js";
+import { prepareWorkScope, type WorkScopeRunner } from "./work-scope.js";
 
 export interface CustodianLaunch {
   id: string;
@@ -61,6 +65,8 @@ export interface CustodianLaunch {
   /** The seat's lifecycle, given only to a seat its holder's release holds for the next claim with
    *  no time bound (see `SeatHold`). Needs the assignment. */
   holdLifecycleUid?: string;
+  workScope?: { runner: WorkScopeRunner; root: string };
+  ending?: RunEndingTarget;
 }
 
 /** Remove `path`, which may already be gone. */
@@ -77,16 +83,51 @@ function send(sock: Socket, msg: ServerMessage): void {
   sock.write(encodeFrame(msg));
 }
 
-export async function runCustodian(launch: CustodianLaunch): Promise<void> {
-  if (process.platform !== "linux") {
-    throw new Error(`custody transport unsupported on ${process.platform}`);
+function startTerminal(launch: CustodianLaunch): pty.IPty {
+  const { workScope, args, command, env, cwd } = launch;
+  let work: ReturnType<typeof prepareWorkScope> | undefined;
+  if (workScope) {
+    if (!Array.isArray(args)) throw new Error("an agent work scope requires an argument array");
+    work = prepareWorkScope(workScope.runner, workScope.root, `work-${launch.id}`, { command, args, env }, true);
   }
-  const assignment = assignmentOf(launch);
-  const holdLifecycle = holdLifecycleOf(launch.holdLifecycleUid, assignment !== undefined);
+  const proc = pty.spawn(work?.command ?? command, work?.args ?? args, {
+    name: "xterm-256color",
+    cols: DEFAULT_COLS,
+    rows: DEFAULT_ROWS,
+    cwd,
+    env: work?.env ?? env,
+  });
+  try {
+    work?.record(proc.pid);
+  } catch (error) {
+    EndingNote.requested(launch.ending, "failed-placement");
+    try { proc.kill("SIGKILL"); } catch { /* launcher already exited */ }
+    throw error;
+  }
+  return proc;
+}
 
-  mkdirSync(dirname(launch.socket), { recursive: true, mode: 0o700 });
-  removeIfPresent(launch.socket);
+/** Only a readable note of this run that asks for a stop refuses a takeover, and then the program ends. A note that is
+ *  missing, damaged or of another run says nothing about this one, and the next Manager has to be able to stop it. */
+function authorizeRunningClaim(target: RunEndingTarget | undefined, stop: (ending: EndingNote) => void): void {
+  if (!target) return;
+  let ending: RunEnding;
+  try { ending = readRunEnding(target.path); } catch { return; }
+  if (ending.runId !== target.runId || ending.state === "running") return;
+  if (ending.state === "requested") {
+    stop(EndingNote.requested(target, "takeover-stop"));
+    throw new Error("the seat has a recorded stop request");
+  }
+  correctEndedNote(target);
+}
 
+function recordObservedExit(target: RunEndingTarget | undefined): void {
+  if (!target) return;
+  const at = Date.now();
+  EndingNote.unasked(target, hostShutdownObserved() ? "shutdown" : "unexplained", "custodian-observed-exit", at);
+}
+
+function custodianDiagnostics(launch: CustodianLaunch) {
   // Removes the launch's files, logging rather than throwing: a refused path must not take down the
   // custodian of a live seat.
   const discardArtifacts = (artifacts: readonly string[] | undefined): void => {
@@ -104,22 +145,29 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       /* the seat directory may already be gone */
     }
   };
+  return { note, discardArtifacts };
+}
 
+export async function runCustodian(launch: CustodianLaunch): Promise<void> {
+  if (process.platform !== "linux") {
+    throw new Error(`custody transport unsupported on ${process.platform}`);
+  }
+  const assignment = assignmentOf(launch);
+  const holdLifecycle = holdLifecycleOf(launch.holdLifecycleUid, assignment !== undefined);
+
+  mkdirSync(dirname(launch.socket), { recursive: true, mode: 0o700 });
+  removeIfPresent(launch.socket);
+
+  const { note, discardArtifacts } = custodianDiagnostics(launch);
   let confirmGate: StartupConfirmGate | undefined;
   let proc: pty.IPty;
   try {
     // Built before the child exists, so a prompt that cannot match starts nothing.
     if ((launch.confirmBefore?.length || launch.confirmReady?.length || launch.confirmBlockers?.length) && launch.confirm === undefined) throw new Error("startup choices require a final confirmation prompt");
     confirmGate = launch.confirm === undefined ? undefined : new StartupConfirmGate(launch.confirm, launch.confirmBefore, launch.confirmReady, launch.confirmBlockers);
-    proc = pty.spawn(launch.command, launch.args, {
-      name: "xterm-256color",
-      cols: DEFAULT_COLS,
-      rows: DEFAULT_ROWS,
-      cwd: launch.cwd,
-      env: launch.env,
-    });
+    proc = startTerminal(launch);
   } catch (e) {
-    // No child was started, so none will read the files.
+    // The agent did not start, so it will not read the files.
     discardArtifacts(launch.artifacts);
     throw e;
   }
@@ -151,6 +199,9 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
   let cols = DEFAULT_COLS;
   let rows = DEFAULT_ROWS;
   let exit: SeatExit | undefined;
+  let stopRequested = false;
+  let stoppingChild = false;
+  let groupStopped = false;
   const diagnostic = new ConnectorDiagnosticReader();
   const dataSubs = new Map<number, Set<Socket>>();
   const waiters = new Map<Socket, Set<number>>();
@@ -180,8 +231,8 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
   };
 
   const childGone = (): boolean => {
-    const state = processStatFields(proc.pid)?.[0];
-    return state === undefined || state === "Z";
+    const fields = processStatFields(proc.pid);
+    return fields === undefined || !statRuns(fields);
   };
 
   /**
@@ -277,7 +328,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
         // exit: without this the stop below kills the child and the settle refuses, which is the
         // orphan again with a dead child instead of a live one.
         seenClient = true;
-        stopChild("graceful");
+        stopChild("graceful", EndingNote.requested(launch.ending, "keeper-unattended"));
         // The settle runs off the child's exit. If the child ignores SIGTERM, `stopChild`'s own
         // SIGKILL escalation takes it within GRACE_MS and `markExited` follows from that.
         return;
@@ -311,9 +362,16 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       armUnobservedHandoff();
       return;
     }
+    // A reap refuses a dead leader whose group has members, so the exit of a stopped group is told once its helpers are
+    // gone too. A custodian has one seat, and its program has ended, so nothing else waits meanwhile.
+    if (groupStopped) awaitGroupEnd(proc.pid, GRACE_MS);
     alive = false;
+    // A competing writer may have held the run lock when we sent the signal.
+    // Never turn our own stop into evidence of an unrequested exit.
+    if (stoppingChild) EndingNote.requested(launch.ending, "custodian-stop");
+    else recordObservedExit(launch.ending);
     const last = diagnostic.read();
-    exit = { ...(info ?? exit ?? {}), ...(last ? { diagnostic: last } : {}) };
+    exit = { ...(info ?? exit ?? {}), ...(last ? { diagnostic: last } : {}), ...(stopRequested ? { requested: true } : {}) };
     // Kept beside the custody record so a reap that runs after every controller is gone, even in a
     // successor manager, can still say how the child ended. Renamed into place, so a reader never
     // sees half a record.
@@ -389,10 +447,13 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
   }, 50);
   reap.unref();
 
-  const stopChild = (mode: "graceful" | "hard"): void => {
+  const stopChild = (mode: "graceful" | "hard", ending: EndingNote): void => {
     if (!alive) return;
+    if (launch.ending && !ending.confirmed) note("the stop was not recorded before its signal\n");
+    stoppingChild = true;
     if (mode === "hard") {
-      proc.kill("SIGKILL");
+      // The child leads its process group, so its helpers end with it, as in a reap by reference.
+      try { process.kill(-proc.pid, "SIGKILL"); groupStopped = true; } catch { proc.kill("SIGKILL"); }
       return;
     }
     proc.kill("SIGTERM");
@@ -410,7 +471,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       }
       note(`${message}\n`);
     },
-    stop: () => stopChild("graceful"),
+    stop: () => stopChild("graceful", EndingNote.requested(launch.ending, "startup-confirmation")),
   }, {
     read: () => alive ? Array.from({ length: term.rows }, (_, row) => term.buffer.active.getLine(term.buffer.active.baseY + row)?.translateToString(true) ?? "").join("\n") : undefined,
     key: (key) => proc.write(key === "Down" ? "\x1b[B" : "\r"),
@@ -431,6 +492,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     ...(bootId === undefined ? {} : { bootId }),
     ...(launch.artifacts?.length ? { artifacts: launch.artifacts, artifactRoot: launch.artifactRoot } : {}),
     ...assignment,
+    ...(holdLifecycle === undefined ? {} : { lifecycleUid: holdLifecycle }),
   };
   const hold = holdLifecycle && assignment ? new SeatHold(holdPath(launch.recordPath), holdLifecycle, assignment.managerInstanceId, note) : undefined;
   const fence = new ControllerFence(launch.id, launch.token, assignment, {
@@ -481,6 +543,15 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
     sock.on("close", drop);
     sock.on("error", drop);
   });
+
+  function claimSeat(sock: Socket, req: Extract<ClientRequest, { op: "claim" }>): void {
+    if (stoppingChild && alive) throw new Error("the seat is already stopping");
+    if (alive) authorizeRunningClaim(launch.ending, (ending) => {
+      stopRequested = true;
+      stopChild("graceful", ending);
+    });
+    fence.claim(sock, req.gen);
+  }
 
   async function handle(
     sock: Socket,
@@ -542,7 +613,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       }
       case "claim":
       case "release": {
-        if (req.op === "claim") fence.claim(sock, req.gen);
+        if (req.op === "claim") claimSeat(sock, req);
         else fence.release(sock);
         send(sock, req.op === "claim" ? { id: req.id, ok: true, op: "claim", gen: req.gen } : { id: req.id, ok: true, op: "release", gen: req.gen, held: fence.held });
         return;
@@ -595,12 +666,13 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
         return;
       }
       case "stop": {
-        stopChild(req.mode);
+        stopRequested ||= alive;
+        stopChild(req.mode, EndingNote.requested(launch.ending, "custodian-stop"));
         send(sock, { id: req.id, ok: true, op: "stop" });
         return;
       }
       // The person's socket is ended with the answer, so the settle that follows the child's exit is not held open by it.
-      case "stop-held": hold?.markStopped(); stopChild("graceful"); send(sock, { id: req.id, ok: true, op: "stop-held" }); sock.end(); return;
+      case "stop-held": hold?.markStopped(); stopRequested ||= alive; stopChild("graceful", EndingNote.requested(launch.ending, "held-seat-stop")); send(sock, { id: req.id, ok: true, op: "stop-held" }); sock.end(); return;
       case "wait-exit": {
         markGone();
         if (!alive) {
@@ -661,6 +733,7 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
         resolve();
       } catch (e) {
         // The child outlives this process otherwise: nothing else holds its PTY.
+        EndingNote.requested(launch.ending, "custody-record-failed");
         try {
           proc.kill("SIGKILL");
         } catch {

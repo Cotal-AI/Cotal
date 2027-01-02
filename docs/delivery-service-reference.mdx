@@ -213,7 +213,10 @@ reply does not prove that the operation did not run. A liveness probe interrupte
 classification.
 
 A restart verify-evicts every holder in the manager's credential family, and the family keeps a
-ledger row for every credential an earlier incarnation was issued. The manager keeps its serve,
+ledger row for every credential an earlier incarnation was issued. On the same computer, the
+Manager can reuse a verified local copy of older rows and download only the newer entries. If it
+cannot verify the copy against the broker, it reads the full family. The startup log reports how
+many credential rows came from the copy and how many came from the broker. The manager keeps its serve,
 goal-writer and session-ledger identities across restarts, so restarts add no holders; each attach
 session adds one serving holder. The manager sends those holders
 as one `evictPrincipals` request per 256, and the daemon answers each request with one shared sweep
@@ -290,6 +293,13 @@ same way. A signal that arrives while the daemon's connection redials, as it doe
 moves onto a renewed credential, waits up to five seconds from the drop for the redial before the
 release, because a request sent while the connection is down is never answered. A SIGKILL,
 including one from the kernel OOM killer, ends the daemon with no line.
+
+Delivery logs a connection distribution for the server operator once per hour. The report shows the
+last complete distribution of connections per person, separate counts for platform and unattributable
+connections, the highest per-person bucket reached that hour, and the number of incomplete sweeps.
+Until a sweep completes, the distribution reads `incomplete`. The report contains no names, IDs, or
+addresses. A multi-space host writes one report line per space per hour. The report lines have no
+space prefix.
 
 A foreground `cotal up` restarts a daemon it started when that daemon dies while the broker that
 `up` started is still running. It logs

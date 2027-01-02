@@ -46,7 +46,7 @@ assert.equal(agentWork.length, 6);
 for (const entry of agentWork) {
   assert.throws(() => assertSmokeProof(entry.path, agentHeader, agentBody, entry.anchor), /smoke proof has no reviewed output coverage/);
 }
-const toolEntries = manifest.entries.filter((entry) => entry.path === "extensions/connector-core/src/tool-specs.ts" && entry.proof?.path.includes("/smoke/"));
+const toolEntries = manifest.entries.filter((entry) => entry.path.startsWith("extensions/connector-core/src/tool-specs") && entry.proof?.path.includes("/smoke/"));
 const roster = toolEntries.find((entry) => entry.proof!.path.endsWith("/orientation.smoke.ts"))!;
 const anycast = toolEntries.find((entry) => entry.proof!.anchor.startsWith('check("9a'))!;
 for (const [entry, proof] of [[roster, anycast.proof!], [anycast, roster.proof!]] as const) {

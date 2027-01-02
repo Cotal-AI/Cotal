@@ -7,11 +7,15 @@ import {
   type EpErrorCode, type EpPrincipalCommandDef, type EpPrincipalServeContext, type ModelChoice, type ModelChoicesInput, type ModelChoicesOutput,
   type SetModelInput, type SetModelOutput,
 } from "@cotal-ai/core";
+import { AGENT_ASLEEP } from "./agent-asleep.js";
 import { CommandRefused, notSelf, type CommandDispatcher } from "./agent-commands.js";
 
 export interface ModelLane {
   readonly handler: EpPrincipalCommandDef;
   readonly choices: EpPrincipalCommandDef;
+  /** A switch is waiting or with the harness. One answered `unknown` is over: its caller knows that the
+   *  model is not known. */
+  readonly busy: boolean;
   /** Refuse later model changes and reads as `unavailable`. */
   close(): void;
 }
@@ -41,6 +45,8 @@ export interface ModelLaneOptions {
   /** Run each switch as one operation of the settings lane, in FIFO order with `options` and
    *  `set-option` (SPEC 13.22). Without it, switches run one at a time on their own. */
   exclusive?<T>(fn: () => Promise<T>): Promise<T>;
+  /** The agent agreed to sleep, so a switch now would be lost at its next start. */
+  asleep?(): boolean;
 }
 
 /** Serve `set-model` through `dispatcher`. Calls run one at a time, so the harness and the card take
@@ -48,18 +54,26 @@ export interface ModelLaneOptions {
  *  harness runs the model already. */
 export function createModelLane(dispatcher: CommandDispatcher | undefined, o: ModelLaneOptions): ModelLane {
   let closed = false;
+  let pending = 0;
   let tail: Promise<unknown> = Promise.resolve();
 
-  async function switchTo({ model, variant }: SetModelInput): Promise<SetModelOutput> {
+  /** Refuse a switch that cannot be taken when its turn comes. Once the agent agreed to sleep, it is
+   *  refused on arrival too, so it does not wait and then run if the agent goes on. */
+  function admit(): void {
     if (!dispatcher?.setModel) throw refused("unimplemented", "this agent's harness cannot switch the model it runs");
     if (o.policed !== undefined)
       throw refused("failed-precondition", `this agent launched under modelPolicy.${o.policed} in the Cotal configuration, which judges its model at launch only. Start a new agent on a model the policy allows.`);
     const cause = dispatcher.unsupported?.();
     if (cause !== undefined) throw refused("unimplemented", `this agent's connector cannot switch its model now: ${cause}`);
     if (closed) throw refused("unavailable", "this agent is stopping");
+    if (o.asleep?.()) throw refused("unavailable", AGENT_ASLEEP);
+  }
+
+  async function switchTo({ model, variant }: SetModelInput): Promise<SetModelOutput> {
+    admit();
     let runs: SetModelOutput;
     try {
-      runs = await dispatcher.setModel(model, variant);
+      runs = await dispatcher!.setModel!(model, variant);
     } catch (e) {
       const message = String((e as Error)?.message ?? e);
       if (e instanceof CommandRefused) throw refused(e.code, `the harness refused the switch: ${message}`);
@@ -109,14 +123,17 @@ export function createModelLane(dispatcher: CommandDispatcher | undefined, o: Mo
       contract: AGENT_CONTRACTS["set-model"],
       handler: (ctx: EpPrincipalServeContext) => {
         notSelf(ctx, "switches its own model");
+        if (o.asleep?.()) admit();
         const args = ctx.request.args as unknown as SetModelInput;
-        if (o.exclusive) return o.exclusive(() => switchTo(args));
-        const run = tail.then(() => switchTo(args));
-        tail = run.catch(() => {});
-        return run;
+        const run = o.exclusive ? o.exclusive(() => switchTo(args)) : tail.then(() => switchTo(args));
+        pending++;
+        const answered = run.finally(() => { pending--; });
+        tail = answered.catch(() => {});
+        return answered;
       },
     },
     choices: { command: "model-choices", contract: AGENT_CONTRACTS["model-choices"], handler: list },
+    get busy() { return pending > 0; },
     close() {
       closed = true;
     },

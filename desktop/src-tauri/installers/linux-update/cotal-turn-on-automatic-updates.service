@@ -1,0 +1,8 @@
+[Unit]
+Description=Cotal turns on automatic updates
+
+[Service]
+# The system's question for a password names the unit that is started. This one has a name a person can read.
+# The unit it starts does the work, and its state and its result are the ones that count.
+Type=oneshot
+ExecStart=/usr/bin/systemctl start cotal-package-update@enable.service

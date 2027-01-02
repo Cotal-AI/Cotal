@@ -13,6 +13,8 @@
 // NESTED → run a command from a code-mode exec script for ~1s, which the rollout records once it ends;
 // STREAM → stream the reply as agent-message deltas before saving it;
 // WAITEND → hold the turn until FAKE_CODEX_END_MARK exists; default → complete.
+// SMOKE_ROLE_REQUEST:<uuid> → journal the turn and reply to that request through cotal_dm,
+// when FAKE_CODEX_ROLE_REQUESTS is set.
 //
 // Like the real thing, this fake is an MCP *client*: the cotal_* tools are not on the
 // websocket at all, they are fetched over the loopback HTTP endpoint named in its own
@@ -29,6 +31,10 @@ const DIED_MARK = `${logPath ?? "/tmp/fake-codex"}.died`;
 /** One-shot marker for FAKE_CODEX_DIE_BEFORE_MCP: only the FIRST incarnation dies, so the host's
  *  restart really does have a healthy successor to bring up. */
 const MCP_DIED_MARK = `${logPath ?? "/tmp/fake-codex"}.mcpdied`;
+/** The words the thread holds, one line for each prompt or steer. Codex keeps them when the turn fails or the process
+ *  dies in it, so they are in a file. */
+const HELD = `${logPath ?? "/tmp/fake-codex"}.held`;
+const hold = (input) => appendFileSync(HELD, JSON.stringify((input ?? []).map((i) => i.text ?? "").join("\n")) + "\n");
 const journal = (entry) => {
   if (logPath) appendFileSync(logPath, JSON.stringify(entry) + "\n");
 };
@@ -445,7 +451,7 @@ async function runTurn(text) {
           method: "turn/completed",
           params: {
             threadId: THREAD,
-            turn: { id: turnId, status: "failed", error: { message: "fake rate limit", codexErrorInfo: "rateLimitExceeded", willRetry: false } },
+            turn: { id: turnId, status: "failed", error: { message: '429 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443"}', codexErrorInfo: "rateLimitExceeded", willRetry: false } },
           },
         }) +
         "\n",
@@ -453,6 +459,12 @@ async function runTurn(text) {
     return;
   }
   notify("turn/started", { threadId: THREAD, turn: { id: turnId, status: "inProgress" } });
+  const requestLine = process.env.FAKE_CODEX_ROLE_REQUESTS === "1"
+    ? text.split("\n").find((line) => line.startsWith("[@") && line.includes("SMOKE_ROLE_REQUEST:")) : undefined;
+  const marker = requestLine && /\bSMOKE_ROLE_REQUEST:([a-f0-9-]{36})\b/.exec(requestLine)?.[1];
+  const attribution = requestLine && /^\[@[^\n]*?\] \[sender_id=("[^"\n]+") message_id=("[^"\n]+")\]/.exec(requestLine);
+  const requestId = attribution && JSON.parse(attribution[2]);
+  if (marker) journal({ ev: "roleTurnStarted", marker, requestId, turnId, pid: process.pid, at: Date.now() });
 
   if (text.includes("ACTIVITY-PROBE")) {
     const steps = [
@@ -559,7 +571,7 @@ async function runTurn(text) {
     notify("turn/started", { threadId: THREAD, turn: { id: solo, status: "inProgress" } });
     journal({ ev: "soloTuiTurn", id: solo });
     // What the human's agent does mid-turn (#5688): peek at the DM the host will not steer into a
-    // turn it did not start, then a clearing read, which must leave that DM to the turn loop.
+    // turn it did not start, which must leave that DM to the turn loop.
     const started = Date.now();
     let peeked;
     do {
@@ -567,10 +579,36 @@ async function runTurn(text) {
       peeked = await mcpCall("cotal_inbox", { peek: true }).catch((e) => ({ error: String(e) }));
     } while (!JSON.stringify(peeked).includes("stranded-during-tui") && Date.now() - started < 2500);
     journal({ ev: "soloPeek", res: peeked });
-    journal({ ev: "soloPull", res: await mcpCall("cotal_inbox", {}).catch((e) => ({ error: String(e) })) });
     await new Promise((r) => setTimeout(r, 300));
     notify("turn/completed", { threadId: THREAD, turn: { id: solo, status: "completed" } });
     return;
+  }
+  // SOLOREAD: the human's agent peeks until all 16 posts wait, reads them plainly, and reads again.
+  // OWNREAD: the same plain read in a turn the connector started, with one post waiting.
+  if (text.includes("SOLOREAD") || text.includes("OWNREAD")) {
+    const own = text.includes("OWNREAD");
+    const read = async (args) => mcpCall("cotal_inbox", args).catch((e) => ({ error: String(e) }));
+    const solo = `turn_read_${turnSeq}`;
+    if (!own) {
+      activeTurn = undefined;
+      notify("turn/completed", { threadId: THREAD, turn: { id: turnId, status: "completed" } });
+      await new Promise((r) => setTimeout(r, 200));
+      notify("turn/started", { threadId: THREAD, turn: { id: solo, status: "inProgress" } });
+    }
+    journal({ ev: own ? "ownReadTurn" : "soloReadTurn" });
+    const started = Date.now();
+    let peeked;
+    do {
+      await new Promise((r) => setTimeout(r, 100));
+      peeked = JSON.stringify(await read({ peek: true }));
+    } while (!peeked.includes(own ? "post-in-own-turn" : "handled-post-16.") && Date.now() - started < 5000);
+    journal({ ev: own ? "ownRead" : "soloRead", res: await read({}) });
+    if (!own) {
+      journal({ ev: "soloReadAgain", res: await read({}) });
+      await new Promise((r) => setTimeout(r, 1000));
+      notify("turn/completed", { threadId: THREAD, turn: { id: solo, status: "completed" } });
+      return;
+    }
   }
   if (text.includes("FOREIGN") && !foreignUsed) {
     // A turn this host did NOT start — what the attached TUI produces when a human types. The
@@ -615,6 +653,23 @@ async function runTurn(text) {
     notify("turn/plan/updated", { threadId: THREAD, turnId, explanation: null, plan: [{ step: "read", status: "completed" }, { step: `fix:${turnSeq}`, status: "inProgress" }] });
     await new Promise((r) => setTimeout(r, 150));
     rolloutRecord("response_item", { type: "custom_tool_call_output", call_id: `exec_${turnSeq}`, output: [{ type: "input_text", text: "Script completed" }] });
+  }
+  // KINDS: one started item of each kind of work, each with a made-up key in what it works on.
+  if (text.includes("KINDS")) {
+    const key = "private-canary-key";
+    const items = [
+      { type: "commandExecution", command: `curl -H 'x-api-key: ${key}' https://example.test`, cwd: "/w" },
+      { type: "fileChange", changes: [{ path: `/w/${key}.txt`, kind: { type: "add" }, diff: key }] },
+      { type: "webSearch", query: key, action: { type: "search", query: key } },
+      { type: "mcpToolCall", server: "files", tool: "read_file", arguments: { path: `/w/${key}` } },
+    ];
+    for (const [i, item] of items.entries()) {
+      const started = { ...item, id: `kind_${turnSeq}_${i}`, status: "inProgress" };
+      notify("item/started", { threadId: THREAD, turnId, item: started });
+      await new Promise((r) => setTimeout(r, 700));
+      notify("item/completed", { threadId: THREAD, turnId, item: { ...started, status: "completed" } });
+    }
+    journal({ ev: "kindsEnded", turnId, at: Date.now() });
   }
   // NESTED: app-server reports the script's command as item/started when it starts, and the rollout
   // records it only as an item_completed once it ends.
@@ -680,6 +735,16 @@ async function runTurn(text) {
     journal({ ev: "died", turnId });
     process.exit(3);
   }
+  if (marker && attribution) {
+    try {
+      const { httpStatus, body } = await mcpCall("cotal_dm", {
+        to: JSON.parse(attribution[1]), replyTo: requestId, text: `SMOKE_ROLE_ANSWER:${marker}`,
+      });
+      journal({ ev: "roleAnswerTool", marker, turnId, httpStatus, ok: body?.result?.isError !== true && Boolean(body?.result) });
+    } catch {
+      journal({ ev: "roleAnswerTool", marker, turnId, ok: false });
+    }
+  }
   journal({ ev: "saved", turnId, at: Date.now() });
   rolloutRecord("response_item", {
     type: "message",
@@ -698,6 +763,7 @@ async function runTurn(text) {
   });
   activeTurn = undefined;
   notify("turn/completed", { threadId: THREAD, turn: { id: turnId, status: "completed" } });
+  if (marker) journal({ ev: "roleTurnEnded", marker, turnId, pid: process.pid, at: Date.now() });
 }
 
 // One websocket frame is a complete unit (no partial message carries across frames), but it may
@@ -755,9 +821,11 @@ function onChunk(d) {
           reply(id, { thread: { id: randomUUID() }, model: "fake-model" });
           break;
         }
-        // A resumed thread starts its MCP servers with the new app-server's configuration.
+        // A resumed thread starts its MCP servers with the new app-server's configuration. A suite can
+        // name the approval policy it reports in a file beside the log.
+        const resumed = logPath && existsSync(`${logPath}.resume-approval`) ? readFileSync(`${logPath}.resume-approval`, "utf8") : undefined;
         reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model",
-          approvalPolicy: params?.approvalPolicy ?? "never",
+          approvalPolicy: resumed ?? params?.approvalPolicy ?? "never",
           sandbox: { type: ({ "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" })[params?.sandbox] ?? "workspaceWrite" } });
         notify("mcpServer/startupStatus/updated", { threadId: THREAD, name: "cotal", status: "ready", error: null });
         if (process.env.FAKE_CODEX_DIE_ALWAYS === "1") setTimeout(() => process.exit(4), 150);
@@ -770,6 +838,23 @@ function onChunk(d) {
           write({ jsonrpc: "2.0", id, error: { code: -32601, message: `unhandled: ${method}` } });
         }
         break;
+      // FAKE_CODEX_BACKGROUND names a JSON file: `terminals`, the other `loaded` threads, `children` rows and
+      // `childTerminals`, which every thread but the seat's own lists.
+      case "thread/backgroundTerminals/list":
+      case "thread/loaded/list":
+      case "thread/list": {
+        const file = process.env.FAKE_CODEX_BACKGROUND;
+        if (!file || !existsSync(file)) { write({ jsonrpc: "2.0", id, error: { code: -32601, message: `unhandled: ${method}` } }); break; }
+        const work = JSON.parse(readFileSync(file, "utf8"));
+        reply(id, { data: method === "thread/list" ? work.children ?? [] : method === "thread/loaded/list" ? [THREAD, ...(work.loaded ?? [])] : (params?.threadId === THREAD ? work.terminals : work.childTerminals) ?? [], nextCursor: null });
+        break;
+      }
+      case "thread/turns/list": {
+        const held = existsSync(HELD) ? readFileSync(HELD, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).reverse() : [];
+        const from = Number(params?.cursor ?? 0), to = from + params.limit;
+        reply(id, { data: held.slice(from, to).map((words, i) => ({ id: `held_${from + i}`, itemsView: "full", items: [{ type: "userMessage", content: [{ type: "text", text: words }] }] })), nextCursor: to < held.length ? String(to) : null });
+        break;
+      }
       case "thread/start":
         reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model",
           approvalPolicy: params?.approvalPolicy ?? "never",
@@ -842,6 +927,7 @@ function onChunk(d) {
           write({ jsonrpc: "2.0", id, error: { code: -32000, message: "transient: try again" } });
           break;
         }
+        hold(params?.input);
         if (text.includes("NOSTART")) {
           // Accept the turn (so the host CLAIMS it from this response) but never emit
           // `turn/started`; then terminate it. A host that needs both events to close its ledger
@@ -990,6 +1076,7 @@ function onChunk(d) {
           break;
         }
         // Codex answers with the turn the words went into (TurnSteerResponse).
+        hold(params?.input);
         journal({ ev: "steered", turnId: activeTurn, input: params?.input });
         reply(id, { turnId: activeTurn });
         if (steerWaiter) setTimeout(steerWaiter, 50);

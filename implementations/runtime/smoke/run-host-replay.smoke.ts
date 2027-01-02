@@ -46,6 +46,7 @@ import {
   replayRunJournal,
   newTakeoverId,
   activateRun,
+  createRunSpec,
   presenceBucket,
   compileContract,
   TURN_INPUT_SCHEMA,
@@ -88,7 +89,7 @@ import {
   type RunHostPlanes,
   type RunStatusView,
 } from "../../../packages/core/dist/index.js";
-import { ENGINE_LANGUAGE_VERSION, journalEntryKeyString, type JournalEntry } from "@cotal-ai/lang";
+import { ENGINE_LANGUAGE_VERSION, journalEntryKeyString, resolvePins, type JournalEntry } from "@cotal-ai/lang";
 import { cotalLangRunHost } from "../src/run-host.js";
 import { resolveCheckpoint } from "../src/resolve-checkpoint.js";
 import { createRunScopeAuthority } from "../src/run-scope-authority.js";
@@ -568,12 +569,15 @@ try {
     }
   };
   const PULL_SUBJECT = `$JS.API.CONSUMER.MSG.NEXT.${wfjStreamName(SPACE)}.`;
+  const CREATE_SUBJECT = `CREATE.${wfjStreamName(SPACE)}.`;
   /** A relay the suite owns between the mediator's connection and the broker. Armed, it swallows the
-   *  chosen pull request for the journal stream, destroys every socket and refuses every redial
-   *  until the suite heals it. */
+   *  first pull request of the chosen journal read, destroys every socket and refuses every redial
+   *  until the suite heals it. A read creates its consumer and then opens several pulls, so a new
+   *  read is the first pull after a create. */
   const pullRelay = async () => {
     const sockets = new Set<Socket>();
-    let armedIn = 0, down = false, pulls = 0;
+    let armedIn = 0, down = false, pulls = 0, created = false;
+    let keepConnected = false;
     let cutAt: number | undefined;
     const server = createServer((client) => {
       if (down) { client.destroy(); return; }
@@ -588,14 +592,20 @@ try {
       client.on("data", (bytes: Buffer) => {
         const text = tail + bytes.toString("latin1");
         tail = text.slice(-(PULL_SUBJECT.length - 1));
+        if (text.includes(CREATE_SUBJECT)) created = true;
         if (text.includes(PULL_SUBJECT)) {
           pulls += 1;
-          if (armedIn > 0) {
+          if (keepConnected && cutAt !== undefined) return;
+          const begins = created;
+          created = false;
+          if (begins && armedIn > 0) {
             armedIn -= 1;
             if (armedIn === 0) {
-              down = true;
               cutAt = Date.now();
-              for (const s of sockets) s.destroy();
+              if (!keepConnected) {
+                down = true;
+                for (const s of sockets) s.destroy();
+              }
               return;
             }
           }
@@ -608,8 +618,8 @@ try {
     if (address === null || typeof address === "string") throw new Error("relay has no TCP address");
     return {
       url: `nats://127.0.0.1:${address.port}`,
-      /** The `nth` journal pull from now is swallowed and cut; the ones before it pass. */
-      arm: (nth = 1) => { armedIn = nth; },
+      /** The `nth` journal read from now is cut at its first pull; the ones before it pass. */
+      arm: (nth = 1, silence = false) => { armedIn = nth; keepConnected = silence; },
       heal: () => { down = false; },
       pulls: () => pulls,
       cutAt: () => cutAt,
@@ -632,8 +642,8 @@ try {
     e === undefined ? "no entry" : e.state === "pending" ? "pending" : `settled ${e.status} ${e.error?.code ?? ""} ${e.error?.message.slice(0, 100) ?? ""}`.trim();
 
   // (a) the read is cut: the drive's mediator link dies at the second step's own journal read.
-  // The retry's notice goes to the process's stderr, so it is read from there.
-  const NOTICE = "reading the run's journal before spawn";
+  // The notice of the wait goes to the process's stderr, so it is read from there.
+  const waitNotice = (runId: string): string => `run ${runId}: the broker is out of reach`;
   const notes: string[] = [];
   const originalError = console.error;
   console.error = (...args: unknown[]) => { notes.push(args.map(String).join(" ")); originalError(...args); };
@@ -651,11 +661,10 @@ try {
     openHold();
     c("the relay saw the drive's next journal read and cut there (never saw a pull request)",
       await waitFor(() => relay.cutAt() !== undefined, 15_000), { pulls: relay.pulls() });
-    // The read ends on its client deadline about 20s after the cut, and the drive reads again. The
-    // link comes back after the first notice of that retry, so the second read is answered.
-    const noticed = await waitFor(() => notes.some((line) => line.includes(NOTICE)), 45_000);
-    c("the drive reported that its journal read reached its client deadline and was read again",
-      noticed, { notes: notes.slice(-3) });
+    // The read ends on its client deadline about 20s after the cut. The drive finds the broker out
+    // of reach and waits. The link comes back after the notice of that, so the second read is answered.
+    const noticed = await waitFor(() => notes.some((line) => line.includes(waitNotice(runId))), 45_000);
+    c("the drive reported that it waits for the broker to read its journal", noticed, { notes: notes.slice(-3) });
     relay.heal();
     const out = await withDeadline(drive.outcome, 90_000, "the drive whose journal read was cut");
     const rows = await spawnRows(runId);
@@ -701,9 +710,8 @@ try {
   }
 
   // (c) the read-back after a binding is cut: the handler is in flight, its seat is submitted and
-  // its binding is appended. A step's first journal pull is the read before its handler and its
+  // its binding is appended. A step's first journal read is the one before its handler and its
   // second is the read that checks the binding landed, so the second one from the gate opening is cut.
-  const READBACK_NOTICE = "reading the run's journal back after binding spawn";
   const readbackNotes: string[] = [];
   console.error = (...args: unknown[]) => { readbackNotes.push(args.map(String).join(" ")); originalError(...args); };
   const nextSeats = (): number => [...spawnAccepts.values()].filter((a) => String(a.name).startsWith("next-")).length;
@@ -732,9 +740,9 @@ try {
     const atCut = (await spawnRows(runId)).find((e) => e.name === "next");
     c("the cut landed on the read-back: the step's binding was already recorded and the step was still pending",
       atCut?.state === "pending" && typeof atCut.external?.goalId === "string", describeStep(atCut));
-    const noticed = await waitFor(() => readbackNotes.some((line) => line.includes(READBACK_NOTICE)) || drive.finished(), 45_000);
-    c("the drive reported that its read-back reached its client deadline and was read again",
-      noticed && readbackNotes.some((line) => line.includes(READBACK_NOTICE)), { notes: readbackNotes.slice(-3) });
+    const said = (): boolean => readbackNotes.some((line) => line.includes(waitNotice(runId)));
+    const noticed = await waitFor(() => said() || drive.finished(), 45_000);
+    c("the drive reported that it waits for the broker to read its journal back", noticed && said(), { notes: readbackNotes.slice(-3) });
     readbackRelay.heal();
     const out = await withDeadline(drive.outcome, 90_000, "the drive whose read-back was cut");
     const next = (await spawnRows(runId)).find((e) => e.name === "next");
@@ -751,6 +759,89 @@ try {
     await readbackMediator.nc.close().catch(() => { /* already closed */ });
     await readbackRelay.close().catch(() => { /* already closed */ });
   }
+
+  // With no pending pauses, the mediator replays once to seed memos, once to find pauses to
+  // rearm, and once to restore migrated seats. Each case cuts a different read on its own run. An
+  // attempt that is activated waits for the broker to come back. One whose link holds while the
+  // broker doesn't answer, and one that isn't activated yet, is released.
+  const resumeNotes: string[] = [];
+  const resumeWithReadCut = async (label: string, nth: number, pinned: boolean, silence = false) => {
+    const relay = await pullRelay();
+    const interrupted = await planesThrough(relay.url);
+    const runId = `timeout-${label}`;
+    const initial = { holder: "manager.first", epoch: 1, fencingToken: 1, takeoverId: newTakeoverId() };
+    const lease = { holder: `manager.${label}`, epoch: 2, fencingToken: 2, takeoverId: newTakeoverId() };
+    const source = 'log("the resumed program ran")';
+    const logs: string[] = [];
+    let heartbeatMissed = false;
+    try {
+      if (silence) {
+        const get = interrupted.js.consumers.get.bind(interrupted.js.consumers);
+        interrupted.js.consumers.get = async (...args) => {
+          const consumer = await get(...args);
+          const fetch = consumer.fetch.bind(consumer);
+          consumer.fetch = async (...fetchArgs) => {
+            // A shorter heartbeat period distinguishes the client signal from the replay's silence deadline.
+            const messages = await fetch({ ...fetchArgs[0], idle_heartbeat: 500 } as Parameters<typeof fetch>[0]);
+            void (async () => {
+              for await (const event of messages.status()) {
+                if (event.type === "heartbeats_missed") heartbeatMissed = true;
+              }
+            })();
+            return messages;
+          };
+          return consumer;
+        };
+      }
+      const createdAt = Date.now();
+      await activateRun(js, jsm, { space: SPACE, runId, ...initial, at: createdAt, expect: "new" });
+      if (pinned) await createRunSpec(kv, EP, runId, { pins: resolvePins({ runId }, createdAt, ENGINE_LANGUAGE_VERSION), createdAt });
+      const admission = await admit(runId);
+      relay.arm(nth, silence);
+      const drive = cotalLangRunHost.drive(pinned ? driver : interrupted, {
+        mode: "existing", endpoint: EP, runId, source, lease, instanceId: MGR_IID, epoch: lease.epoch,
+        holder: { id: lease.holder, lifecycleUid: "u_hostreplay" }, defaultCheckpointTimeout: "1h", admission,
+        onLog: (line) => logs.push(line),
+      }, pinned ? interrupted : mediator);
+      const cut = await waitFor(() => relay.cutAt() !== undefined, 10_000);
+      // Observe the journal from another connection while the resume's read is still cut.
+      const { records } = await replayRunJournal(js, jsm, SPACE, runId, newTakeoverId());
+      const expected = pinned ? lease : initial;
+      const last = records.at(-1)?.record;
+      const waits = pinned && !silence;
+      const waited = waits && await waitFor(() => resumeNotes.some((line) => line.includes(waitNotice(runId))), 45_000);
+      if (waits) relay.heal();
+      const outcome = await withDeadline(drive.done, 40_000, `${label} resume`);
+      const status = (await readRunRecord(kv, EP, runId))?.status?.value.state;
+      const evidence = { cut, waited, heartbeatMissed, records, outcome, status, logs };
+      console.log(`  ${label}: ${JSON.stringify(evidence)}`);
+      c(`${label}: the intended fault ran and the journal has the expected activation`, cut
+        && records.length === (pinned ? 2 : 1) && last?.kind === "activation" && last.holder === expected.holder
+        && last.epoch === expected.epoch && last.fencingToken === expected.fencingToken, evidence);
+      if (waits) c(`${label}: the attempt says that it waits for the broker, and runs the program when the broker is back`,
+        waited && outcome?.status === "completed" && status !== "failed" && logs.length === 1 && logs[0]!.includes("the resumed program ran"), evidence);
+      else c(`${label}: the journal interruption releases the attempt without reporting a program failure`, outcome?.status === "released"
+          && /journal.*timed out|timed out.*journal/i.test(outcome.reason.message)
+          && (!pinned || /activation (?:was )?(?:recorded|landed)/i.test(outcome.reason.message))
+          && status !== "failed" && logs.length === 0, evidence);
+      if (silence) c(`${label}: the client reported missed pull heartbeats`, heartbeatMissed, evidence);
+    } finally {
+      await interrupted.nc.close();
+      await relay.close();
+    }
+  };
+
+  console.error = (...args: unknown[]) => { resumeNotes.push(args.map(String).join(" ")); originalError(...args); };
+  try {
+    await Promise.all([
+      resumeWithReadCut("missing-spec", 1, false),
+      resumeWithReadCut("adopted", 1, true),
+      resumeWithReadCut("rearm", 2, true),
+      resumeWithReadCut("restore-migrated-seats", 3, true),
+      resumeWithReadCut("missing-spec-heartbeats", 1, false, true),
+      resumeWithReadCut("adopted-heartbeats", 1, true, true),
+    ]);
+  } finally { console.error = originalError; }
 }
 } finally {
   await Promise.allSettled(terminals);
@@ -759,7 +850,7 @@ try {
   await nc.close();
 }
 
-const EXPECTED_CELLS = 40;
+const EXPECTED_CELLS = 54;
 const ran = ok + fail;
 console.log(`run-host-replay.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

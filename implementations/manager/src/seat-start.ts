@@ -1,54 +1,51 @@
-import type { ExecutionConnector } from "./execution-connector.js";
+import { buildManagedLaunch, launchOptionsRefusal, type ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkillStack, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, resolveSkillStacks, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
+import { CLAUDE_FIRST_RUN_NOTICE, agentEnrollmentLabel, agentFilePath, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, mayFetchArtifacts, takesStarterFiles, withCapabilities, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
+import { keepLaunchOptions } from "./kept-launch-options.js";
+import { checkEventStartupName, LegacyEventCountPermissionError } from "./event-startup-name.js";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, personaSkillChoice, prepareSeatSkills, previewSeatSkills, type SkillChoice, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
+import type { LaunchCaller } from "./full-access.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
+import { otherPerson } from "./other-person.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
-import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
+import { removeSeatStore } from "@cotal-ai/core/seat-store";
+import { awaitControlWakeStatus, awaitSeatOver, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
+import { inlineOpenCodePermissionForLaunch } from "./inline-opencode-permission.js";
+import { clearSupersededHostRestartDrop } from "./host-restart-drops.js";
+import { beginSeatEnding, bindSeatEnding, runEnding, trackSeatEnding, type EndingLaunch } from "./seat-ending.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
-import { withTimeout } from "./manager-timeout.js";
 import { enrolledAcl } from "./remote-authority.js";
 import { checkSeatRecordLaunch, HeldSeatRecordError, reportHeldSeatRecord, supervisePolicy } from "./resume.js";
 import type { TeardownTarget } from "./retirement.js";
-import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
-import { watchConnectorHolder } from "./seat-custody.js";
-import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
+import { saysExited, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
+import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
+import { reopensStoppedRun, watchConnectorHolder } from "./seat-custody.js";
+import { endFailedStart, startupFailureDetail } from "./start-failure.js";
+import { hostOnlyChoice, resumeRefusal } from "./start-refusals.js";
+import { goneAppCopy, launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readChannelMode } from "./plugin-channel-mode.js";
+import { resolveSeatChannels } from "./starter-channel-access.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
-import { activateStaticLifecycle, casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
+import { activateStaticLifecycle, takeStaticSlot } from "./static-lifecycle.js";
 import type { TranscriptClaim } from "./transcript-receive.js";
 import type { ProvisionedUserAgent } from "./user-provision.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
-class LegacyEventCountPermissionError extends Error {}
-
-async function startupFailureDetail(a: ManagedAgent, outcome: "failed" | "exited"): Promise<string> {
-  const failure = outcome === "failed" ? "startup confirmation failed" : "the seat exited before startup confirmation completed";
-  try {
-    // The startup watch can report failure before the runtime records the diagnostic on exit.
-    if (a.handle.waitForExit)
-      await withTimeout(a.handle.waitForExit(), 10_000, "seat exit was not confirmed within 10000ms");
-    const diagnostic = a.handle.exitInfo?.()?.diagnostic?.replace(/\p{Cs}/gu, "\uFFFD");
-    if (diagnostic) return `${a.name}: ${diagnostic}`;
-  } catch (error) {
-    return `${a.name}: ${failure}; ${rejectionText(error).replace(/\p{Cs}/gu, "\uFFFD")}. See the manager log.`;
-  }
-  return `${a.name}: ${failure}. See the manager log.`;
-}
 
 function clearStagedForkSource(launchOpts: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
-  if (launchOpts.resumeSource?.snapshot !== undefined) {
+  if (launchOpts.resumeSource?.snapshot !== undefined || launchOpts.resumeSource?.snapshotFile !== undefined) {
     // The connector has staged its one-shot launch artifact. Recovery reopens the new native
     // session using the destination checkpoint; it must never replay or retain the source.
+    launchOpts.resumeSource.snapshotFile?.close();
     delete launchOpts.resumeSource;
     delete launchOpts.resumeFromHandle;
     delete launchOpts.resume;
@@ -57,22 +54,23 @@ function clearStagedForkSource(launchOpts: LaunchOpts, hostFields: Pick<LaunchOp
   }
 }
 
-// Reject an unsupported resume before the reserve/mint, so it cannot provision creds + durables
-// and then throw at buildLaunch. The launch builder remains the backstop.
-function resumeRefusal(connector: ExecutionConnector, agent: string, resume: string | undefined): ControlReply | undefined {
-  if (resume && !connector.supportsResume && !(connector.supportsSnapshotFork && isSessionHandle(resume)))
-    return { ok: false, error: `${agent} connector does not support resuming an existing session (resume)` };
-}
+type PersonaGrant = Pick<AgentDef, "subscribe" | "allowSubscribe" | "allowPublish" | "endpoints">;
 
-/** Why a runtime that starts seats outside this host (`delegatedBy`) cannot take `opts`: a choice
- *  only this host can honour. Undefined when there is none. */
-function hostOnlyChoice(opts: StartAgentOpts, delegatedBy: string): string | undefined {
-  if (opts.resume) return `${delegatedBy}, so it cannot resume a session held on this host (resume)`;
-  if (opts.autoName) return `${delegatedBy}, so it cannot label the seat from its first message (autoName)`;
-  if (opts.resolved?.continuity === "exact") return `${delegatedBy}, so it cannot reopen a session held on this host (continuity: exact)`;
-  if (typeof opts.cwd === "string" && opts.cwd !== "")
-    return `${delegatedBy}, so it cannot run in a directory on this host's filesystem (cwd); the seat runs in its runtime resource's own directory`;
-  return undefined;
+function makeCatalogCopy(def: AgentDef | undefined, fields: AgentDef, grant: PersonaGrant): AgentDef {
+  return {
+    ...fields,
+    description: def?.description,
+    tags: def?.tags,
+    persona: def?.persona,
+    stacks: def?.stacks,
+    skills: def?.skills,
+    operatingModel: def?.operatingModel,
+    subscribe: [...(grant.subscribe ?? [])],
+    allowSubscribe: [...(grant.allowSubscribe ?? [])],
+    allowPublish: [...(grant.allowPublish ?? [])],
+    capabilities: def?.capabilities && [...def.capabilities],
+    endpoints: copyPersonaEndpoints(grant.endpoints?.length ? grant.endpoints : undefined),
+  };
 }
 
 /** The {@link SeatLaunch} methods {@link SeatStart.startActive} calls. Each is read at call time. */
@@ -87,6 +85,9 @@ export interface SeatStartLaunch {
   staticSpawnBound: (...args: Parameters<SeatLaunch["staticSpawnBound"]>) => ReturnType<SeatLaunch["staticSpawnBound"]>;
   spawnBoundRefusal: (...args: Parameters<SeatLaunch["spawnBoundRefusal"]>) => ReturnType<SeatLaunch["spawnBoundRefusal"]>;
   managedStaticInstanceReads: (...args: Parameters<SeatLaunch["managedStaticInstanceReads"]>) => ReturnType<SeatLaunch["managedStaticInstanceReads"]>;
+  defaultCapabilities: (...args: Parameters<SeatLaunch["defaultCapabilities"]>) => ReturnType<SeatLaunch["defaultCapabilities"]>;
+  runFileCapability: (...args: Parameters<SeatLaunch["runFileCapability"]>) => ReturnType<SeatLaunch["runFileCapability"]>;
+  teamCapabilities: (...args: Parameters<SeatLaunch["teamCapabilities"]>) => Promise<string[] | undefined>;
 }
 
 /** The agent-start path: admission, grant, launch, readiness and the rollback of a failed start. */
@@ -129,6 +130,41 @@ export class SeatStart {
       return `${managed.name} joined, but its exact host session could not be bound for supervised recovery: ${rejectionText(error)}`;
     }
   }
+
+  private async recordReadySeat(
+    managed: ManagedAgent, connector: ExecutionConnector, exact: boolean, reopenSession: string | undefined, hooks?: SpawnHooks,
+  ): Promise<ControlReply | undefined> {
+    if (managed.restart) {
+      const unbound = await this.armSpawnedSeat(managed, connector, exact, reopenSession, managed.launch.cwd);
+      if (unbound !== undefined) {
+        this.stopAndTrack(managed, "session-bind-failed");
+        await hooks?.onOutcome?.({ kind: "failed", cause: "session-not-proven", data: { error: unbound } });
+        return { ok: false, error: unbound };
+      }
+    }
+    if (managed.restart?.policy) {
+      try {
+        this.seatCustody.recordSeat(managed);
+      } catch (error) {
+        if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
+        else return await this.failSuperviseRecord(managed, error, hooks);
+      }
+    } else this.seatCustody.refreshSeatRecord(managed);
+    this.sessionRecovery.confirmRecordedRun(managed);
+    return undefined;
+  }
+
+  private journalNewRun(spec: ScopedLaunchSpec & EndingLaunch, seat: Omit<ManagedAgent, "handle">, once: boolean, placed: () => void): void {
+    const { workspaceRoot: root, space } = this.config;
+    const ending = this.meshMode === "open" ? undefined : beginSeatEnding(root, space, this.managerInstanceId, seat.lifecycleUid, once);
+    spec[runEnding] = ending;
+    spec[beforeWorkScopeLaunch] = (reference, pid) => {
+      placed();
+      this.seatCustody.recordStartingWork(seat, reference, pid);
+      if (seat.keepAfterHostRestart) bindSeatEnding(ending, root, space, seat.name, seat.lifecycleUid);
+    };
+  }
+
   private awaitReadiness(...args: Parameters<Manager["awaitReadiness"]>): ReturnType<Manager["awaitReadiness"]> { return this.deps.awaitReadiness(...args); }
   private awaitStartupOutcome(...args: Parameters<Manager["awaitStartupOutcome"]>): ReturnType<Manager["awaitStartupOutcome"]> { return this.deps.awaitStartupOutcome(...args); }
   private capabilityRefusal(...args: Parameters<Manager["capabilityRefusal"]>): ReturnType<Manager["capabilityRefusal"]> { return this.deps.capabilityRefusal(...args); }
@@ -181,13 +217,15 @@ export class SeatStart {
   }
 
   private async recordIdleWake(managed: ManagedAgent, startup: StartupOutcome, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> {
+    const stopped = (): boolean => managed.terminalizing === true || this.leaseStopping;
+    const ended = (): boolean => saysExited(managed.handle);
     let channelUpdate = managed.control && (startup === "ready" || startup === "confirmed")
       ? await reconcileControlWakeChannel(managed.control, startup === "confirmed").then(
           (status) => ({ status }), (error) => ({ error: rejectionText(error) }))
       : undefined;
     const reconciled = channelUpdate && "status" in channelUpdate ? channelUpdate.status : undefined;
     let wake = managed.control && startup === "ready" && reconciled && !reconciled.commandReaderAttached
-      ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS))
+      ? await awaitControlWakeStatus(managed.control, launchedAt + Math.max(readinessTimeoutMs, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS), () => stopped() || ended())
       : reconciled ?? (managed.control ? await controlWakeStatus(managed.control).catch(() => undefined) : undefined);
     if (channelUpdate && !("error" in channelUpdate)) {
       const expected = startup === "confirmed";
@@ -197,20 +235,38 @@ export class SeatStart {
         ? `Channel state became ${wake.channelActive ? "active" : "off"} after startup established ${expected ? "active" : "off"}`
         : "the final Channel state could not be proved" };
     }
-    managed.startupDiagnostics = this.startupDiagnostics(startup, wake);
     const updateError = channelUpdate && "error" in channelUpdate ? channelUpdate.error : undefined;
+    if (updateError) await awaitSeatOver(() => stopped() || ended());
+    // A stop during these reads has its own terminal: neither a success nor a wake failure is said over it.
+    if (stopped()) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${managed.name} was stopped before its startup ended` }; }
+    managed.startupDiagnostics = this.startupDiagnostics(startup, wake);
     if (updateError) managed.startupDiagnostics.commandReaderReason = updateError;
     if (startup === "pending") {
       managed.startupDiagnostics.commandReaderReason = "startup outcome is pending, so idle-wake startup proof was not taken";
       return undefined;
     }
     if (!updateError && (startup !== "ready" || wake?.commandReaderAttached)) return undefined;
+    // An agent whose program has ended is not one that merely can't be woken.
+    if (ended()) return this.refuseEndedStart(managed, "exited", hooks);
     const reason = updateError ? `the connector did not accept the startup Channel state: ${updateError}`
       : wake?.commandReaderReason ?? "the command reader did not attach before the startup bound ended";
     const error = `${managed.name} joined, but it has no proven idle wake: channels were not confirmed and ${claudeWakeRemedy(reason)}`;
     this.watchExit(managed);
-    this.stopAndTrack(managed, "idle-wake-unavailable");
-    await hooks?.onOutcome?.({ kind: "failed", data: { error } });
+    if (managed.once) this.endOnceBeforeServe(managed, "launch-failed", "launch-failed");
+    else this.stopAndTrack(managed, "idle-wake-unavailable");
+    // A reader that is attached, or a Channel that a confirmed startup leaves active, can wake the agent. The failed check then has no cause of its own.
+    const wakes = wake?.commandReaderAttached || (startup === "confirmed" && wake?.channelActive);
+    await hooks?.onOutcome?.({ kind: "failed", ...(wakes ? {} : { cause: "wake-not-proven" }), data: { error } });
+    return { ok: false, error };
+  }
+
+  /** Refuse a start whose program ended, or was stopped by its startup watch, after the agent joined, with what the program said last. */
+  private async refuseEndedStart(managed: ManagedAgent, startup: "failed" | "exited", hooks?: SpawnHooks): Promise<ControlReply> {
+    const error = await startupFailureDetail(managed, startup);
+    if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error }; }
+    this.watchExit(managed);
+    if (managed.once) this.endOnceBeforeServe(managed, "launch-failed", "launch-failed");
+    await hooks?.onOutcome?.({ kind: "failed", cause: "startup-not-confirmed", data: { error } });
     return { ok: false, error };
   }
 
@@ -223,6 +279,24 @@ export class SeatStart {
     }
     if (connector.idleWakeNeedsConfirmed === undefined) return this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
     return undefined;
+  }
+
+  /** A once seat whose connector needs a confirmed startup is served on that outcome. A seat that
+   *  opened its input screen has no channel; its task can still wake it where the connector has
+   *  another route, which it then proves as a standing seat does. Any other outcome ends it like a
+   *  seat that never joined: stopped before the failed terminal, and its task, never served,
+   *  cancelled with the verdict. */
+  private async onceStartupRefusal(connector: ExecutionConnector, managed: ManagedAgent, launchedAt: number, readinessTimeoutMs: number, hooks?: SpawnHooks): Promise<ControlReply | undefined> {
+    const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
+    if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${managed.name} was stopped before its startup ended` }; }
+    if (startup === "confirmed") return undefined;
+    if (startup === "ready" && connector.idleWakeNeedsConfirmed === undefined && connector.idleWakeProofRequired !== undefined) return this.recordIdleWake(managed, startup, launchedAt, readinessTimeoutMs, hooks);
+    const watch = { ready: "opened its input screen without the prompt", failed: "failed", exited: "saw the seat exit", pending: "had not ended" }[startup];
+    const error = `${managed.name} joined, but ${connector.onceNeedsConfirmed}: its startup watch ${watch}, so it cannot take a once task and does not keep running`;
+    this.watchExit(managed);
+    this.endOnceBeforeServe(managed, "launch-failed", "launch-failed");
+    await hooks?.onOutcome?.({ kind: "failed", cause: "startup-not-confirmed", data: { error } });
+    return { ok: false, error };
   }
 
   // The SeatLaunch methods startActive calls, under their SeatLaunch names.
@@ -278,14 +352,29 @@ export class SeatStart {
     return undefined;
   }
 
-  private async prepareResume(connector: ExecutionConnector, agent: string, launch: LaunchOpts & { cwd: string }, exact: boolean, resumeFromHandle: boolean): Promise<string | undefined> {
+  private async prepareResume(connector: ExecutionConnector, agent: string, launch: LaunchOpts & { cwd: string }, exact: boolean, resumeFromHandle: boolean,
+    start: Pick<LaunchCaller, "caller"> & { runtime: ExecutionRuntime; carried: TranscriptClaim | undefined }): Promise<string | undefined> {
     const reopenSession = exact ? readContinuityAssignment(this.config.workspaceRoot, {
       space: this.config.space, name: launch.name, connector: agent, cwd: launch.cwd,
     }) : undefined;
-    if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation) {
-      await connector.buildLaunch({ ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
-        prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
+    if (start.runtime.spawnDelegated) {
+      // Such a runtime runs `cotal spawn` on another computer. That names no managed folder and doesn't ask for that computer's choice,
+      // so a seat that needs it can't start there. It is refused here, before anything is provisioned.
+      if (await connector.needsFullAccess?.({ ...launch, cwd: undefined }) === true)
+        throw new Error(`runtime "${start.runtime.kind}" starts agents on another computer, where an agent with Full access needs a terminal. Leave out seat-mode, or choose another runtime.`);
+    } else {
+      // Asked here so that a launch this computer refuses provisions nothing, and once more as it starts. The connector hears of a carried
+      // conversation both times, because that can decide whether the seat may have it.
+      launch.fullAccess = await this.deps.fullAccess(connector,
+        { ...launch, ...(start.carried && { carried: { transcript: start.carried.path, cwd: launch.cwd } }) }, { caller: start.caller, preflight: true });
     }
+    const checked = { ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
+      prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined };
+    const validates = (resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation;
+    if (validates) await buildManagedLaunch(connector, { ...checked, validateOnly: true });
+    if (connector.preflightLaunch && !start.runtime.spawnDelegated) await connector.preflightLaunch(checked, launch.cwd);
+    // Both looks take a moment, in which the placement can have changed.
+    if (validates || connector.preflightLaunch) this.seatCustody.assertPlacementAllowed();
     return reopenSession;
   }
 
@@ -323,7 +412,7 @@ export class SeatStart {
       // A delegated launch's spawner is the user's principal, never the composition root's call.
       spawner = opts.delegatedIntent.parent;
     }
-    const persona = await this.spawnPersona(opts, spawner, authenticatedCaller);
+    const persona = await this.spawnPersona(opts, spawner, authenticatedCaller, true);
     if ("error" in persona) return { ok: false, error: persona.error, ...(persona.code ? { code: persona.code } : {}) };
     const { ref, def, agent, inline } = persona;
     // An inline persona's file is its snapshot, written once the lifecycle uid is final; until then
@@ -345,7 +434,8 @@ export class SeatStart {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", error, undefined, "not-executed");
       return { ok: false, error };
     }
-    const connectorLaunchRestriction = await connector.launchUnavailable?.({ cwd: this.config.workspaceRoot, resume: opts.resume });
+    // The connector speaks of this computer. Where the runtime starts the agent on another one, that one asks its own.
+    const connectorLaunchRestriction = runtime.spawnDelegated ? undefined : await connector.launchUnavailable?.({ cwd: this.config.workspaceRoot, resume: opts.resume });
     if (connectorLaunchRestriction) {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", connectorLaunchRestriction, undefined, "not-executed");
       return { ok: false, error: connectorLaunchRestriction };
@@ -354,7 +444,7 @@ export class SeatStart {
     // the check beside the reservation is binding.
     const run = await this.spawnRun(authenticatedCaller, opts.runId);
     if (run !== undefined && "refused" in run) return { ok: false, error: `spawn: ${run.refused}` };
-    const bound = await this.staticSpawnBound(authenticatedCaller, run);
+    const bound = await this.staticSpawnBound(authenticatedCaller, run, hooks?.beforeEffect !== undefined);
 
     const readinessTimeoutMs = connector.readinessTimeoutMs ?? this.config.readinessTimeoutMs;
     if (!Number.isSafeInteger(readinessTimeoutMs) || readinessTimeoutMs <= 0)
@@ -374,7 +464,7 @@ export class SeatStart {
 
     // Check the harness before reserving a slot or minting. A missing `claude` or `opencode`
     // binary is named here rather than discovered at process spawn. There is no fallback.
-    const harness = this.parts.harnessResolution.launchHarness(connector);
+    const harness = this.parts.harnessResolution.launchHarness(connector, runtime.spawnDelegated !== undefined);
     if ("refusal" in harness) return { ok: false, error: this.harnessUnavailableError(harness.refusal, opts.route) };
     const refusedResume = resumeRefusal(connector, agent, opts.resume);
     if (refusedResume) return refusedResume;
@@ -423,6 +513,7 @@ export class SeatStart {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", error, undefined, "not-executed");
       return { ok: false, error };
     }
+    using _liveFork = { [Symbol.dispose]: () => hostFields.resumeSource?.snapshotFile?.close() };
     const delegatedRefused = runtime.spawnDelegated ? this.delegatedRefusal(runtime, opts, hostFields) : undefined;
     if (delegatedRefused) return { ok: false, error: delegatedRefused };
 
@@ -460,18 +551,20 @@ export class SeatStart {
     let endpoints: EpCapability[] = [];
     let model = opts.model;
     let variant = opts.variant;
-    // The persona's skill stacks. A manifest launch has no slot for them, so its seats carry none.
-    let stackNames: string[] | undefined;
+    let skillChoice: SkillChoice = {};
     let launchOptions = opts.launchOptions;
     let prompt = opts.prompt;
     // The read set the persona and the overrides name, before `join` adds to it: what a saved copy keeps.
     let ownSubscribe: string[] | undefined;
+    let mayDelegateEvents = true;
+    let requestedEnrollmentChannels: { allowSubscribe: string[]; allowPublish?: string[] } | undefined;
     if (opts.resolved) {
       // A manifest launch is the access + identity authority: imperative overrides arriving
       // alongside `resolved` are a caller contract error, not something to merge (no fallbacks).
-      if (opts.subscribe || opts.allowSubscribe || opts.allowPublish || opts.join || opts.callerAcl || opts.prompt || opts.shareTools || opts.identity)
-        return { ok: false, error: "a manifest launch (resolved) rejects imperative overrides (identity/subscribe/allow*/join/callerAcl/prompt/shareTools)" };
+      if (opts.subscribe || opts.allowSubscribe || opts.allowPublish || opts.join || opts.callerAcl || opts.callerCapabilities || opts.files !== undefined || opts.prompt || opts.shareTools || opts.identity)
+        return { ok: false, error: "a manifest launch (resolved) rejects imperative overrides (identity/subscribe/allow*/join/callerAcl/callerCapabilities/files/prompt/shareTools)" };
       const r = opts.resolved;
+      skillChoice = personaSkillChoice(r);
       identityName = r.name;
       role = opts.role ?? r.role;
       subscribe = r.subscribe;
@@ -492,35 +585,19 @@ export class SeatStart {
       // COTAL_NAME below, so the presence identity and its credential can't diverge.
       identityName = opts.identity ?? def.name;
       role = opts.role ?? def.role;
-      // Flags > persona file — the same precedence as foreground `cotal spawn`, so the two launch
-      // paths of the merged grammar can't diverge. One source feeds BOTH the minted creds and the
-      // connector env below.
-      // A persona that names no channel field at all is scoped to its spawner's ACL (`callerAcl`,
-      // when the door sent one). The spawner's own event channel is dropped from it: that plane is
-      // foreign to the child, and the guard below refuses any spawn that asks for one. The joined
-      // set is never copied from the spawner: a helper starts on what its persona lists plus what
-      // the caller passes in `join`, and nothing else. The ACL is the caller's own report, so on a
-      // static mesh it is clamped to what the caller's evidence shows it holds, and a caller with
-      // no evidence gets no default at all.
-      const personaNamesChannels = def.subscribe !== undefined || def.allowSubscribe !== undefined || def.allowPublish !== undefined;
-      const heldChannels = (field: "allowSubscribe" | "allowPublish", channels: string[]) => {
-        const own = channels.filter((ch) => eventChannelPrincipal(ch) === null);
-        return bound.kind === "bounded" ? own.filter((ch) => grantOverreach(this.config.space, bound.caller, bound.ceiling, { [field]: [ch] }, channelMode.enabled).length === 0) : own;
-      };
-      let scoped: { allowSubscribe: string[]; allowPublish: string[] } | undefined;
       try {
-        scoped = !personaNamesChannels && opts.callerAcl && bound.kind !== "none" ? {
-          allowSubscribe: heldChannels("allowSubscribe", opts.callerAcl.allowSubscribe),
-          allowPublish: heldChannels("allowPublish", opts.callerAcl.allowPublish),
-        } : undefined;
+        ({ ownSubscribe, subscribe, allowSubscribe, allowPublish, mayDelegateEvents } = await resolveSeatChannels(def, opts, {
+          userMode: this.userMode, hosted: this.remoteAuthority,
+          root: this.config.workspaceRoot, space: this.config.space, spawner,
+          admission: run?.admission, bound, pluginChannelsEnabled: channelMode.enabled,
+          caller: authenticatedCaller, adminReach: this.deps.epAdminReach,
+        }));
       } catch (e) {
-        return { ok: false, error: `callerAcl: ${rejectionText(e)}` };
+        if (def.channelAccess === "starter" && e instanceof EpEnvelopeError) return controlReplyFromThrown(e, rejectionText(e));
+        return def.channelAccess === "starter"
+          ? { ok: false, error: rejectionText(e), code: "permission-denied", outcome: "not-executed" }
+          : { ok: false, error: `callerAcl: ${rejectionText(e)}` };
       }
-      const base = opts.subscribe ?? def.subscribe;
-      ownSubscribe = base;
-      subscribe = opts.join?.length ? [...new Set([...(base ?? []), ...opts.join])] : base;
-      allowSubscribe = opts.allowSubscribe ?? def.allowSubscribe ?? scoped?.allowSubscribe ?? [];
-      allowPublish = opts.allowPublish ?? def.allowPublish ?? scoped?.allowPublish;
       capabilities = def.capabilities;
       personaEndpoints = copyPersonaEndpoints(def.endpoints);
       // A user-auth mesh grants endpoint access through the service owner's records, which a spawn
@@ -535,11 +612,14 @@ export class SeatStart {
       // reports the model ABSENT - a false "no model pinned" for a seat that has one.
       model = opts.model ?? def.model;
       variant = opts.variant ?? def.variant;
-      stackNames = def.stacks;
+      skillChoice = personaSkillChoice(def);
       launchOptions = mergeLaunchOptions(def.launchOptions, opts.launchOptions);
     }
-    let stacks: LaunchSkillStack[] | undefined;
-    try { stacks = resolveSkillStacks(connector.name, stackNames); }
+    const optionRefusal = launchOptionsRefusal(connector, { name: ref, configPath: opts.resolved ? opts.resolved.personaPath : configPath, launchOptions });
+    if (optionRefusal) return optionRefusal;
+    // Check before writing anything. Save the seat's skill list once its lifecycle is known.
+    let skills: LaunchSkills;
+    try { skills = previewSeatSkills(identityName, skillChoice); }
     catch (error) { return { ok: false, error: rejectionText(error) }; }
     // Resolved once for both branches, because this one list is granted, minted, recorded on the
     // launch and forwarded to the session, and each of those must read the list the provisioner does.
@@ -548,8 +628,17 @@ export class SeatStart {
     } catch (e) {
       return { ok: false, error: opts.resolved ? `launch agent: ${rejectionText(e)}` : `persona ${where}: ${rejectionText(e)}` };
     }
+    try {
+      capabilities = await this.withFilePermission(capabilities, def, opts, run, opts.callerCapabilities, bound, spawner, channelMode, authenticatedCaller);
+    } catch (e) {
+      return { ok: false, code: "unavailable", outcome: "not-executed", error: `spawn: the spawner's grant could not be read: ${rejectionText(e)}` };
+    }
     // Default events on where the connector supports them, unless the launch explicitly opts out.
-    const events = this.config.eventsRequired || opts.events === true || (opts.events !== false && !!connector.eventChannel);
+    if (!mayDelegateEvents && (this.config.eventsRequired || opts.events === true))
+      return { ok: false, error: "channelAccess: starter cannot arm events because the starter cannot post its own events.", code: "permission-denied", outcome: "not-executed" };
+    if (!mayDelegateEvents && opts.events === undefined && connector.eventChannel)
+      opts.eventsNotice = "Event streaming is off because the starter cannot post its own events.";
+    const events = mayDelegateEvents && (this.config.eventsRequired || opts.events === true || (opts.events !== false && !!connector.eventChannel));
     if (this.config.eventPayloadsWithheld && opts.eventPayloads === true)
       return { ok: false, error: "space policy withholds event payloads" };
     const eventPayloads = !this.config.eventPayloadsWithheld && (opts.eventPayloads ?? def?.eventPayloads) !== false;
@@ -574,22 +663,14 @@ export class SeatStart {
     const savedBy = authenticatedCaller === undefined ? undefined : this.runHosting?.admittedCaller(authenticatedCaller);
     // What a saved copy keeps: the grant just checked, without the helper's own event row, which each
     // later spawn derives for its own helper. The file names every channel field, so no later caller's
-    // default fills one, and each later spawn of it is still bounded against that caller.
+    // default fills one, and each later spawn of it is still bounded against that caller. Its capabilities are the
+    // persona's own words, so a later spawn takes the default from its own spawner.
     const catalogCopy: AgentDef | undefined = inline?.save
-      ? {
+      ? makeCatalogCopy(def, {
           name: ref,
           owner: savedBy !== undefined ? this.parts.personaCatalog.personaOwner(principalKey(savedBy.owner, savedBy.actor).key) : spawner === undefined ? undefined : this.parts.personaCatalog.personaOwner(spawner),
-          role,
-          model,
-          variant,
-          description: def?.description,
-          persona: def?.persona,
-          subscribe: [...(ownSubscribe ?? [])],
-          allowSubscribe: [...allowSubscribe],
-          allowPublish: [...(allowPublish ?? [])],
-          capabilities: capabilities?.length ? [...capabilities] : undefined,
-          endpoints: copyPersonaEndpoints(personaEndpoints?.length ? personaEndpoints : undefined),
-        }
+          role, model, variant,
+        }, { subscribe: ownSubscribe, allowSubscribe, allowPublish, endpoints: personaEndpoints })
       : undefined;
     // Checked after every path has resolved its selectors: a direct `startAgent` call skips the
     // `start` op's checks, and no connector may receive a blank one (#2862).
@@ -652,12 +733,14 @@ export class SeatStart {
       return { ok: false, code: "already-exists", error: `${identityName} is asleep on this Manager; wake it or stop it first` };
     const held = this.retirement.held(identityName);
     if (held !== undefined) {
-      hooks?.onEffect?.();
-      this.retirement.redrive(held.target);
+      if (hooks?.beforeEffect) await hooks.beforeEffect();
+      const redrive = () => this.retirement.redrive(held.target);
+      if (hooks?.onRetirementRefusal) hooks.onRetirementRefusal(redrive);
+      else { hooks?.onEffect?.(); redrive(); }
       const err = lifecycleBlocked("failed-precondition",
         `the name "${identityName}" is reserved pending retirement: its previous agent's despawn started that lifecycle's teardown (footprint + standing-authority revoke + auth-side retirement), and the name frees only when all of it completes${held.lastError !== undefined ? ` (last attempt: ${held.lastError})` : ""}. NEXT: wait a moment and retry this spawn (retrying re-drives the whole teardown), or pick another name.`,
         { blockedOp: "retirement", opId: held.opId, remedy: "retry" });
-      return { ok: false, error: renderLifecycleBlocked(err.message, err), details: err.details };
+      return { ok: false, error: renderLifecycleBlocked(err.message, err), details: err.details, data: { heldName: identityName } };
     }
     // A manifest `continuity: exact` agent reopens the session this manager last bound to its
     // declared name. Refused before any reserve or mint when the connector cannot reopen an exact
@@ -673,12 +756,12 @@ export class SeatStart {
     if (onceRefused) return { ok: false, error: onceRefused };
     let reopenSession: string | undefined;
     try {
-      reopenSession = await this.prepareResume(connector, agent, { name: identityName, role, configPath, model, variant, stacks,
+      reopenSession = await this.prepareResume(connector, agent, { name: identityName, role, configPath, model, variant, skills,
         modes: opts.modes, launchOptions, resume: opts.resume, cwd: resolvedCwd ?? this.config.workspaceRoot, events,
         eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
         ...hostFields,
-      }, exact, resumeFromHandle);
-    } catch (error) { return { ok: false, error: rejectionText(error) }; }
+      }, exact, resumeFromHandle, { caller: authenticatedCaller, runtime, carried });
+    } catch (error) { return error instanceof EpEnvelopeError ? controlReplyFromThrown(error, rejectionText(error)) : { ok: false, error: rejectionText(error) }; }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
     const unportable = runtime.spawnDelegated ? Object.keys(launchOptions ?? {}).filter((k) => typeof launchOptions![k] !== "string") : [];
     if (unportable.length)
@@ -712,8 +795,10 @@ export class SeatStart {
     let name: string;
     for (;;) {
       if (hardPinned) {
-        if (this.namesCapacity.nameInUse(identityName))
+        if (this.namesCapacity.nameInUse(identityName)) {
+          hooks?.onNameHeld?.(this.namesCapacity.liveHolder(identityName, owner));
           return { ok: false, code: "already-exists", error: `the name "${identityName}" is hard-pinned (${opts.resolved ? "manifest-declared" : "--name/identity override"}) but is already held by a live incarnation (managed here, an unmanaged foreground/connector session, or another manager's agent); a pinned same-name collision refuses at accept - pick another name or despawn the existing one` };
+        }
         name = identityName;
       } else {
         try {
@@ -736,23 +821,7 @@ export class SeatStart {
       const eventOwner = opts.owner ?? (spawner === undefined ? undefined : parsePrincipalKey(spawner)?.owner);
       if (events && this.userMode && !runtime.spawnDelegated && eventOwner?.startsWith("u_")) {
         try {
-          await checkEventStartup({
-            workspaceRoot: this.config.workspaceRoot,
-            space: this.config.space,
-            principal: { owner: eventOwner, actor: name },
-            retainedMessages: async () => {
-              try {
-                return (await this.ep.chatRetention()).senders;
-              } catch (e) {
-                // Older hosts do not issue this metadata grant. Do not infer that the name is
-                // free or renumber it: preserve the requested candidate and let the launched
-                // agent's existing startup check decide. Every other read failure stays loud.
-                if (!isPermissionDenied(e)) throw e;
-                console.error(`! event startup name check: missing $JS.API.STREAM.INFO.${chatStream(this.config.space)} permission; launching "${name}" unchanged so the agent checks its transcript state`);
-                throw new LegacyEventCountPermissionError();
-              }
-            },
-          });
+          await checkEventStartupName(this.ep, this.config.workspaceRoot, this.config.space, { owner: eventOwner, actor: name });
         } catch (e) {
           if (e instanceof EventStateConflictError && !hardPinned) {
             unavailable.add(name);
@@ -777,6 +846,12 @@ export class SeatStart {
       return { ok: false, error: `the name "${name}" starts with "${CHAT_ALIAS_PREFIX}", which is reserved for chat sessions; pick another name` };
     // Read both limits after the preflight awaits and in the same synchronous window as the
     // reservation. Refuse before `onEffect` so the launch leaves no name or provisioned state.
+    if (hooks?.beforeEffect) {
+      await hooks.beforeEffect();
+      if (this.namesCapacity.nameInUse(name) || this.retirement.held(name) || this.namesCapacity.hasAsleep(name) ||
+          (!hardPinned && name !== identityName && this.namesCapacity.numberedIssued(name)))
+        return { ok: false, code: "already-exists", error: `the name "${name}" became occupied during live authorization; retry the spawn` };
+    }
     occupancy = this.namesCapacity.occupancy();
     if (this.namesCapacity.exceedsCapacity(occupancy)) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
     const overCap = this.parts.namesCapacity.seatCapRefusal(owner);
@@ -797,6 +872,13 @@ export class SeatStart {
     // The lifecycle whose inline snapshot this spawn wrote: removed by the finally unless a live seat
     // took it. A write that failed sets nothing, so the finally never removes a file it did not make.
     let snapshotUid: string | undefined;
+    let unresolvedLaunchOptionKeys: string[] = [];
+    let skillStoreUid: string | undefined;
+    // The start record of a run that no live seat took yet.
+    let unplaced: { name: string; lifecycleUid: string } | undefined;
+    // Its process, when this Manager holds it.
+    let launched: { handle: AgentHandle; lifecycleUid: string } | undefined;
+    let buildingLaunch = false;
     // Taken right before the try so its finally is the only release; a refusal belongs above the
     // allocation, where there is no name to give back.
     hooks?.onEffect?.();
@@ -913,9 +995,9 @@ export class SeatStart {
           allowPublish,
           role,
           capabilities,
-          label: ref,
+          label: configPath === undefined ? ref : agentEnrollmentLabel(this.config.workspaceRoot, configPath, name),
           lifecycleUid,
-          enrollmentCaller: authenticatedCaller ? { owner: authenticatedCaller.owner, actor: authenticatedCaller.actor } : undefined,
+          caller: authenticatedCaller,
           delegatedIntent: opts.delegatedIntent,
           ...(opts.served !== undefined ? { spawnRequest: this.userProvision.servedSpawnRequest(opts.served, authenticatedCaller) } : {}),
           // Hold the name at the UID the host enrolled for the intent's user before any later local
@@ -943,10 +1025,18 @@ export class SeatStart {
         provisioned = { id: principalKey(prep.owner, name).key, name, lifecycleUid, userOwner: prep.owner, ...(opts.delegatedIntent ? { delegated: true as const } : {}), secretPaths: prep.files, ...(custody ? { runtime: custody } : {}) };
         if (hostedEnrollment) {
           try {
+            if (enrolled && def?.channelAccess === "starter") {
+              requestedEnrollmentChannels = { allowSubscribe, allowPublish };
+              if (enrolled.material.subscribe.some(channel => !subscribe?.includes(channel))) {
+                this.retirement.hold(name, { opId: managedRetirementOpId(lifecycleUid), owner: prep.owner, actor: name, target: provisioned, startedAt: Date.now() });
+                throw new Error("channelAccess: starter does not inherit subscriptions; the host enrolled this agent with unexpected subscriptions.");
+              }
+              ({ subscribe, allowSubscribe, allowPublish } = enrolled.material);
+            }
             await hooks?.onAccepted?.({ name, identity, lifecycleUid, agentTriple: { owner: prep.owner, actor: name, uid: lifecycleUid } });
             await acceptOnce({ owner: prep.owner, actor: name, uid: lifecycleUid });
           } catch (e) {
-            // A refused accept rolls the enrollment back: the host's grant through `provisioned`, and
+            // A refused hosted launch rolls the enrollment back: the host's grant through `provisioned`, and
             // this participant's secret family here, before the refusal returns. The hosted retirement
             // removes it too, but only once the host's release completes.
             const unshredded: CleanupFailure[] = [];
@@ -968,6 +1058,7 @@ export class SeatStart {
         // between activation and provisioning still drives the exact-op static terminal (the
         // finally's deprovision tolerates absent files; the broker teardown is idempotent).
         provisioned = { id: identity.id, name, lifecycleUid, ...(custody ? { runtime: custody } : {}) };
+        hooks?.onRegistered?.();
         // Pre-create the agent's bind-only chat (+ DM + role TASK) durables and mint its scoped creds
         // — the shared onboarding step (provisionAgent). It runs on a short-lived PROVISIONER connection
         // (NOT the supervisor's long-lived endpoint), so the DM/DLV consumer-create surface exists only
@@ -1022,17 +1113,24 @@ export class SeatStart {
       // grant (the static issuance, the user-auth ledger, a hosted enrollment that may replace the
       // uid) and before launch, so a refused grant leaves neither file and the snapshot carries the
       // final uid. A copy that loses a create race throws, and the finally rolls the grant back.
+      let inlineSha256: string | undefined;
       if (inline) {
-        configPath = writeInlineSnapshot(this.config.workspaceRoot, lifecycleUid, { name, role, model, variant, description: def.description, body: def.persona });
+        const permission = runtime.spawnDelegated ? undefined : inlineOpenCodePermissionForLaunch(agent, launchOptions);
+        if (permission) launchOptions = { permission };
+        ({ path: configPath, sha256: inlineSha256 } = writeInlineSnapshot(this.config.workspaceRoot, lifecycleUid, {
+          name, role, model, variant, description: def.description, tags: def.tags, body: def.persona, permission,
+        }));
         snapshotUid = lifecycleUid;
         if (catalogCopy) saveAgentFile(agentFilePath(this.config.workspaceRoot, ref), catalogCopy, { createOnly: true });
       }
       if (configPath === undefined) throw new Error("internal: the persona file is missing at launch");
-      const configSha256 = this.fileDigest(configPath);
+      const configSha256 = inlineSha256 ?? this.fileDigest(configPath);
       const manifestPath = opts.launchRef
         ? join(this.config.workspaceRoot, ".cotal", "run", `${opts.launchRef.runId}.json`)
         : undefined;
       const manifestSha256 = manifestPath ? this.fileDigest(manifestPath) : undefined;
+      // A delegated seat runs where this computer's files do not reach, so it gets no list here.
+      if (!runtime.spawnDelegated) skillStoreUid = lifecycleUid;
       const launchOpts: LaunchOpts = {
         name,
         role,
@@ -1050,10 +1148,9 @@ export class SeatStart {
         configPath,
         model,
         variant, modes: opts.modes,
-        // Read from the persona the launch resolved, never from the file again, so one launch has
-        // one answer. A resume and a wake read the names from the file again, an in-place restart
-        // takes them from this launch's record, and each resolves them to bundle roots again.
-        stacks,
+        // From here on the seat's own list decides. A restart, a resume and a wake read that list and
+        // never the persona again, so a skill that was switched off stays off.
+        ...(skillStoreUid ? { skills: prepareSeatSkills({ workspaceRoot: this.config.workspaceRoot, lifecycleUid, agent: name, space: this.config.space, choice: skillChoice }) } : {}),
         launchOptions,
         // Fork an existing session into the mesh. Taken straight from `opts.resume` (the imperative
         // control arg), never from `opts.resolved` — so the manifest launch path carries no resume by
@@ -1089,18 +1186,22 @@ export class SeatStart {
       };
       // A delegated seat gets no local launch at all: no launch-material file, control token or
       // manager path is produced for it, only the handoff its runtime writes into the child.
-      let spec: LaunchSpec | undefined;
-      let handle: AgentHandle;
+      let spec: ScopedLaunchSpec | undefined;
+      let handle: AgentHandle | undefined;
       if (runtime.spawnDelegated) {
         const handoff = this.userProvision.composeManagedHandoff(enrolled!.material, enrolled!.actorToken);
         if (this.delegatedLaunched.has(lifecycleUid))
           throw new Error(`lifecycle ${lifecycleUid} was already handed to runtime "${runtime.kind}"; a lifecycle is handed off at most once`);
         this.delegatedLaunched.add(lifecycleUid);
         const holder = await retainConnectorSeat(this.managerInstanceId, name);
+        // The child offers its tools from the text it gets, so the text carries the list that was granted.
+        const personaText = readFileSync(configPath, "utf8");
+        const ending = beginSeatEnding(this.config.workspaceRoot, this.config.space, this.managerInstanceId, lifecycleUid, opts.once !== undefined);
         handle = await runtime.spawnDelegated(
-          { agent, persona: readFileSync(configPath, "utf8"), managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
+          { agent, persona: capabilities ? withCapabilities(personaText, configPath, capabilities) : personaText, managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
           handoff,
         );
+        trackSeatEnding(handle, ending);
         watchConnectorHolder(handle, holder);
       } else {
         if (carried) {
@@ -1109,20 +1210,26 @@ export class SeatStart {
           launchOpts.carried = { home: seatHome, transcript: carried.path, cwd };
         }
         // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
-        const consent = decideLaunchConsent(launchOpts);
+        const consent = decideLaunchConsent(launchOpts, otherPerson(this.config.remoteAuthority));
         launchOpts.mcpFromCloud = consent.opts.mcpFromCloud;
-        spec = await connector.buildLaunch(launchOpts);
-        clearStagedForkSource(launchOpts, hostFields, opts);
+        if (connector.chooseClaudeSeatMode && runtime.kind === "pty" && !reopenSession && !opts.resume && !carried) {
+          launchOpts.claudeSeatMode = connector.chooseClaudeSeatMode({ ...launchOpts, claudeSeatMode: "choose-first-run" });
+        }
+        launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
+        buildingLaunch = true;
+        spec = await buildManagedLaunch(connector, launchOpts);
+        buildingLaunch = false;
+        this.finishBuiltLaunch(name, spec, launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), ...consent.env };
-        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
       }
-      if (onceTask && !handle.waitForExit)
-        throw new Error(`once: runtime "${handle.kind}" cannot prove the seat's exit, which is what ends its task when the seat goes first`);
-      const launchedAt = Date.now();
-      hooks?.onLaunched?.(); // The "launched" progress edge (process spawned, pre-presence)
       const controlPath = this.retainControlRecord(name, lifecycleUid, spec?.control, provisioned);
-      const managed: ManagedAgent = {
+      // Keep only this known non-secret selector. Other imperative options remain opaque.
+      const structuredClaude = connector.name === "claude" && opts.launchOptions?.["seat-mode"] === "structured";
+      unresolvedLaunchOptionKeys = Object.keys(opts.launchOptions ?? {}).filter(key => !structuredClaude || key !== "seat-mode").sort();
+      if (unresolvedLaunchOptionKeys.length) snapshotUid = lifecycleUid;
+      const keptLaunch = spec && connector.supportsSleep ? await keepLaunchOptions(this.config, this.managerInstanceId, { name, lifecycleUid, connector: agent, unresolved: unresolvedLaunchOptionKeys, options: opts.launchOptions, inline: inline ? launchOptions : undefined }) : {};
+      const starting: Omit<ManagedAgent, "handle"> = {
         name,
         role,
         agent,
@@ -1136,9 +1243,9 @@ export class SeatStart {
         ...(opts.delegatedIntent ? { delegated: true as const } : {}),
         ...(issued ? { issued } : {}),
         spawner: spawner ?? this.ep.ref().id,
-        authorityParent: userLaunch && spawner && parsePrincipalKey(spawner) ? spawner : undefined,
+        ...(authenticatedCaller ? { spawnerLifecycleUid: authenticatedCaller.uid } : {}),
+        authorityParent: enrolled ? enrolled.starter : userLaunch && spawner && parsePrincipalKey(spawner) ? spawner : undefined,
         startedAt: Date.now(),
-        handle,
         control: spec?.control,
         ...(spec ? {} : { handedOff: true as const }),
         launch: {
@@ -1178,10 +1285,9 @@ export class SeatStart {
           forkSource: opts.resume === undefined ? undefined : spec?.resumeRecordSource ?? opts.resume,
           ...(opts.resume !== undefined && spec?.resumeRecordPath ? { resumeRecordPath: spec.resumeRecordPath } : {}),
           ...(carried ? { carried: { transcriptSha256: carried.sha256, host: carried.sourceHost, transferredAt: carried.stagedAt } } : {}),
-          unresolvedLaunchOptionKeys:
-            opts.launchOptions && Object.keys(opts.launchOptions).length
-              ? Object.keys(opts.launchOptions).sort()
-              : undefined,
+          ...(spec?.claudeSeatMode === "first-run-structured" ? { seatMode: "first-run-structured" as const } : structuredClaude ? { seatMode: "structured" as const } : {}),
+          unresolvedLaunchOptionKeys: unresolvedLaunchOptionKeys.length ? unresolvedLaunchOptionKeys : undefined,
+          ...keptLaunch,
         },
         // A delegated agent is never restarted (SPEC 13.16), and a once seat never runs its task
         // twice, so neither slot arms recovery.
@@ -1199,25 +1305,33 @@ export class SeatStart {
             }
           : {}),
       };
+      if (starting.restart?.sessionStatePath && reopensStoppedRun(this.config, this.state, connector, runtime)) starting.keepAfterHostRestart = true;
+      if (spec) {
+        this.journalNewRun(spec, starting, onceTask !== undefined, () => { unplaced = { name, lifecycleUid }; });
+        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
+        launched = { handle, lifecycleUid };
+      }
+      const managed: ManagedAgent = { ...starting, handle: handle! };
+      if (onceTask && !managed.handle.waitForExit)
+        throw new Error(`once: runtime "${managed.handle.kind}" cannot prove the seat's exit, which is what ends its task when the seat goes first`);
+      const launchedAt = Date.now();
+      managed.startedAt = launchedAt;
+      hooks?.onLaunched?.();
       // The DURABLE slot takes the `active` phase before the in-memory row takes the
       // name — a crash between the two leaves an active-but-unadopted slot the boot sweep
       // terminalizes (never an untracked orphan). Static auth only; a failed CAS fails the spawn
       // (the finally's rollback then drives the exact-op terminal).
       if (this.auth && !this.userMode) {
-        await this.withLifecycleExecutor({ owner: DEV_OWNER, actor: managed.id, lifecycleUid, alias: name }, async (t) => {
-          const slot = await readStaticSlot(t, DEV_OWNER, name);
-          if (slot === undefined || slot.row.lifecycleUid !== lifecycleUid || slot.row.phase !== "provisioning")
-            throw new Error(`the static slot for "${name}" is ${slot === undefined ? "absent" : `${slot.row.phase} at uid ${slot.row.lifecycleUid}`}, not this spawn's provisioning intent; refusing to take the slot`);
-          // The custody reference rides the SAME CAS as activation: a crash after this write leaves
-          // an active slot a successor can reap by reference, never a live seat nobody addresses.
-          await casStaticSlot(t, { ...slot.row, phase: "active", ...(handle.reference ? { runtime: handle.reference } : {}) }, slot.revision);
-        });
+        await takeStaticSlot((take) => this.withLifecycleExecutor({ owner: DEV_OWNER, actor: managed.id, lifecycleUid, alias: name }, take), name, lifecycleUid, managed.handle.reference);
       }
       this.place(name, managed);
+      unplaced = launched = undefined;
+      if (managed.handle.workReference) this.seatCustody.refreshSeatRecord(managed);
       if (managed.once) this.watchOnceExit(managed);
       // The live slot now owns teardown — freeSlot deprovisions this identity on exit — so the
       // orphan-rollback in `finally` no longer applies to it.
       provisioned = undefined;
+      skillStoreUid = undefined;
       seatHome = undefined;
       snapshotUid = undefined;
       // #159 B1: reply on a REAL outcome, not a timer. Wait for the agent to actually join the mesh
@@ -1226,7 +1340,7 @@ export class SeatStart {
       // launched", except for a launch whose options make the harness wait for the operator first: that
       // one is ready once its process runs, and its reply names the screen it waits at.
       const operator = await connector.waitsForOperator?.(launchOptions);
-      const readiness = await this.awaitReadiness(managed, readinessTimeoutMs, operator === undefined ? {} : { operator });
+      const readiness = await this.awaitReadiness(managed, readinessTimeoutMs, { operator, appCopy: harness.appCopy });
       // Deliberately stopped mid-launch: reaped by onExit, and the despawn/stop path owns the
       // goal terminal. Return BEFORE the failed/uncertain arms so this emits no competing
       // outcome and does not re-arm an exit watcher on an agent already gone.
@@ -1238,7 +1352,7 @@ export class SeatStart {
           : `${readiness.detail} (continuity: exact was reopening recorded session ${reopenSession}; if the harness no longer has it, ` +
             `remove ${join(this.config.workspaceRoot, ".cotal", "continuity", `${name}.json`)} to start a new session)`;
         if (managed.once) managed.once.stopReason ??= "launch-failed";
-        await hooks?.onOutcome?.({ kind: "failed", data: { error } });
+        await hooks?.onOutcome?.({ kind: "failed", cause: "ended-in-start", data: { error } });
         return { ok: false, error };
       }
       // Started OR uncertain: the agent stays managed, so wire the ongoing exit reaper (it reaps a later
@@ -1255,32 +1369,16 @@ export class SeatStart {
         await hooks?.onOutcome?.({ kind: "uncertain", data: { reason: readiness.detail, ...(readiness.running ? { running: true } : {}) } });
         return { ok: false, error: readiness.detail };
       }
-      // A once seat whose connector needs a confirmed startup is served only on that outcome. Any
-      // other ends it like a seat that never joined: stopped before the failed terminal, and its
-      // task, never served, cancelled with the verdict. A headless seat draws no startup screen: it
-      // takes its turns itself and joins only once its harness answers, so its presence is the proof.
+      // A headless seat draws no startup screen: it takes its turns itself and joins only once its
+      // harness answers, so its presence is the proof.
       if (onceTask && !managed.handle.headless && connector.onceNeedsConfirmed !== undefined) {
-        const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
-        if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
-        if (startup !== "confirmed") {
-          const watch = { ready: "opened its input screen without the prompt", failed: "failed", exited: "saw the seat exit", pending: "had not ended" }[startup];
-          const error = `${name} joined, but ${connector.onceNeedsConfirmed}: its startup watch ${watch}, so it cannot take a once task`;
-          this.watchExit(managed);
-          this.endOnceBeforeServe(managed, "launch-failed", "launch-failed");
-          await hooks?.onOutcome?.({ kind: "failed", data: { error } });
-          return { ok: false, error };
-        }
+        const refused = await this.onceStartupRefusal(connector, managed, launchedAt, readinessTimeoutMs, hooks);
+        if (refused) return refused;
       }
       if (!onceTask && !managed.handle.headless && (connector.idleWakeNeedsConfirmed ?? connector.idleWakeProofRequired) !== undefined && runtime.reportsStartupOutcome) {
         const startup = await this.awaitStartupOutcome(managed, launchedAt, readinessTimeoutMs);
         if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${name} was stopped before its startup ended` }; }
-        if (startup === "failed" || startup === "exited") {
-          const error = await startupFailureDetail(managed, startup);
-          if (managed.terminalizing || this.leaseStopping) { hooks?.onTerminalDeferred?.(); return { ok: false, error }; }
-          this.watchExit(managed);
-          await hooks?.onOutcome?.({ kind: "failed", data: { error } });
-          return { ok: false, error };
-        }
+        if (startup === "failed" || startup === "exited") return this.refuseEndedStart(managed, startup, hooks);
         const wakeRefusal = await this.applyIdleWakeRequirement(connector, managed, startup, launchedAt, readinessTimeoutMs, hooks);
         if (wakeRefusal) return wakeRefusal;
       }
@@ -1289,29 +1387,15 @@ export class SeatStart {
         if (refused !== undefined && managed.terminalizing) { hooks?.onTerminalDeferred?.(); return { ok: false, error: refused }; }
         if (refused !== undefined) {
           this.stopAndTrack(managed, "carried-fork-refused");
-          await hooks?.onOutcome?.({ kind: "failed", data: { error: refused } });
+          await hooks?.onOutcome?.({ kind: "failed", cause: "session-not-proven", data: { error: refused } });
           return { ok: false, error: refused };
         }
       }
-      if (managed.restart) {
-        const unbound = await this.armSpawnedSeat(managed, connector, exact, reopenSession, cwd);
-        if (unbound !== undefined) {
-          this.stopAndTrack(managed, "session-bind-failed");
-          await hooks?.onOutcome?.({ kind: "failed", data: { error: unbound } });
-          return { ok: false, error: unbound };
-        }
-        if (managed.restart.policy) {
-          try {
-            this.seatCustody.recordSeat(managed);
-          } catch (error) {
-            if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
-            else return await this.failSuperviseRecord(managed, error, hooks);
-          }
-        }
-      }
-      // An unsupervised seat a successor could adopt keeps a record too; one that cannot be written
-      // costs only that adoption, so the spawn stands and the line says so.
-      if (!managed.restart?.policy) this.seatCustody.refreshSeatRecord(managed);
+      const recordRefusal = await this.recordReadySeat(managed, connector, exact, reopenSession, hooks);
+      if (recordRefusal) return recordRefusal;
+      // Some connectors start without a recoverable seat record, but still replace the old name.
+      if (this.userMode)
+        clearSupersededHostRestartDrop(this.config.workspaceRoot, this.config.space, this.managerInstanceId, name, lifecycleUid);
       this.watchExit(managed);
       // Reply with the id the slot actually carries (user-mode: the owner.actor principal —
       // presence, ps, and the manifest ownership ledger all key on it; the throwaway static nkey
@@ -1323,8 +1407,8 @@ export class SeatStart {
       // otherwise fail its succeeded terminal. The CLI/connector already render an absent role as
       // "no role", so dropping the key preserves the reply (surfaced by readiness:live).
       // A host that granted other channels than this spawn asked for: the receipt carries both.
-      const acl = enrolled ? enrolledAcl({ allowSubscribe, allowPublish }, enrolled.material) : undefined;
-      const okData = { name, agent, id: managed.id, mode: handle.kind, streamsTerminal: handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
+      const acl = enrolled ? enrolledAcl(requestedEnrollmentChannels ?? { allowSubscribe, allowPublish }, enrolled.material) : undefined;
+      const okData = { ...(managed.launch.seatMode === "first-run-structured" ? { terminalNotice: CLAUDE_FIRST_RUN_NOTICE } : {}), name, agent, id: managed.id, mode: managed.handle.kind, streamsTerminal: managed.handle.headless ? false : runtime.streamsTerminal, lifecycleUid, ...(role !== undefined ? { role } : {}), ...(opts.eventsNotice !== undefined ? { eventsNotice: opts.eventsNotice } : {}), ...(managed.startupNotice !== undefined ? { startupNotice: managed.startupNotice } : {}), ...(managed.startupDiagnostics !== undefined ? { startupDiagnostics: managed.startupDiagnostics } : {}), ...(acl ? { acl } : {}), ...(readiness.operator !== undefined ? { waitingFor: readiness.operator } : {}), ...(onceTask ? { once: { goalId: onceTask.ref.goalId, ...(onceTask.deadlineAt !== undefined ? { deadlineAt: onceTask.deadlineAt } : {}) } } : {}) };
       // The task is served once the succeeded terminal is written, so a served task always has it
       // and a successor reads it as the readiness verdict. Every failure arm above ran before it. A
       // terminal this call did not commit never served the task: the seat is stopped, which cancels it.
@@ -1342,17 +1426,23 @@ export class SeatStart {
       // any value, and an envelope's `message` is only typed as a string, so the refusal text always
       // comes from rejectionText; telling an envelope apart is guarded because a thrown Proxy can
       // throw from `instanceof` or from its own fields.
-      const error = rejectionText(e);
+      let error = goneAppCopy(harness.appCopy) + rejectionText(e);
+      if (buildingLaunch && agent === "hermes" && reopenSession !== undefined)
+        error += ` (if the saved conversation is missing, remove ${join(this.config.workspaceRoot, ".cotal", "continuity", `${name}.json`)} to start a new session)`;
+      if (launched) console.error(`! ${name}: the start failed after its process was launched and is rolled back (lifecycle ${launched.lifecycleUid}): ${error}`);
       try {
         if (e instanceof EpEnvelopeError)
           return controlReplyFromThrown(e, error);
       } catch { /* not a readable envelope */ }
       return { ok: false, error };
     } finally {
+      if (launched) await endFailedStart(name, launched, this.deps.awaitHandleExit);
       this.namesCapacity.release(name);
+      if (unplaced) this.seatCustody.dropSeatRecord(unplaced);
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });
       // A failed removal is logged, never thrown, so the grant's teardown below is still scheduled.
-      const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid);
+      const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid, { unresolvedLaunchOptionKeys });
+      if (skillStoreUid) removeSeatStore(this.config.workspaceRoot, skillStoreUid);
       // Minted but never handed to a live slot (buildLaunch / runtime.spawn threw after mint) → tear the
       // orphan down (detached, fail-loud) so a failed spawn leaves no creds/durables behind (#159 B).
       if (provisioned) {
@@ -1369,6 +1459,11 @@ export class SeatStart {
     }
   }
 
+  private finishBuiltLaunch(name: string, spec: LaunchSpec, launch: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
+    this.seatCustody.assertPlacementAllowed({ name, spec });
+    clearStagedForkSource(launch, hostFields, opts);
+  }
+
   private retainControlRecord(name: string, lifecycleUid: string, control: LaunchSpec["control"], provisioned?: TeardownTarget): string | undefined {
     if (!control) return undefined;
     const controlPath = writeRetainedControlRecord(this.config.workspaceRoot, {
@@ -1378,10 +1473,28 @@ export class SeatStart {
     return controlPath;
   }
 
+  /** The capabilities of a new agent once the file permission is settled. A persona that names none, or asks with
+   *  `fileAccess: starter`, gets its starter's (a workflow helper: the run's). A list it does name, `[]` included, otherwise stands.
+   *  A manifest is its own authority, except for a permission it took from who started the team. `files: false` takes it away. */
+  private async withFilePermission(
+    capabilities: string[] | undefined, def: AgentDef | undefined, opts: StartAgentOpts,
+    run: Extract<Awaited<ReturnType<SeatStartLaunch["spawnRun"]>>, { admission: unknown }> | undefined,
+    ...starter: Parameters<SeatStartLaunch["defaultCapabilities"]>
+  ): Promise<string[] | undefined> {
+    // A list even when it is empty: a hosted space may fill in defaults of its own, files included, for a missing one.
+    if (opts.files === false) return (capabilities ?? []).filter((c) => !mayFetchArtifacts([c]));
+    const [asked, bound, , channelMode] = starter;
+    if (opts.resolved) return await this.launch.teamCapabilities(opts.resolved, opts.owner, channelMode);
+    if (def === undefined || !takesStarterFiles(def)) return capabilities;
+    const files = run === undefined ? await this.launch.defaultCapabilities(...starter)
+      : [await this.launch.runFileCapability(run.admission, bound, channelMode, asked)].filter((token) => token !== undefined);
+    return files?.length ? [...new Set([...(capabilities ?? []), ...files])] : capabilities;
+  }
+
   private async failSuperviseRecord(managed: ManagedAgent, error: unknown, hooks?: SpawnHooks): Promise<ControlReply> {
     const detail = `${managed.name} joined, but supervise cannot cover a manager restart for it: ${rejectionText(error)}`;
     this.stopAndTrack(managed, "supervise-record-failed");
-    await hooks?.onOutcome?.({ kind: "failed", data: { error: detail } });
+    await hooks?.onOutcome?.({ kind: "failed", cause: "session-not-proven", data: { error: detail } });
     return { ok: false, error: detail };
   }
 }
