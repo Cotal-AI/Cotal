@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { delimiter, isAbsolute } from "node:path";
 import { globalConfigPath, oneLine, readCotalConfigFile, registry, rejectionText } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
-import { DESKTOP_APPS, extensionConnectors, installedProviderPackage, isReleaseExtension, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS, unmanagedLimit } from "@cotal-ai/workspace";
+import { DESKTOP_APPS, extensionConnectors, extensionsManifestPath, installedProviderPackage, isReleaseExtension, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS, unmanagedLimit } from "@cotal-ai/workspace";
 import { prepareExecutionConnector } from "./execution-connector.js";
 import { resolveHarness, type AppCopy } from "./harness-resolution.js";
 import type { ManagerConnectorStatus } from "./manager-service-contract.js";
@@ -119,8 +119,10 @@ export class ConnectorInventory {
       }
     }
     this.connectorStatuses = rows.sort((a, b) => a.agent.localeCompare(b.agent));
-    if (!this.parts.seatLaunch.classSpawnEnabled())
-      this.bootNotes.push("! manager: no agent application is available here, so a spawn without --on goes to another manager in this space");
+    if (!this.parts.seatLaunch.classSpawnEnabled()) {
+      const none = this.settings.installedExtensions && !declared.length ? `, because none is listed in ${extensionsManifestPath()}` : "";
+      this.bootNotes.push(`! manager: no agent application is available here${none}, so a spawn without --on goes to another manager in this space`);
+    }
   }
 
   private closeHost?: () => Promise<void>;

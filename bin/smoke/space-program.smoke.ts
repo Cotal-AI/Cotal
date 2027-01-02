@@ -8,8 +8,10 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, realp
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { acquireLock, mkSecretDir, registry } from "@cotal-ai/core";
+import { extensionsManifestPath } from "@cotal-ai/workspace";
 import { holdSpaceProgram, withSpaceProgram, type SpaceProgram } from "@cotal-ai/cli/self-exec";
 import { leftAlone } from "../../implementations/cli/src/commands/update-continuity.js";
+import { serviceEnvironment } from "../../implementations/cli/src/lib/service-process.js";
 import { managerRunsFromItsCopy, supervisorInstallScope, supervisorMayServe } from "../../implementations/cli/src/lib/manager-proc.js";
 import { packageIn } from "./_runtime-copies.js";
 
@@ -45,6 +47,23 @@ let started = false;
 await assert.rejects(withSpaceProgram(() => { started = true; }), { message: "no copy" });
 assert.deepEqual([started, released], [false, 3]);
 passed("without a program nothing is started");
+
+// A created space's Manager gets only this environment and must find the same list of agent apps with it as the command that started it. The settings folder
+// of this cell is made up: its path is compared and nothing is read or written there.
+const workspace = JSON.stringify(new URL("../../packages/workspace/dist/index.js", import.meta.url).href);
+const { APPDATA: appData, XDG_CONFIG_HOME: configHome } = process.env, settings = join(homedir(), "settings-of-this-cell");
+process.env.APPDATA = settings;
+delete process.env.XDG_CONFIG_HOME;
+try {
+  const found = spawnSync(process.execPath, ["--input-type=module", "-e", `console.log((await import(${workspace})).extensionsManifestPath())`],
+    { env: serviceEnvironment({ launch: { type: "process", executable: process.execPath, args: [], cwd: homedir() } }), encoding: "utf8", timeout: 60_000, windowsHide: true });
+  assert.equal(found.stdout.trim(), extensionsManifestPath(), found.stderr);
+  assert.equal(found.stdout.startsWith(settings), process.platform === "win32");
+} finally {
+  if (appData === undefined) delete process.env.APPDATA; else process.env.APPDATA = appData;
+  if (configHome !== undefined) process.env.XDG_CONFIG_HOME = configHome;
+}
+passed("a part of a created space finds the same list of agent apps as the person's own command");
 
 const windows = process.platform === "win32";
 if (windows) {
@@ -162,6 +181,6 @@ console.log(JSON.stringify(told));
   } finally { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 }
 
-const expected = windows ? 10 : 3;
+const expected = windows ? 11 : 4;
 assert.equal(checks, expected);
 console.log(`space-program: ${expected} checks passed (${process.platform})`);
