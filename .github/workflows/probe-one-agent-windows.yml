@@ -1,0 +1,71 @@
+name: A sign-in for one agent on a Windows computer
+on: { push: { branches: ['lane/probe-one-agent-windows'] } }
+permissions: { contents: read, actions: read }
+env: { DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off' }
+jobs:
+  trial:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false }
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: { node-version: '24', cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - run: pnpm exec node desktop/test/setup-candidate-version.mjs
+      - name: Build stock Windows native bindings
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+      - run: pnpm --workspace-concurrency=3 --filter cotal-ai... build
+      - run: pnpm --filter cotal-ai seeded-connectors
+      - run: pnpm --dir desktop prepare:runtime && pnpm --dir desktop check:runtime
+      - run: pnpm --dir desktop exec tauri build --bundles nsis
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: setup, path: 'desktop/src-tauri/target/release/bundle/nsis/*-setup.exe', if-no-files-found: error, retention-days: 5 }
+      - run: New-Item -ItemType Directory C:\trial -Force | Out-Null; Copy-Item desktop/src-tauri/target/release/bundle/nsis/*-setup.exe C:\trial
+        shell: pwsh
+      - name: The broker
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'
+          $Name = 'nats-server-v2.12.12-windows-amd64'; $Zip = Join-Path $env:RUNNER_TEMP "$Name.zip"
+          Invoke-WebRequest "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$Name.zip" -OutFile $Zip
+          if ((Get-FileHash $Zip).Hash -ne '66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e') { throw 'broker checksum' }
+          Expand-Archive $Zip $env:RUNNER_TEMP -Force
+          "$env:RUNNER_TEMP\$Name" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: The trial, as an ordinary account in a session of its own
+        timeout-minutes: 55
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item trial/one-agent.mjs, trial/stand-in.cjs C:\trial
+          New-Item -ItemType Directory C:\ProgramData\OpenAI\Codex -Force | Out-Null; icacls C:\ProgramData\OpenAI\Codex /grant '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null
+          # Windows writes down every program that starts from here on.
+          auditpol /set /subcategory:'{0CCE922B-69AE-11D9-BED3-505054503030}' /success:enable | Out-Null; wevtutil sl Security /ms:2147483648
+          $audit = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit'; New-Item $audit -Force | Out-Null; Set-ItemProperty $audit -Name ProcessCreationIncludeCmdLine_Enabled -Value 1 -Type DWord
+          "BEGAN=$((Get-Date).ToString('o'))" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          $web = Start-Process (Get-Command node).Source -ArgumentList '--import', 'tsx', 'bin/smoke/probe-host.ts', "$env:RUNNER_TEMP\host", '18080' -RedirectStandardOutput "$env:RUNNER_TEMP\host.out" -RedirectStandardError "$env:RUNNER_TEMP\host.err" -WindowStyle Hidden -PassThru
+          & ./trial/session.ps1 -Script C:\trial\one-agent.mjs -Minutes 50; $code = $LASTEXITCODE
+          if ($code -ne 0) { "the stand-in host: $(if ($web.HasExited) { 'ended' } else { 'runs' })"; Get-Content "$env:RUNNER_TEMP\host.out", "$env:RUNNER_TEMP\host.err" | Where-Object { $_ -notmatch 'request (GET|PUT)' } | Select-Object -Last 40 }
+          exit $code
+      - name: Which programs of Codex started
+        if: '!cancelled()'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $all = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = [datetime]$env:BEGAN } | ForEach-Object { [pscustomobject]@{ Name = [IO.Path]::GetFileName([string]$_.Properties[5].Value); Line = [string]$_.Properties[8].Value } })
+          $codex = @($all | Where-Object Name -eq 'codex.exe'); $server = @($codex | Where-Object Line -match '\bapp-server\b'); $out = @($all | Where-Object Line -match '\blogout\b')
+          "programs started: $($all.Count), of Codex: $($codex.Count), for an agent: $($server.Count), with the word logout: $($out.Count) ($(($out.Name | Sort-Object -Unique) -join ', '))"
+          # The one is the trial's own control at its end.
+          if ($server.Count -ge 5 -and $out.Count -eq 1 -and $out[0].Name -eq 'codex.exe') { 'ok   no sign-out of Codex was started but the one that the trial runs itself' } else { 'BAD  a sign-out of Codex was started, or the list is not complete'; exit 1 }
