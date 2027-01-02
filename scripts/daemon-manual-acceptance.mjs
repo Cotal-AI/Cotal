@@ -131,7 +131,6 @@ export function evaluateManualDaemonState({ diagnostics, output, target, platfor
     assert.equal(installed.name, 'cotal-ai');
     const route = installed.updateRoute ?? observation.updateRoute ?? 'in-place';
     assert(['in-place', 'staged'].includes(route), 'invalid update route');
-    if (platform === 'win32') assert.equal(route, 'in-place', 'Windows requires in-place update route');
     const selectedCliVersion = installed.selectedCliVersion ?? installed.version;
     const packageManagerRecordVersion = installed.packageManagerRecordVersion ?? installed.version;
     assert.equal(installed.version, target);

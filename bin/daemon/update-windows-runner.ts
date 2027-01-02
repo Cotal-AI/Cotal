@@ -9,7 +9,7 @@ import { handoffAttemptResult, windowsUpdaterExitResult } from "./update-handoff
 const home = process.argv[3];
 if (process.platform !== "win32" || !home || !isAbsolute(home)) throw new Error("Windows automatic helper needs its exact recorded home");
 process.env.COTAL_HOME = home;
-const { admitWindowsUpdate, windowsAutomaticPrefix } = await import("./update-windows.js");
+const { admitWindowsUpdate, windowsAutomaticPrefix, windowsInstalledEntry } = await import("./update-windows.js");
 const { win32ProcessBinding, windowsCommandLine, windowsEnvironmentBlock, readUpdateSettings, UPDATE_HOUR_MS } = await import("@cotal-ai/workspace");
 const { writeSecretFile, writeSecretFileAtomic } = await import("@cotal-ai/core");
 const { captureWindowsAutomaticActivation } = await import("./update-windows-activation.js");
@@ -32,7 +32,7 @@ const failed = (error: unknown) => {
   process.exitCode = 1;
 };
 try {
-  const cliEntry = fileURLToPath(new URL("../cotal.js", import.meta.url));
+  const cliEntry = windowsInstalledEntry(fileURLToPath(new URL("../cotal.js", import.meta.url)));
   const prefix = windowsAutomaticPrefix(cliEntry);
   if (custody.receipt.env.npm_config_prefix !== prefix) throw new Error("Windows automatic update destination differs from its owned installation");
   process.argv[1] = cliEntry;

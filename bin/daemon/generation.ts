@@ -15,8 +15,9 @@ import type { DaemonGenerationMeta } from "./protocol.js";
 
 const AGENTS_WAIT_PREFIX = /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/;
 
-export function installedGenerationVersion(): string {
-  const selected = selectExecutionProgram(dirname(packageFile()));
+/** The version that a start of the installed Cotal runs now. A program that was not started through Cotal's start file names the installed entry. */
+export function installedGenerationVersion(entry?: string): string {
+  const selected = selectExecutionProgram(entry ? dirname(dirname(entry)) : dirname(packageFile()));
   const pkg = JSON.parse(readFileSync(join(selected.root, "package.json"), "utf8"));
   if (typeof pkg.version !== "string" || !pkg.version) throw new Error("the daemon's CLI version is not identifiable");
   return pkg.version;

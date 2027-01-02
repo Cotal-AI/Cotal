@@ -8,6 +8,8 @@ import { readWindowsBinding, windowsProcesses } from "./win32-process.js";
 
 /** What npm does to the folder with the connectors, as its record names it. */
 const EXTENSION_NPM = "extension npm mutation";
+/** What npm does to its global folder during a self-update, as its record names it. */
+const GLOBAL_INSTALL = "global install";
 /** The lock waits' default poll interval, and so the grace of a budget they share. */
 const LOCK_POLL_MS = 200;
 
@@ -440,6 +442,7 @@ function beginProcessMutation(path: string, operation: string, intermediary: boo
 /** Refuse while a marked npm child is live. With a `budget`, wait for it first, in pauses charged to the
  *  budget, so a computer that sleeps during the wait does not spend it. */
 function assertNoProcessMutation(path: string, operation: string, budget?: WaitBudget): void {
+  if (process.platform === "win32" && clearWindowsNpmRun(path, operation, budget)) return;
   let marker = readMarker(path);
   const childAlive = (live: Extract<ProcessMutationRecord, { phase: "live" }>): boolean =>
     live.seedGroup ? process.platform !== "linux" || seedProcessGroupAlive(live.pid) :
@@ -453,16 +456,6 @@ function assertNoProcessMutation(path: string, operation: string, budget?: WaitB
     marker = readMarker(path);
   }
   if (!marker) return;
-  const windowsConnectors = operation === EXTENSION_NPM && process.platform === "win32";
-  // Written once npm's output had ended. npm keeps that open until it ends itself, so it was over by then.
-  if (windowsConnectors && marker.phase === "ambiguous" && /^Windows npm intermediary exited \d+; descendant completion is unproved$/.test(marker.reason))
-    return removeMarker(path, marker.nonce);
-  if (windowsConnectors && marker.phase !== "ambiguous") {
-    const written = lstatSync(path, { throwIfNoEntry: false })?.mtimeMs;
-    if (written !== undefined && windowsNpmRuns(marker, written))
-      throw new Error(`${EXTENSION_NPM} is still running (pid ${marker.phase === "live" ? marker.pid : marker.owner}) - retry once it finishes`);
-    return removeMarker(path, marker.nonce);
-  }
   if (marker.phase === "ambiguous") {
     if (marker.custody) throw new Error(`${marker.operation ?? operation} ended ambiguously (${marker.reason}; ${path}). Run \`cotal update --self\` after its processes exit`);
     throw new Error(`${marker.operation ?? operation} ended ambiguously (${marker.reason}; ${path}) - if no descendant process is running, remove the marker and retry`);
@@ -486,6 +479,40 @@ function assertNoProcessMutation(path: string, operation: string, budget?: WaitB
     );
   }
   removeMarker(path, marker.nonce);
+}
+
+/** What is written only after an npm run has ended, when what it left could not be counted. npm keeps its output open until it ends itself. In a self-update
+ *  it runs in a job of a worker, and Windows ends everything in that job with the worker. */
+const WINDOWS_NPM_ENDED = {
+  [EXTENSION_NPM]: /^Windows npm intermediary exited \d+; descendant completion is unproved$/,
+  [GLOBAL_INSTALL]: /^Windows npm job completion could not be verified$/,
+};
+
+/** Remove the record of an npm run on Windows that is over. One that goes on is waited for within `budget`, then refused. False: this record does not say. */
+function clearWindowsNpmRun(path: string, claim: string, budget?: WaitBudget): boolean {
+  for (;;) {
+    const marker = readMarker(path);
+    if (!marker) return true;
+    const operation = claim === EXTENSION_NPM ? EXTENSION_NPM : marker.operation === GLOBAL_INSTALL ? GLOBAL_INSTALL : undefined;
+    if (!operation || marker.phase === "ambiguous" && !WINDOWS_NPM_ENDED[operation].test(marker.reason)) return false;
+    if (marker.phase !== "ambiguous") {
+      const written = lstatSync(path, { throwIfNoEntry: false })?.mtimeMs;
+      if (written === undefined) return true;
+      if (windowsNpmRuns(marker, written)) {
+        if (!budget || budget.remaining() <= 0)
+          throw new Error(`${operation} is still running (pid ${marker.phase === "live" ? marker.pid : marker.owner}) - retry once it finishes`);
+        const pause = Math.min(1_000, budget.remaining());
+        const started = Date.now();
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause);
+        budget.charge(pause, started, Date.now());
+        continue;
+      }
+      // Its owner has ended too, so nobody changes this record any more. What the owner wrote last counts.
+      if (JSON.stringify(readMarker(path)) !== JSON.stringify(marker)) continue;
+    }
+    removeMarker(path, marker.nonce);
+    return true;
+  }
 }
 
 /** The programs that an npm run on Windows consists of. */

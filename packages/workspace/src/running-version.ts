@@ -7,7 +7,7 @@ const AGAIN_MS = 60_000;
  *  connectors the process uses. This record leaves that open, so a connector that is added later still counts. It waits for an update that is
  *  running, so the caller doesn't wait for it. `report` gets the reason when the record can't be made yet. */
 export async function keepRunningVersion(report?: (line: string) => void): Promise<void> {
-  // npm replaces the package in place on Windows, so no version has a folder of its own there.
+  // On Windows the record that every program makes beside the kept versions covers a Manager too.
   if (process.platform === "win32") return;
   try {
     const record = await retainConnectorSeat("process", `manager-${process.pid}`);

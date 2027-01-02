@@ -52,13 +52,14 @@ export async function prepareExecutionUpdate(version: string, globalRoot: string
       if (result.signal) throw new Error(`target staging interrupted: npm terminated by ${result.signal}`);
       throw result.stagingFailure ?? new Error(`target staging failed: ${result.error || result.stderr.trim() || result.stdout.trim() || `npm exited ${result.status}`}`);
     }
-    const source = join(staging, "lib/node_modules/cotal-ai");
+    // npm on Windows has its global packages directly in the prefix.
+    const modules = join(staging, process.platform === "win32" ? "node_modules" : "lib/node_modules"), source = join(modules, "cotal-ai");
     updateStep("stage-verify");
-    verifyGlobalEntry(join(staging, "lib/node_modules"), version);
+    verifyGlobalEntry(modules, version);
     verifySelected(source, version);
     updateStep("stage-retain");
     generation = retainExecutionGeneration(installed, source);
-  } finally { rmSync(staging, { recursive: true, force: true }); }
+  } finally { rmSync(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
   let journal: string | undefined;
   let accepted = false;
   let admittedDaemon: ExecutionPreinstallReceipt["daemon"];
