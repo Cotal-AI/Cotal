@@ -129,7 +129,12 @@ under `Needs an answer`, along with its recorded checkpoint schema as JSON when 
 then does Next offer `answer`. The schema is guidance; checkpoint answers are not checked against it.
 A checkpoint with a `to` prints
 beside its question whom it escalates to, and once it has escalated, until when that attempt is open. A pause counts as open while its
-last journal row is pending, so a settled or expired one is not listed there.
+last journal row is pending and it has taken no answer, so a settled or expired one is not listed there.
+A pause takes its answer before the run records the step, so `Answers` can list one as
+`not recorded yet`. A running driver records it within seconds. If it stays that way, nothing may be
+driving the run, for example because the computer of its manager is gone. Start that manager again, or
+continue the run with `cotal run resume <runId>`. The run goes on with the saved answer.
+A revoked run is not resumed.
 A pause settled with an accepted answer prints its value as JSON plus the recorded answerer,
 artifact when present, time, and answer id, then one `amended` line per later amendment, in the
 order the store committed them, so the last is the current position. A value longer than 120

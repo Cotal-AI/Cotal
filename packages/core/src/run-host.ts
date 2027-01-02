@@ -274,7 +274,7 @@ export type RunJournalRow =
       /** On a step in a branch that lost a `race`, that race's step key. The program never read
        *  what the step settled with, so an answer it holds was not acted on. */
       readonly lostRace?: string;
-      /** What an open pause asks, present only while it is open. */
+      /** What a pause asks, present while its step is pending. */
       readonly asks?: string;
       /** The schema recorded for an open checkpoint, passed through without interpretation. */
       readonly schema?: unknown;
@@ -287,7 +287,8 @@ export type RunJournalRow =
       /** The accepted answer of a settled pause: named by a checkpoint's settled result, and for an
        * `ask`, whose result is the value alone, read from the answer record its last attempt's settle
        * named. A pause cancelled after it accepted an answer carries that answer too, read the same
-       * way. Absent for open and expired pauses and ordinary steps. */
+       * way, and so does a pause whose run has not recorded the step yet: its last row still reads
+       * `pending`. Absent for open and expired pauses and ordinary steps. */
       readonly answer?: {
         readonly answerId: string;
         readonly value?: unknown;
