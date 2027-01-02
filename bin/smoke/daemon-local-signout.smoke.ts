@@ -737,9 +737,10 @@ try {
     return { signedIn: loadIdpSession(f.home, idp) !== undefined, spaces: Object.keys(records("account-spaces.json")?.spaces ?? {}), signedOut: records("signed-out-account.json")?.idpUrl };
   }
   type Asked = { url: string; method?: string; authorization: string | null; body: unknown; redirect?: string; left: ReturnType<typeof left> };
-  /** Signs in `idp`'s account and no other, with one space that is on here. */
+  /** Signs in `idp`'s account and no other, with one space that is on here. What an earlier sign-out in this home recorded is gone. */
   function onlyAccount(f: Fixture, idp: string) {
     rmSync(join(f.home, "idp-sessions.json"));
+    rmSync(join(f.home, "daemon", "signed-out-account.json"), { force: true });
     saveIdpSession(f.home, idp, own);
     const [account] = signedInMachineAccounts(f.home);
     mkdirSync(join(f.home, "daemon"), { recursive: true, mode: 0o700 });

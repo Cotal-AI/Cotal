@@ -944,7 +944,7 @@ const authCommands: Command[] = [
       jsonFlag, plainFlag,
       { name: "idp", type: "string", value: "<auth base URL>", description: "Auth base URL, e.g. <origin>/api/auth" },
       { name: "stop-agents", type: "boolean", description: "Stop running agents on this computer for this account's spaces without prompting" },
-      { name: "local", type: "boolean", description: "disconnect this computer's spaces locally and forget its cached login, also when the provider can't be reached; the provider session and remote Manager registrations stay until they expire or are removed there. Cotal Cloud is asked once to sign out the desktop app's Cloud window" },
+      { name: "local", type: "boolean", description: "disconnect this computer's spaces locally and forget its cached login, also when the provider can't be reached; the provider session and remote Manager registrations stay until they expire or are removed there. For a Cotal Cloud login, Cotal Cloud is asked once to sign out the desktop app's Cloud window" },
     ],
     run: runLogout,
   },
