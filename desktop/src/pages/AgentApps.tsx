@@ -171,7 +171,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
           closeMore();
           void app.apps.signOut(item, targets.map(({ space, lifecycleUid }) => ({ space, lifecycleUid: lifecycleUid! })));
         }} onCancel={closeMore}>
-          This also signs you out in your own terminal. {targets.length ? `Cotal will stop ${targets.map(agent => shownAgentName(agent.name)).join(", ")} before signing out. ` : ""}{name === "codex" ? "Sign-ins for tools you added to Codex stay. " : ""}To use another account, sign in again afterwards.
+          This also signs you out in your own terminal. {targets.length ? `Cotal will stop ${targets.map(agent => shownAgentName(agent.name)).join(", ")} before signing out. ` : ""}{name === "codex" ? `OpenAI may also sign you out of Codex on your other computers. ${own.length ? "It may also end the sign-ins that agents have for themselves. " : ""}Sign-ins for tools you added to Codex stay. ` : ""}To use another account, sign in again afterwards.
         </Ask>
         : asks ? <Ask confirm="Update Codex" harmless onConfirm={act} onCancel={() => app.apps.clear(name)}>{note ? `The older Codex is in ${note}.` : "Then this computer has one Codex again."}</Ask>
         : spaces.length ? <Ask lead={`Which space should your chats in ${title} use?`} choices={spaces.map(({ space, label }) => ({ value: space, label }))} confirm="Set up chats" harmless onConfirm={chosen => void app.apps.setUpChats(item, chosen)} onCancel={() => app.apps.clear(name)} />

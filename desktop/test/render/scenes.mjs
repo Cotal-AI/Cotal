@@ -285,6 +285,7 @@ export const scenes = [
   { name: "app-own-sign-in-left", native: { ...ownSignIns, refusals: { "agent-app-sign-out": { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "No agent can start with this sign-in any more, but it is still on this computer, because release-notes may still be running. It goes when that agent has ended." } } }, act: steps(apps_, signOutOwn("release-notes"), press("button", "End the agent and sign out")), expect: waitForText("No agent can start with this sign-in any more") },
   { name: "app-sign-out-leaves-own", native: { ...ownSignIns, apps: [apps[0], { ...ownSignInApp, signOut: true }, ...missing] }, act: steps(apps_, moreCodex, page => page.getByRole("button", { name: "Sign out: Codex", exact: true }).click()), expect: async page => {
     await page.getByRole("button", { name: "Sign out", exact: true }).first().waitFor();
+    await waitForText("OpenAI may also sign you out of Codex on your other computers. It may also end the sign-ins that agents have for themselves.")(page);
     if (await page.getByText("Cotal will stop release-notes").count()) throw new Error("an agent with a sign-in of its own would be stopped");
   }, waits: true },
   { name: "apps-three-at-once", native: { ...working, apps: none, hold: ["agent-app-install"], events: { "agent-app-install": [{ event: "agent-app-progress", line: "Downloading the installer from its maker" }] } }, act: steps(apps_, press("button", "Install: Claude Code"), press("button", "Install: Codex"), press("button", "Install: pi")) },
