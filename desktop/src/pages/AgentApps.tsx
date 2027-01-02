@@ -206,7 +206,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
           {finished && <p className="text-foreground">{finished}</p>}
           {item.desktopApp && item.state === "signed-in" && <p>To sign out, use the {item.desktopApp} desktop app.</p>}
           {result && <div role="status">
-            <p>{result.remaining.length || result.inventoryUnknown || result.running.length ? "Sign-out is incomplete." : "Signed out here."}</p>
+            <p>{result.remaining.length || result.inventoryUnknown || result.running.length ? "Sign-out is incomplete." : `Signed out here.${name === "claude" ? " If Claude Code couldn't reach Anthropic, the old sign-in may still work until you end it at claude.ai/settings/claude-code." : ""}`}</p>
             {result.remaining.map(label => <p key={label}>Still signed in or unconfirmed: {label}.</p>)}
             {result.inventoryUnknown && <p>{result.inventoryNotice ?? "Cotal couldn't confirm which agents are still running."}</p>}
             {leftRunning.map(agent => (
