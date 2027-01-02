@@ -140,7 +140,7 @@ For a server without Desktop, follow [Headless CLI](headless-cli.mdx).
 
 ## Good to know
 
-In Desktop, **Stop** asks the local Manager to stop your running agent even when the space is disconnected. The same account must still be saved on this computer. An explicit access refusal still blocks Stop. A Manager kept from an older version and agents handed to another runtime or started under delegated authority need a connection. If the Manager restarts offline, Stop is unavailable until it reaches the space again. The Manager finishes releasing the name when it reconnects. Starting the agent again requires a connection.
+In Desktop, **Stop** asks the local Manager to stop your running agent even when the space is disconnected. The same account must still be saved on this computer. An explicit access refusal still blocks Stop. A Manager kept from an older version and agents handed to another runtime or started under delegated authority need a connection. So does every agent of a Manager that was started on Linux while systemd did not answer. If the Manager restarts offline, Stop is unavailable until it reaches the space again. The Manager finishes releasing the name when it reconnects. Starting the agent again requires a connection.
 
 - Closing the Desktop window hides it in the menu bar or system tray. **Quit app (computer stays connected)** exits the app but leaves the background service running.
 - A sleeping computer can't answer launch requests. After it wakes or the network returns, Cotal reconnects on its own when the space is reachable again.
