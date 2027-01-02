@@ -23,7 +23,9 @@
  *  3. over the real control socket, `quiesce` on an idle seat answers the session id and its transcript
  *     file, both as the session-state file records them, and refuses while a turn runs, a background command
  *     runs or a wake-up is scheduled that sleep can lose; the `session` reply gives the same answer and pauses nothing.
- *     It says that the session is confirmed only while the last main event named the same one;
+ *     It says that the session is confirmed only while the last main event named the same one. A connector
+ *     that came back in a running session is told that session by the mod, which makes the seat ready to
+ *     sleep and hands out nothing;
  *  4. a message relayed while the seat is quiesced is held, and after `unquiesce` it reaches the next turn;
  *  5. the connector declares `supportsSleep`, `supportsSessionReopen` and `supportsSessionContinuation`.
  *
@@ -380,7 +382,12 @@ async function child(): Promise<void> {
     writeFileSync(sessionState, `${JSON.stringify({ version: 1, sessionId: SESSION, status: "running" })}\n`, { mode: 0o600 });
     const beforeStart = await call({ op: "session" });
     check("3d before SessionStart, the seat names no session", beforeStart.ok === false, beforeStart);
-    await hook({ hook_event_name: "SessionStart", source: "startup" });
+    const told = await hook({ hook_event_name: "SessionStart", source: "resume", cotal_returned: true });
+    const ready3 = await call({ op: "session" });
+    check("3u a connector told the session after it came back can sleep", ready3.ok === true && ready3.sessionId === SESSION && (ready3.sleep as { ok?: boolean } | undefined)?.ok === true, ready3);
+    const opened = await hook({ hook_event_name: "SessionStart", source: "startup" });
+    check("3v and that event is answered empty, where a session's own start hands out the opening context",
+      JSON.stringify(told) === "{}" && JSON.stringify(opened).includes("additionalContext"), { told, opened: JSON.stringify(opened).slice(0, 200) });
     {
       const started = await call({ op: "session" });
       const NEXT = "0b9d8c7e-1a2b-4c3d-9e8f-7a6b5c4d3e2f", next = { session_id: NEXT, transcript_path: join(dirname(transcript), `${NEXT}.jsonl`) };
