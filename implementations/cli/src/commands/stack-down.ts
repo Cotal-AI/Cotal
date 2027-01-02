@@ -16,7 +16,7 @@ import { CotalEndpoint, DEFAULT_SPACE, deliveryLeaseHolderFor, MANAGER_START_PAY
 import {
   CommandFailure, ConfirmationRequired, assertRecordIdentity, canonicalRoot, codeSpan, commandFailureReport, commandIsCotalSupervisor, deliveryCredsKey, findMesh, getSpaceAuth, isCommandFailure, isConnectRefusal, oneLine, presentationOf, processStopped, readBrokerPolicy, readNatsInfoGreeting, readProcessCommand, recordMesh, recordOperationSpace, recordPreparedSpace, releaseMaintenanceLock, removeMesh, removeMeshesByRoot, renderReport, resolveMeshTarget, windowsShellWord, workspaceSecretStore, writeResult,
   type MaintenanceLock, type MeshEntry, type OutputWarning, type Presentation, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan,
-  hasUserAuthState, localProcessPathCandidates, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_LOGFILE, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MANAGER_SPARE_CAPABILITY, retainedLegacyBroker, stopReservationPath,
+  hasUserAuthState, loadManagerInstanceIdentity, localProcessPathCandidates, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_LOGFILE, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MANAGER_SPARE_CAPABILITY, retainedLegacyBroker, stopReservationPath,
 } from "@cotal-ai/workspace";
 import { brokerLaunchAt } from "../lib/broker-service.js";
 import { brokerStoreWrite, fullStoreStopRefusal, jetStreamDisabled, jetStreamDisabledRefusal, preparationTimeout, readStoredBytes, recordedStore, storeFull, storeRefusedWrite, storeWriteError, storeWriteFailedRefusal } from "../lib/broker-store-health.js";
@@ -339,9 +339,15 @@ export function nothingRunning(presentation: Presentation, target: { root: strin
   ] }));
 }
 
+function managerRanHere(root: string, space: string): boolean {
+  try { return loadManagerInstanceIdentity(root, space) !== undefined; }
+  catch { return true; } // A damaged identity still says that one ran.
+}
+
 function stoppedRestart(target: { root: string; space?: string }, noManager: boolean, journal?: StackJournal, description = noManager ? "Start the stack without a manager" : "Start it") {
   const { root, space } = target, up = `${displayCmd()} up`;
-  const retained = !journal && space && hasUserAuthState(root, space, { readOnly: true }) ? retainedLegacyBroker(root) : undefined;
+  // A plain `up` brings such a stack back with user auth and a manager, so only one that never ran a manager names both.
+  const retained = !journal && space && hasUserAuthState(root, space, { readOnly: true }) && !managerRanHere(root, space) ? retainedLegacyBroker(root) : undefined;
   if (retained && !retained.open && space)
     return { command: `${up} --foreground --no-manager --user-auth --space ${shellWord(space)} --server ${shellWord(retained.server)}`, description: "Start it with user auth" };
   const command = `${up}${noManager ? " --no-manager" : ""}`;

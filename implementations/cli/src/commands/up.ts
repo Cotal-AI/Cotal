@@ -201,6 +201,7 @@ import {
   type DetachOpts,
   startMeshDetached,
   assertBrokerAddressFree,
+  lastRanWithUserAuth,
   refuseStartOverUserState,
   ensureRootForSpace,
   unnamedDefault,
@@ -979,6 +980,9 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       if (!handedOff) releaseMaintenanceLock(lock);
     }
   }
+  // Only silence inherits a mode: a folder that last ran with user auth starts with it again.
+  const sameUserAuth = !values["user-auth"] && !values.open && !values.file && lastRanWithUserAuth(cotalRoot(), values.space ?? folderSpace());
+  if (sameUserAuth) values["user-auth"] = true;
   const wantUser = Boolean(values["user-auth"]);
   // BROKER-ONLY MODE (#1417). `--no-manager` names what it omits, and the two manager-shaping flags
   // are refused beside it rather than silently dropped: a runtime selected or a ceiling recorded for
@@ -1288,7 +1292,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     // summary remains, and a start that would differ from it refuses, naming its manifest.
     const keptStopped = registration !== undefined && !resumeAttempt && values.server === undefined && keepsRegistration(registration) && !(await isReachable(registration.server));
     const registeredServer = keptStopped ? undefined : registration?.server;
-    const implicit = !resumeAttempt && registeredServer === undefined && values.server === undefined && values.host === undefined && !values["user-auth"];
+    const implicit = !resumeAttempt && registeredServer === undefined && values.server === undefined && values.host === undefined && (sameUserAuth || !values["user-auth"]);
     // THE ADDRESS AND THE MODE ARE TWO DECISIONS, and only the address belongs to `--server` and
     // `--host`. Reading both off `implicit` meant that naming the address dropped the mode: an open
     // root restarted at the address it already ran on came back in static auth, with a delivery
@@ -1305,9 +1309,9 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     // Printed below, once this up is known to start the stack: a refresh of the running one says nothing.
     let stoppedStart: string | undefined;
     if (retained) {
-      stoppedStart = `starting this folder's stopped stack as it last ran: ${serving(retained.server)}${values.open ? ", open" : ""}`;
-    } else if (recorded?.open) {
-      stoppedStart = "starting this folder's stopped stack in the mode it last ran: open";
+      stoppedStart = `starting this folder's stopped stack as it last ran: ${serving(retained.server)}${values.open ? ", open" : sameUserAuth ? ", with user auth" : ""}`;
+    } else if (recorded?.open || (recorded && sameUserAuth)) {
+      stoppedStart = `starting this folder's stopped stack in the mode it last ran: ${sameUserAuth ? "user auth" : "open"}`;
     } else if (implicit) {
       const cleaned = cleanedManifestStart(cotalRoot(), recordedSpace, values.open === true);
       if (cleaned) throw new CommandFailure("refused", "CONFLICT", `this folder was deployed from a manifest as "${cleaned.space}" at ${cleaned.server} in ${cleaned.mode === "open" ? "open" : "static auth"} mode, and its identity and broker configuration were removed, so a bare up would not start it as it was deployed; nothing was started`, { target: { root: cotalRoot(), space: cleaned.space, server: cleaned.server }, remedy: `deploy it again with ${codeSpan(cleaned.command)}` });

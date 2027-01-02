@@ -328,8 +328,8 @@ A bare `down` in a folder whose stack is already stopped stops nothing. It repor
 in that folder is not running, with outcome `no-op` and exit 0, and writes nothing, so it needs no
 `--yes`. `--dry-run`, `--json` and `--plain` also report the no-op. The text receipt and preview
 name `cotal up --no-manager` for a stopped broker-only controller stack. For a stopped legacy
-user-auth stack they show a foreground restart without a manager, with `--user-auth` and the
-recorded space and broker address. Other stacks show `cotal up`.
+user-auth stack that never ran a manager they show a foreground restart without one, with `--user-auth`
+and the recorded space and broker address. Other stacks show `cotal up`.
 Before the first `up`,
 `down --space <name>` gives the same no-op when the name matches the space prepared in this folder.
 A stop with a different name refuses with `UNSUPPORTED`, exit 2, with or without `--json` or

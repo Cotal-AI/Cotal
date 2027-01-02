@@ -230,7 +230,7 @@ function migrateLegacyUserAuthState(root: string, space: string, canonical: stri
  *  it (a file has no children). */
 const USER_AUTH_MARKER_FILES = ["idp.json", "callout.json"] as const;
 
-function pathHasUserAuthMarker(dir: string): boolean {
+function pathHasUserAuthMarker(dir: string, markers: readonly string[] = USER_AUTH_MARKER_FILES): boolean {
   let st;
   try {
     st = lstatSync(dir);
@@ -244,7 +244,7 @@ function pathHasUserAuthMarker(dir: string): boolean {
   // user-auth state dir as "static mode" — and a caller like `mint` then writes static admin creds
   // onto a user-auth space. Only ENOENT means "this pin is absent"; anything else is uncertainty
   // about a trust marker, and uncertainty fails CLOSED (loud), never open.
-  return USER_AUTH_MARKER_FILES.some((f) => {
+  return markers.some((f) => {
     try {
       return lstatSync(join(dir, f)).isFile();
     } catch (e) {
@@ -260,6 +260,11 @@ function pathHasUserAuthMarker(dir: string): boolean {
  *  has already been migrated by the time the marker is checked. */
 export function hasUserAuthState(root: string, space: string, options: { readonly readOnly?: boolean } = {}): boolean {
   return pathHasUserAuthMarker(userAuthStateDir(root, space, options));
+}
+
+/** Whether the user-auth state of `space` holds the pin of its IdP, so that a start with user auth needs no `--idp`. */
+export function hasPinnedIdp(root: string, space: string): boolean {
+  return pathHasUserAuthMarker(userAuthStateDir(root, space, { readOnly: true }), ["idp.json"]);
 }
 
 /** Every space with user-auth state under this auth dir, detectable WITHOUT `broker.json`/accounts:
