@@ -58,6 +58,13 @@ const cli = (cwd: string, ...args: string[]): Run => {
 const shown = (run: Run) => ({ status: run.status, error: run.env?.error, out: run.stdout.slice(-1000), err: run.stderr.slice(-1500) });
 const digest = (path: string) => existsSync(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : "absent";
 const accountFiles = (root: string) => readdirSync(join(root, ".cotal", "auth")).filter((name) => name.startsWith("account.")).sort();
+// Each account record without its signed account: a later `up` signs that again when it lists the
+// credentials of the run before as ended. The keys beside it must not change.
+const accountKeys = (root: string) => JSON.stringify(accountFiles(root).map((name) => {
+  const record = JSON.parse(readFileSync(join(root, ".cotal", "auth", name), "utf8")) as { account: Record<string, string> };
+  const { jwt, ...keys } = record.account;
+  return [name, typeof jwt, { ...record, account: keys }];
+}));
 // Project roots sit beside COTAL_HOME, never inside it.
 const folder = (name: string) => {
   const root = mkdtempSync(join(tmpdir(), `cotal-legacy-root-${name}-`));
@@ -81,7 +88,7 @@ try {
     check("an unprepared folder starts on the retained launcher", first.status === 0, shown(first));
     check("the retained launcher writes no stack journal", !existsSync(join(root, ".cotal", "stack-controller.json")));
     const store = digest(join(root, ".cotal", "store.id"));
-    const accounts = accountFiles(root).map((name) => `${name}:${digest(join(root, ".cotal", "auth", name))}`);
+    const accounts = accountKeys(root);
     const stopped = cli(root, "down", "--yes");
     check("down stops it and removes its registration", stopped.status === 0 && findMesh(space) === undefined, shown(stopped));
 
@@ -94,7 +101,7 @@ try {
     check("it starts again at its own address", findMesh(space)?.server === server && again.stdout.includes(`as it last ran: ${server}`), shown(again));
     check("it still has no stack journal", !existsSync(join(root, ".cotal", "stack-controller.json")));
     check("its store identity is unchanged", digest(join(root, ".cotal", "store.id")) === store);
-    check("its account records are unchanged", JSON.stringify(accountFiles(root).map((name) => `${name}:${digest(join(root, ".cotal", "auth", name))}`)) === JSON.stringify(accounts));
+    check("the keys in its account records are unchanged", accountKeys(root) === accounts && accounts.includes('"string"'));
     const last = cli(root, "down", "--yes");
     check("down stops it again", last.status === 0, shown(last));
   }

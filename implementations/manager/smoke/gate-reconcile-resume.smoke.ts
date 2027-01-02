@@ -39,7 +39,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 const casLoss = (message = "wrong last sequence") => Object.assign(new Error(message), { code: 10071 });
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-type Stored = { value: Uint8Array; revision: number; operation: "PUT" | "DEL" };
+type Stored = { value: Uint8Array; revision: number; operation: "PUT" | "DEL"; created: Date };
 
 function memKv(): KV & {
   dump: (key: string) => Stored | undefined;
@@ -111,7 +111,7 @@ function memKv(): KV & {
       const current = store.get(key);
       if (current?.operation === "PUT") throw casLoss(`create ${key}`);
       const revision = ++sequence;
-      store.set(key, { value, revision, operation: "PUT" });
+      store.set(key, { value, revision, operation: "PUT", created: new Date() });
       writes.push({ key, value: dec.decode(value), revision });
       return revision;
     },
@@ -120,7 +120,7 @@ function memKv(): KV & {
       if (opts?.previousSeq !== undefined && (current?.revision ?? 0) !== opts.previousSeq)
         throw casLoss(`put ${key}`);
       const revision = ++sequence;
-      store.set(key, { value, revision, operation: "PUT" });
+      store.set(key, { value, revision, operation: "PUT", created: new Date() });
       writes.push({ key, value: dec.decode(value), revision });
       return revision;
     },
@@ -128,7 +128,7 @@ function memKv(): KV & {
       const current = store.get(key);
       if (!current || current.revision !== expected) throw casLoss(`update ${key}`);
       const revision = ++sequence;
-      store.set(key, { value, revision, operation: "PUT" });
+      store.set(key, { value, revision, operation: "PUT", created: new Date() });
       writes.push({ key, value: dec.decode(value), revision });
       return revision;
     },
@@ -140,7 +140,7 @@ function memKv(): KV & {
       const current = store.get(key);
       if (opts?.previousSeq !== undefined && current?.revision !== opts.previousSeq)
         throw casLoss(`delete ${key}`);
-      store.set(key, { value: enc.encode(""), revision: ++sequence, operation: "DEL" });
+      store.set(key, { value: enc.encode(""), revision: ++sequence, operation: "DEL", created: new Date() });
     },
     keys: async (filter?: string) => {
       const prefix = typeof filter === "string" ? filter.replace(/>$/, "") : "";

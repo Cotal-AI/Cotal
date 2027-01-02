@@ -168,7 +168,7 @@ try {
     const status = runFromCache(["status", "--plain"]);
     suite.check(`${name} status suggests its runner, not the transient shim`, status.status === 0 &&
       status.stdout.includes(`  ${prefix} login `) && status.stdout.includes(`  ${prefix} setup `) &&
-      status.stdout.includes(`\`${prefix} up\` in a project`), status);
+      status.stdout.includes(`prepare a space with \`${prefix} space create <name> --root `), status);
     const onPath = runFromCache([], `${shims}:${env.COTAL_BIN_DIR}:${tools}`);
     suite.check(`${name} card prefers a durable cotal when present`, onPath.status === 0 && onPath.stdout.includes("  cotal status "), onPath);
     if (name === "pnpm 11 dlx") {
