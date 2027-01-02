@@ -306,7 +306,10 @@ export class SeatCustody {
     // at launch: a successor of the same instance finds it only through this record.
     const custodyReference = a.handle.reference;
     const hostedCustody = runtime instanceof HostedPtyRuntime && custodyReference !== undefined;
-    const execution = (hostedCustody || a.keepAfterHostRestart) && !a.terminalizing ? launchEvidence(a.handle) : undefined;
+    // The sign-in service keeps an agent's name until somebody retires the agent. Where its program ends with this Manager, only a record
+    // leads the next one to it. The service of a hosted Manager gives the name to the next start. Only its user retires a delegated agent.
+    const endsHere = this.state.userMode && !this.config.remoteAuthority && !a.delegated && a.handle.kind === "pty" && typeof a.handle.release !== "function";
+    const execution = (hostedCustody || a.keepAfterHostRestart || endsHere) && !a.terminalizing ? launchEvidence(a.handle) : undefined;
     if (!this.deps.staticAuth() && !hostedCustody && !execution) return;
     const policy = a.restart?.policy;
     const adoptable = custodyReference !== undefined && typeof runtime.adopt === "function";

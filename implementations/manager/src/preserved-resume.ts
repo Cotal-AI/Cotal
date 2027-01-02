@@ -1292,7 +1292,7 @@ export class PreservedResume {
       const unbound = await this.armResumedSeat(managed, connector, prepared, supervised);
       if (unbound !== undefined) return await this.stopFailedResume(managed, "resume-session-rebind-failed", unbound);
       if (!this.config.resumeAttemptId) managed.suppressCleanup = false;
-      if (supervised || managed.keepAfterHostRestart) this.refreshSeatRecord(managed);
+      if (supervised || managed.keepAfterHostRestart || (this.state.userMode && this.parts.preservation.isProcessBoundSeat(managed))) this.refreshSeatRecord(managed);
       this.watchExit(managed);
       if (this.agents.get(managed.name) !== managed)
         return { ok: false, error: `${managed.name} exited immediately after same-principal readiness` };
@@ -1355,7 +1355,7 @@ export class PreservedResume {
       if (!stopped.ok) console.error(`! ${stopped.error}`);
       return;
     }
-    if (supervised || managed.keepAfterHostRestart) this.refreshSeatRecord(managed);
+    if (supervised || managed.keepAfterHostRestart || (this.state.userMode && this.parts.preservation.isProcessBoundSeat(managed))) this.refreshSeatRecord(managed);
   }
 
   /** A resumed seat keeps its retained credentials, so freeing it runs no deprovision and nothing

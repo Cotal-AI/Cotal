@@ -1313,7 +1313,9 @@ export class Manager {
       let exited = false;
       try { exited = seat.handle.status() === "exited"; }
       catch { /* An unreadable handle has not proved its exit. */ }
-      if (exited) {
+      // Nothing can start this seat again, so it is retired now. A hosted Manager has no record of it for the next one.
+      if (this.isProcessBoundSeat(seat) && !seat.keepAfterHostRestart) stranded.push(seat);
+      else if (exited) {
         seat.suppressCleanup = true;
         EndingNote.unasked(seatEndingOf(seat.handle), state, `manager-${cause}`, observedAt);
         this.agents.delete(seat.name);

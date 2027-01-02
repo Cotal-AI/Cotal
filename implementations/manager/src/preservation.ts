@@ -12,7 +12,7 @@ import { credRenewIntervalMs } from "./credential-renewal.js";
 import { resumesRefusedFullAccess } from "./full-access.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
-import { readInlineOpenCodePermission, usesInlineOpenCodePermission } from "./inline-opencode-permission.js";
+import { readInlineOpenCodePermission, UnreadSnapshotError, usesInlineOpenCodePermission } from "./inline-opencode-permission.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 import { RELEASED_LIMIT_STEPS_MS, RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay, type ReleasedAdoptionOutcome } from "./released-adoption-retry.js";
@@ -624,7 +624,8 @@ export class Preservation {
     return undefined;
   }
 
-  inventoryIntegrityError(entry: ManagerResumeAgent): string | undefined {
+  /** `unread` is called where a file couldn't be read for another reason than that it is missing. Nothing follows from that about the file. */
+  inventoryIntegrityError(entry: ManagerResumeAgent, unread?: () => void): string | undefined {
     if (entry.launch.source.kind === "manifest" && !entry.launch.source.runId)
       return "resolved manifest launch has no retained runId";
     if (!entry.dependencies.some((path) => resolve(path) === resolve(entry.launch.source.configPath)))
@@ -646,6 +647,7 @@ export class Preservation {
         const st = lstatSync(path);
         if (!st.isFile() || st.isSymbolicLink()) return `retained reference is not a regular non-symlink file: ${path}`;
       } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") unread?.();
         return `retained reference unavailable: ${path} (${rejectionText(e)})`;
       }
     }
@@ -675,21 +677,25 @@ export class Preservation {
           return `manifest source changed since it became effective: ${specPath}`;
       }
     } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") unread?.();
       return `retained reference cannot be hashed: ${rejectionText(e)}`;
     }
     return undefined;
   }
 
-  inventoryReferenceError(entry: ManagerResumeAgent, forWake = false): string | undefined {
+  inventoryReferenceError(entry: ManagerResumeAgent, forWake = false, unread?: () => void): string | undefined {
     if (forWake && recordsLaunchOptions(this.config.workspaceRoot, this.managerInstanceId, entry))
-      return this.inventoryIntegrityError(withoutKeptOptions(this.config.workspaceRoot, entry));
+      return this.inventoryIntegrityError(withoutKeptOptions(this.config.workspaceRoot, entry), unread);
     const readSaved = usesInlineOpenCodePermission(entry) ? readInlineOpenCodePermission : usesClaudePermissionMode(entry) ? readClaudePermissionMode : undefined;
     if (forWake && readSaved) {
       try { readSaved(this.config.workspaceRoot, entry); }
-      catch (error) { return rejectionText(error); }
-      return this.inventoryIntegrityError(entry);
+      catch (error) {
+        if (error instanceof UnreadSnapshotError) unread?.();
+        return rejectionText(error);
+      }
+      return this.inventoryIntegrityError(entry, unread);
     }
-    return this.inventoryRelaunchError(entry) ?? this.inventoryIntegrityError(entry);
+    return this.inventoryRelaunchError(entry) ?? this.inventoryIntegrityError(entry, unread);
   }
 
   fileDigestOrEmpty(path: string): string {
