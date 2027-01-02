@@ -555,19 +555,24 @@ other one is read at the start: the Manager's name, runtime and console address,
 broker's address, certificates, limits and log files. Channel settings are not start options. `cotal channel`
 changes them on a running space.
 
-Agents that sleep during the restart keep their names and their conversations:
+Agents that sleep during the restart keep their names and their conversations. In the project folder of the
+stack:
+
+1. Run [`cotal down --keep-agents`](cli-shutdown.mdx#keep-agents). It puts every running agent to sleep, then
+   stops the stack.
+2. Run `cotal up` with the new option. It wakes these agents, each in its conversation and in a new process.
+
+A Manager that `cotal manager start` started restarts on its own, and the broker keeps running:
 
 1. Run `cotal ps` to see which agents run.
 2. Run `cotal sleep <name>` for each of them. If it refuses an agent, it says why, and the agent keeps
    running. Let that agent finish or stop it before you go on.
-3. In the project folder of the stack, run `cotal down`, then `cotal up` with the new option. For a Manager
-   that `cotal manager start` started, run `cotal manager stop`, then `cotal manager start` with the new
-   option. The broker keeps running.
-4. Run `cotal wake <name>` for each agent. It goes on in its conversation, in a new process.
+3. Run `cotal manager stop`, then `cotal manager start` with the new option. Leave out `--with-agents`, because
+   it ends the sleeping agents too.
+4. Run `cotal wake <name>` for each agent.
 
-Leave out `--with-agents` in step 3, because it ends the sleeping agents too. Without it, `cotal down`,
-`cotal manager stop` and `cotal manager restart` still end an agent in the manager's own terminal (`pty`) that
-is not asleep.
+`cotal down` without `--keep-agents`, `cotal manager stop` and `cotal manager restart` end an agent in the
+manager's own terminal (`pty`) that is not asleep.
 
 [Some agents can't sleep](cli-agents.mdx#sleep-and-wake): agents on an open mesh, in a runtime other than
 `pty` or started for one task (`once`), and Claude Code agents on Windows. Let those finish first.

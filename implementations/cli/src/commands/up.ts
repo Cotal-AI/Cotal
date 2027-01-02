@@ -378,6 +378,7 @@ async function holdStack(root: string, space: string, start?: () => Promise<void
     handOverStartupNotice();
     let failure: { error: unknown } | undefined;
     try { held = await start(); } catch (error) { failure = { error }; }
+    if (!requested && !failure) await wakeLeftAsleep(root).catch((error: unknown) => console.error((error as Error).message));
     releaseStart = () => { process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); process.off("SIGHUP", hangup); };
     if (requested || failure) releaseStart();
     if (requested === "SIGHUP") hangupForegroundStack(root, space, outsideCmd);
@@ -386,6 +387,12 @@ async function holdStack(root: string, space: string, start?: () => Promise<void
     if (requested) return;
   }
   return holdAfterStart(root, space, outsideCmd, held, releaseStart, releaseRestoreNotice);
+}
+
+/** Wake the agents that an update or `cotal down --keep-agents` left asleep in this stack. */
+async function wakeLeftAsleep(root: string): Promise<void> {
+  if (recordedLocalProcessPaths(REST_RECORD, root).length > 0)
+    await (await import("./update-legacy-cutover-live.js")).wakeAfterUp(root, cliVersion(), (line) => console.error(line));
 }
 
 /** The registered `up` command. When a background run is the main process of a systemd unit, it
@@ -400,9 +407,8 @@ export async function upCommand(args: ParsedArgs): Promise<void> {
   } catch (error) {
     throw seedMovedFailure(error);
   }
-  const root = args.values.root === undefined ? cotalRoot() : preparedUpRoot(String(args.values.root));
-  if (args.values.foreground !== true && recordedLocalProcessPaths(REST_RECORD, root).length > 0)
-    await (await import("./update-legacy-cutover-live.js")).wakeAfterUp(root, cliVersion(), (line) => console.error(line));
+  // A foreground run wakes them before it holds the terminal.
+  if (args.values.foreground !== true) await wakeLeftAsleep(args.values.root === undefined ? cotalRoot() : preparedUpRoot(String(args.values.root)));
   const warning = upSystemdSupervisionWarning(args.values);
   if (warning) console.error(c.yellow(warning));
 }
@@ -2039,6 +2045,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     throw error;
   }
   releaseStartupLock();
+  await wakeLeftAsleep(cotalRoot()).catch((error: unknown) => console.error((error as Error).message));
   await new Promise<void>(() => {});
   } finally {
     releaseStartupLock();

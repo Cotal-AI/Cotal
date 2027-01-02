@@ -523,6 +523,7 @@
   "cli:down--file": "pending:team remove",
   "cli:down--instance": "current:down --instance",
   "cli:down--json": "current:down --json",
+  "cli:down--keep-agents": "current:down --keep-agents",
   "cli:down--plain": "current:down --plain",
   "cli:down--preserve-state": "current:down --preserve-state",
   "cli:down--run": "current:down --run",
