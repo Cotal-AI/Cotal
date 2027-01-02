@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
 import { hostname } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { processStartToken } from "./advisory-lock.js";
 import { bootIdentity, isBootIdentity, windowsProcessEnded } from "./connector-holder-identity.js";
 import { executionIdentity } from "./execution-identity.js";
@@ -53,6 +53,10 @@ function assertPrivate(directory: string): void {
 /** The store and the id of the kept version that this process loaded, where this account owns the store. Another account can read a shared
  *  installation and can't write beside it. */
 function loadedVersion(): { store: string; id: string } | undefined {
+  // On Windows npm replaces its own folder in place while a program from there goes on, so the check below can miss a file. Such a program
+  // runs from no kept version.
+  const loaded: unknown = Reflect.get(globalThis, Symbol.for("cotal.execution.identity"))?.loadedEntry;
+  if (process.platform === "win32" && !(typeof loaded === "string" && loaded.split(sep).includes(".cotal-generations"))) return undefined;
   const entry = executionIdentity()?.loadedEntry;
   if (!entry) return undefined;
   const container = dirname(dirname(dirname(entry))), store = dirname(container), id = basename(container);
