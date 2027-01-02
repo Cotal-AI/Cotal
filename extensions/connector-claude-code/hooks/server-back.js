@@ -98,6 +98,19 @@ function again($, seat) {
   $.clock.after(LOOK_MS, () => { void look($, seat).catch(() => {}).finally(() => again($, seat)); });
 }
 
+function lookAgain($, due, reader) {
+  $.clock.after(LOOK_MS, () => {
+    if (due(reader.up())) reader.start();
+    lookAgain($, due, reader);
+  });
+}
+
+/** Start one of this plugin's readers again each time it ended, after the waits above. `reader` says
+ *  whether it runs, `undefined` while nobody needs it, and how to start it. */
+export function keepReader($, reader) {
+  lookAgain($, tries(WAITS), reader);
+}
+
 /** Watch this session's Cotal server and its reader, in a seat Cotal launched. `seat` gives the folder
  *  the session started in, at each call of `main` whether a main turn runs and how many have started,
  *  and the reader: whether it runs, and how to start it. */

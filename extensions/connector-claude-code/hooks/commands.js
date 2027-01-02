@@ -612,10 +612,17 @@ async function listen($) {
 // A personal SDK conversation can bind after startup or explicitly reconnect. Both
 // paths use the same reader as an interactive start; never replace a running reader.
 let listening = false;
+let readerWanted = false;
 export function startCommandReader($) {
   if (listening) return;
   listening = true;
+  readerWanted = true;
   void listen($).catch(() => {}).finally(() => { listening = false; });
+}
+
+/** Whether the reader runs, and `undefined` before its first start. */
+export function commandReaderUp() {
+  return readerWanted ? listening : undefined;
 }
 
 export function register(on) {

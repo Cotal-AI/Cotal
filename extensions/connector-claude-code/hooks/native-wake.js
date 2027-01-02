@@ -1,4 +1,5 @@
-import { startCommandReader } from './commands.js';
+import { commandReaderUp, startCommandReader } from './commands.js';
+import { keepReader } from './server-back.js';
 import { endStreamSession } from './stream.js';
 import { release as releaseHold, resume as resumeHold } from './hold.js';
 
@@ -26,6 +27,9 @@ let paused = false;
 let active = false;
 let reader;
 let readerSession;
+// The reader ended and nothing here ended it, so this conversation still needs one.
+let readerLost = false;
+let keeping = false;
 let nativeBinding;
 
 function approvalLine(line) {
@@ -85,9 +89,7 @@ async function resumeInline($) {
     retries.delete(key);
   }
   if (reopen) {
-    await reader?.return();
-    reader = undefined;
-    readerSession = undefined;
+    await stopReader();
     void listen($);
   }
 }
@@ -186,7 +188,31 @@ async function submit($, inTurn = false) {
   }
 }
 
+// The reader is forgotten before it is ended, so that `listen` does not take its end for a loss.
+async function stopReader() {
+  const last = reader;
+  reader = undefined;
+  readerSession = undefined;
+  await last?.return();
+}
+
+// Without its readers the conversation is not told about a message, and its person cannot send it
+// words from Cotal. Each is this plugin's own child, and nobody else starts it again.
+function keepReaders($) {
+  if (keeping) return;
+  keeping = true;
+  keepReader($, {
+    up: () => (readerLost ? false : reader ? true : undefined),
+    start: () => {
+      $.ui.log('Cotal: the process that brings messages to this conversation ended, so Cotal starts it again');
+      void listen($);
+    },
+  });
+  keepReader($, { up: commandReaderUp, start: () => startCommandReader($) });
+}
+
 async function listen($) {
+  let mine;
   try {
     // Managed sessions already own a native channel and do not carry this CLI record.
     if (await $.env.get('COTAL_NAME') || await $.env.get('COTAL_LINK') || await $.env.get('COTAL_AGENT_FILE')) return;
@@ -197,11 +223,13 @@ async function listen($) {
     }
     const session = await $.session.id();
     if (reader && readerSession === session) return;
-    await reader?.return();
+    await stopReader();
     readerSession = session;
-    reader = $.process.spawn({ argv: [record.node ?? record.argv[0], root + '/dist/monitor.cjs', '--native', '--session', session] });
+    mine = reader = $.process.spawn({ argv: [record.node ?? record.argv[0], root + '/dist/monitor.cjs', '--native', '--session', session] });
+    readerLost = false;
+    keepReaders($);
     let buffer = '';
-    for await (const piece of reader) {
+    for await (const piece of mine) {
       if (piece.stream !== 'stdout') continue;
       buffer += piece.text;
       for (let end; (end = buffer.indexOf('\n')) >= 0;) {
@@ -235,8 +263,12 @@ async function listen($) {
       if (buffer.length > 4120) throw new Error('invalid Cotal wake feed');
     }
   } catch {
-    await reader?.return();
+    await mine?.return();
     $.ui.log('Cotal incoming auto-wake is unavailable. Run cotal setup, then reopen Claude.');
+  }
+  if (mine && reader === mine) {
+    reader = undefined;
+    readerLost = true;
   }
 }
 
@@ -362,9 +394,8 @@ export function register(on) {
   on('session.end', async ($, e, next) => {
     endStreamSession();
     await releaseHold($);
-    await reader?.return();
-    reader = undefined;
-    readerSession = undefined;
+    await stopReader();
+    readerLost = false;
     nativeBinding = undefined;
     pending.clear();
     offers.clear();
