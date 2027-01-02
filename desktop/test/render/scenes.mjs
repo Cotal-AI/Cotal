@@ -261,7 +261,10 @@ export const scenes = [
     await page.getByRole("button", { name: "Sign out: Claude Code" }).waitFor();
   } },
   { name: "app-can-sign-out", native: signOutHome, act: steps(apps_, moreClaude), expect: page => page.getByRole("button", { name: "Sign out: Claude Code" }).waitFor() },
-  { name: "app-sign-out-asks", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ ...agents[0], agents: [...agents[0].agents, agent("writer", { terminal: false })] }] } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code")), expect: page => page.getByRole("button", { name: "Stop the agents and sign out" }).waitFor(), waits: true },
+  { name: "app-sign-out-asks", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ ...agents[0], agents: [...agents[0].agents, agent("writer", { terminal: false })] }] } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code")), expect: async page => {
+    await page.getByRole("button", { name: "Stop the agents and sign out" }).waitFor();
+    await waitForText("It also deletes your sign-ins for tools you added to Claude Code, and the secrets of its plugins.")(page);
+  }, waits: true },
   { name: "app-sign-out-running", native: { ...signOutHome, hold: ["agent-app-sign-out"], events: { "agent-app-sign-out": [{ event: "agent-app-progress", line: "Checking and stopping the affected agents…" }] } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText(/Checking and stopping/) },
   { name: "app-signed-out", native: { ...signOutHome, replies: { "agent-app-sign-out": appSignedOut } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText("Signed out here.") },
   { name: "app-sign-out-incomplete", native: { ...signOutHome, replies: { "agent-app-sign-out": { ...appSignedOut, signOut: { ...appSignedOut.signOut, remaining: ["Claude Code sign-in from the environment, which Cotal can't remove"], running: [{ space: "acme", lifecycleUid: "uid-reviewer" }] } } } }, act: steps(apps_, moreClaude, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText("Sign-out is incomplete.") },
