@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { assertRecordIdentity, brokerAddressKey, canonicalRoot, homeCotalDir, protectedLocalDirectory, readBrokerPolicy } from "@cotal-ai/workspace";
+import { assertRecordIdentity, brokerAddressKey, canonicalRoot, homeCotalDir, protectedLocalDirectory, readBrokerPolicy, startedMaxSessions } from "@cotal-ai/workspace";
 import { serviceDefinitionStore } from "./service-definitions.js";
 import { observeServiceProcess, serviceInstanceStore } from "./service-instances.js";
 import { readStackJournal, stackMaintenanceFence, stackRecoveryHost, stackScopeRefusals, STACK_ADAPTER, STACK_DEFINITION } from "./stack-journal.js";
@@ -50,7 +50,7 @@ export function recordedStackRemedy(root: string | undefined, space: string, ser
     stackScopeRefusals(journal, "the recorded stack's manual cold update");
     const words = ["cotal", "up", "--detach", "--space", space, "--server", journal.server, "--runtime", options.runtime];
     const add = (flag: string, value: unknown) => { if (value !== undefined) words.push(`--${flag}`, String(value)); };
-    add("max-sessions", options["max-sessions"]);
+    add("max-sessions", startedMaxSessions({ root: physical, space }, options["max-sessions"] as number | undefined));
     if (journal.mode === "open") words.push("--open");
     if (journal.mode === "user") words.push("--user-auth");
     if (journal.broker) {

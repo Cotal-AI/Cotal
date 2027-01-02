@@ -986,12 +986,11 @@ try {
   await checkInvokeSpawnRefusal(root1, root6, IID6);
 
   // `--timeout` is one deadline for the call, the contract read included. Nothing serves `nosuch`, so
-  // its contract read is never answered and the refusal comes when the flag's 1000ms run out. The
+  // the broker reports that nobody listens and the refusal comes when the flag's 1000ms run out. A
+  // longer deadline would change nothing, so the message and Next are the ones without the flag.
   // Observe the request budget directly. Subprocess startup and broker setup are outside it.
-  // A served endpoint whose describe is slower than the flag meets the same silence, so the refusal
-  // names the flag and offers a longer one. Without the flag it keeps its message and Next.
   console.log("\n13. invoke --timeout bounds the contract read of an endpoint nothing serves");
-  const unservedMessage = "no instance of nosuch answered its contract read within the 1000ms --timeout, so nothing is serving it, none could be reached, or the deadline was too short";
+  const unservedMessage = "no instance of nosuch answered its contract read, so nothing is serving it or none could be reached";
   const timeoutRemedy = "rerun the original command with `--timeout 10000`, keeping all other arguments and flags unchanged";
   const observedUnserved = async (json: boolean) => {
     const trace = join(dir, json ? "unserved-json.json" : "unserved-text.json");
@@ -1012,11 +1011,11 @@ try {
   const unservedOut = strip(unserved.out);
   const nextOf = (out: string): string => /^Next\n\s+(.+)$/m.exec(out)?.[1] ?? "";
   const unservedNext = nextOf(unservedOut);
-  check("invoke nosuch ping sends a 1000ms describe budget and refuses TARGET_UNAVAILABLE, exit 2, naming --timeout",
+  check("invoke nosuch ping sends a 1000ms describe budget and refuses TARGET_UNAVAILABLE, exit 2",
     unserved.status === 2 && textDescribe?.deadlineMs === 1000 && /Code:\s+TARGET_UNAVAILABLE/.test(unservedOut) && unservedOut.includes(unservedMessage),
     { status: unserved.status, ...textTiming, deadlineMs: textDescribe?.deadlineMs, out: unservedOut.slice(-900) });
-  check("...and its Next says to start the service that serves nosuch or rerun with a longer --timeout",
-    unservedNext.includes("start the service that serves nosuch") && unservedNext.includes("--timeout"),
+  check("...and its Next says to start the service that serves nosuch, with no word of a longer --timeout",
+    unservedNext.includes("start the service that serves nosuch") && !unservedNext.includes("--timeout"),
     { next: unservedNext });
   const { run: unservedJson, observation: jsonDescribe, timing: jsonTiming } = await observedUnserved(true);
   mustHaveRun(unservedJson, "an invoke --json of an endpoint nothing serves");
@@ -1025,7 +1024,7 @@ try {
   const expectedEnv = {
     schemaVersion: 1, command: "invoke", target: { space, endpoint: "nosuch", command: "ping", requestedInstanceId: null, requestId: "<id>", accepted: null },
     outcome: "refused", completeness: "not-checked", result: null, warnings: [],
-    error: { code: "TARGET_UNAVAILABLE", message: unservedMessage, remedy: `start the service that serves nosuch, then run the command again, or ${timeoutRemedy}. \`cotal service --space ${space} --json\` lists this space's services`, cause: { code: "deadline-exceeded" } },
+    error: { code: "TARGET_UNAVAILABLE", message: unservedMessage, remedy: `start the service that serves nosuch, then run the command again; \`cotal service --space ${space} --json\` lists this space's services`, cause: { code: "unavailable", outcome: "not-executed" } },
   };
   check("...and --json keeps the same describe budget and refusal envelope",
     unservedJson.status === 2 && jsonDescribe?.deadlineMs === 1000 && typeof unservedEnv?.target?.requestId === "string" &&

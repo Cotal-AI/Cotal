@@ -39,6 +39,7 @@ const hugeIcons: Record<string, IconSvgElement> = {
   'chats-and-channels': BubbleChatIcon,
   'agents': AiUserIcon,
   'templates': File02Icon,
+  'own-skills': BookOpen01Icon,
   'workflows': Task01Icon,
   'connect-apps': Plug01Icon,
   'connect-more-apps': McpServerIcon,

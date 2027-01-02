@@ -4,7 +4,9 @@
  * The forced file-store fault is the reported mechanism, not a mock: after one message is stored, only
  * the stream metadata directory becomes 0500. nats-server accepts STREAM.UPDATE and INFO reports the new
  * config, but the file store rolls back before starting expiry. Reconcile must throw
- * `TtlPersistenceError`, including on its second matching-INFO pass.
+ * `TtlPersistenceError`, including on its second matching-INFO pass. A newer nats-server answers the same
+ * update with the store's own error while INFO still reports the new config: reconcile passes that error on,
+ * both times.
  *
  * Healthy file and memory streams are controls. Both must reconcile successfully and their canaries must
  * disappear. The file control proves the detector is not merely rejecting file storage; the memory
@@ -68,14 +70,18 @@ try {
     let first: Error | undefined;
     try { await reconcileBucketTtl(jsm, js, brokenStream, brokenBucket, ttlMs); }
     catch (error) { first = error as Error; }
-    check("forced file-store metadata failure is a named TtlPersistenceError", first instanceof TtlPersistenceError, first?.message);
-    check("the named error says the server accepted config but the store did not persist it", /server accepted/.test(first?.message ?? "") && /store did not persist/.test(first?.message ?? ""), first?.message);
+    const refused = (error?: Error) => /meta\.inf.*permission denied/.test(error?.message ?? "");
+    const named = !refused(first);
+    if (named) {
+      check("forced file-store metadata failure is a named TtlPersistenceError", first instanceof TtlPersistenceError, first?.message);
+      check("the named error says the server accepted config but the store did not persist it", /server accepted/.test(first?.message ?? "") && /store did not persist/.test(first?.message ?? ""), first?.message);
+    } else check("a server that reports the failed store has its error passed on", refused(first));
     check("INFO still false-greens at the requested max_age", (await jsm.streams.info(brokenStream)).config.max_age === ttlMs * 1e6);
 
     let second: Error | undefined;
     try { await reconcileBucketTtl(jsm, js, brokenStream, brokenBucket, ttlMs); }
     catch (error) { second = error as Error; }
-    check("a second matching-INFO reconcile still fails instead of skipping", second instanceof TtlPersistenceError, second?.message);
+    check("a second matching-INFO reconcile still fails instead of skipping", named ? second instanceof TtlPersistenceError : refused(second), second?.message);
     check("the failed store retains the record and canary past the TTL", (await jsm.streams.info(brokenStream)).state.messages >= 2);
   } finally {
     chmodSync(streamDir, 0o700);

@@ -51,12 +51,12 @@ const {
   mintLifecycleUid, standaloneConnectOpts, DEV_OWNER, instancePinnedInstrumentCapabilities,
   freezeExpectedSet, recordsBucket, resolveService, scatterCommand,
 } = await import("@cotal-ai/core");
-const { authDir, saveSpaceAuth, recordMesh } = await import("@cotal-ai/workspace");
+const { authDir, canonicalLocalProcessPath, MANAGER_PIDFILE, saveSpaceAuth, recordMesh } = await import("@cotal-ai/workspace");
 const { Manager } = await import("../../manager/src/manager.js");
 const { managerRailGone, pinnedLivenessProbe, scatterResolveCommands } = await import("../../../packages/workspace/dist/control/index.js");
 const { pickFreePort } = await import("../../../packages/core/smoke/_free-port.js");
 
-const EXPECTED_CELLS = 44;
+const EXPECTED_CELLS = 46;
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -417,6 +417,30 @@ try {
   check("the spawn refuses TARGET_UNAVAILABLE, exit 2, saying the launch was not sent, with no request id",
     unanswered.status === 2 && silent?.error?.code === "TARGET_UNAVAILABLE" && silent.error.message === "no manager answered, so the launch was not sent and nothing was launched" && silent.target?.requestId === undefined,
     { status: unanswered.status, out: unanswered.stdout.slice(0, 900), err: unanswered.stderr.slice(-600) });
+  // This folder's own stack records a running manager. The request waits on the queue all managers
+  // share, so nothing shows that this one is the silent one.
+  recordMesh({ space: SPACE, server: SERVERS, root: rootLive, mode: "auth", origin: "up", ts: new Date().toISOString() });
+  const ownManager = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "supervise"], { stdio: "ignore" });
+  const releaseOwn = teardownOnSignal(ownManager);
+  const ownPidfile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: rootLive, space: SPACE });
+  writeFileSync(ownPidfile, String(ownManager.pid));
+  const shared = await cli(["spawn", "nobody", "-d", "--json", "--space", SPACE]);
+  let sharedReply: { error?: { code?: string; message?: string; remedy?: string } } | undefined;
+  try { sharedReply = JSON.parse(shared.stdout); } catch { /* reported below */ }
+  check("with a manager of this folder running, the unanswered spawn names no process and advises no kill",
+    shared.status === 2 && sharedReply?.error?.code === "TARGET_UNAVAILABLE" && sharedReply.error.message === "no manager answered, so the launch was not sent and nothing was launched" &&
+      sharedReply.error.remedy?.includes("--on <instance>") === true && !shared.stdout.includes("kill") && !shared.stdout.includes(`pid ${ownManager.pid}`),
+    { status: shared.status, out: shared.stdout.slice(0, 900), err: shared.stderr.slice(-600) });
+  const roster = await cli(["ps", "--json", "--space", SPACE]);
+  let rosterReply: { error?: { code?: string; message?: string; remedy?: string } } | undefined;
+  try { rosterReply = JSON.parse(roster.stdout); } catch { /* reported below */ }
+  check("ps names no process for the same silence, advises no kill and points to status",
+    roster.status === 2 && rosterReply?.error?.code === "TARGET_UNAVAILABLE" && rosterReply.error.message === "no manager answered, so no agents were listed" &&
+      rosterReply.error.remedy?.includes(`status --space ${SPACE}`) === true && !roster.stdout.includes("kill") && !roster.stdout.includes(`pid ${ownManager.pid}`),
+    { status: roster.status, out: roster.stdout.slice(0, 900), err: roster.stderr.slice(-600) });
+  rmSync(ownPidfile, { force: true });
+  ownManager.kill("SIGKILL");
+  releaseOwn();
 
   console.log("10. stopped local broker: deregistration refuses and tells the operator where to restart");
   recordMesh({ space: SPACE, server: SERVERS, root: rootCorpse, mode: "auth", origin: "up", ts: new Date().toISOString() });

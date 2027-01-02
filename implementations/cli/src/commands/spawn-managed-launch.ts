@@ -59,7 +59,7 @@ import { readManagedLaunch, requestManagedLaunch, type ManagedLaunchResult } fro
 import { c, stderrLine } from "../ui.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { localDiagnostic, recordTelemetryFailure } from "../telemetry.js";
-import { runningStackManagerPid, stackManagerAbsent, stackManagerStarting } from "../lib/stack-journal.js";
+import { stackManagerAbsent, stackManagerStarting } from "../lib/stack-journal.js";
 import { cliControl, failIfNotOk, onRerun } from "../lib/control.js";
 import { askManagerFolder, managerPin, managerSelection, managersWithPersona, rerunOn, rerunWithCwd, type FolderCheck } from "../lib/manager-choice.js";
 import { canPrompt } from "./meshes-wizard.js";
@@ -345,7 +345,7 @@ export async function launchManagedPersona(
     if (cap !== undefined)
       throw new CommandFailure("refused", "CONFLICT", reply.error ? oneLine(reply.error) : "the manager refused the launch: this owner is at its seat cap", {
         target, native: { code: reply.code, outcome: reply.nativeOutcome, detail: { owner: cap.owner, seats: cap.seats, cap: cap.cap } },
-        remedy: `nothing was launched; stop one of this owner's seats with \`cotal stop --name <name>\`, or ask the operator who runs that manager to restart it with a higher --seat-cap (it admits ${cap.cap} per owner)`,
+        remedy: `nothing was launched; stop one of this owner's seats with \`cotal stop --name <name>\`, or ask the operator who runs that manager to raise it with \`cotal manager set --seat-cap <n>\` (it admits ${cap.cap} per owner)`,
       });
     // A manager without the connector: it is added where that manager runs, not on this machine.
     const absent = reply.nativeOutcome === "not-executed" && reply.error !== undefined ? hintedConnector(reply.error) : undefined;
@@ -574,14 +574,13 @@ async function unservedClassLaunch(flags: ConnectFlags | undefined, t: ControlTa
 }
 
 /** Why no manager answered an unpinned launch's describe, so the launch was never sent. This root's
- *  own stack says why when it records one, in the words `ps` uses for the same silence. */
+ *  own stack says why when it records a manager that is starting or gone, in the words `ps` uses. The
+ *  managers of a space share the queue this request waits on, so a running one is never blamed. */
 function unansweredClassLaunch(t: ControlTarget, at: { target: object; native: object }): CommandFailure {
   const refused = (message: string, remedy: string) => new CommandFailure("refused", "TARGET_UNAVAILABLE", `${message}, so the launch was not sent and nothing was launched`, { ...at, remedy });
   if (t.root !== undefined && stackManagerStarting(t.root, t.space)) return refused("the stack's manager is starting", "run the spawn again once `cotal up` reports the manager started");
   if (t.root !== undefined && stackManagerAbsent(t.root, t.space, { unanswered: true })) return refused("no manager is running for this space", startStackManagerRemedy(t.space, t.server));
-  const pid = t.root === undefined ? undefined : runningStackManagerPid(t.root, t.space);
-  if (pid !== undefined) return refused(`this space's stack manager (pid ${pid}) is running but did not answer`, `if it stays unresponsive, end that process with kill -KILL ${pid}; then bare \`cotal up\` starts the manager again`);
-  return refused("no manager answered", "cotal ps shows which managers answer; run the spawn again once one does");
+  return refused("no manager answered", "cotal ps shows which managers answer; run the spawn again, or pin one that answers with --on <instance>");
 }
 
 /** What the registered managers say about unpinned launches. `noApplication` holds when one answered

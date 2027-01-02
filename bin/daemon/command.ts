@@ -36,7 +36,7 @@ import { serveDaemon } from "./server.js";
 import { waitForLockHolder } from "./lock-wait.js";
 import { CHOOSE_ACCOUNT, loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
-import { confirmStart, watchStartExit } from "./start-confirmation.js";
+import { confirmStart, dismissStart, watchStartExit } from "./start-confirmation.js";
 import { holdStopRequests } from "./stop-requests.js";
 import { holdUpdateForRetainStop } from "./retain-admission.js";
 import { heldAgentsForDisplay, heldNeedsConfirmation, runningHeldSentence } from "./held-display.js";
@@ -56,6 +56,7 @@ import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
 import { trackOwnership } from "./ownership.js";
 import { keepProgramCache } from "./program-cache.js";
+import { clearOldRuntimes } from "./old-runtimes-watch.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, isDaemonSpaceName, SPACE_PATTERN, type ServiceDisconnectReview } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
 import { stoppedMacDaemonFailure } from "./stopped-mac-daemon.js";
@@ -187,11 +188,12 @@ function statusView(s: DaemonStatus & { heldAgents: HeldAgents; automaticUpdate?
     ...(s.runtimeNotice ? [{ title: "Service runtime", blocks: [{ kind: "lines" as const, lines: [s.runtimeNotice] }] }] : []),
     ...(s.vitals ? [{ title: "Computer vitals", blocks: [{ kind: "fields" as const, rows: [["Sampled", s.vitals.sampledAt], ["CPU", `${s.vitals.cpu.logicalCount} logical, ${s.vitals.cpu.utilisationPercent.toFixed(1)}% over ${s.vitals.cpu.intervalMs}ms`], ...(s.vitals.cpu.load1 !== undefined ? [["Load (1/5/15m)", `${s.vitals.cpu.load1} / ${s.vitals.cpu.load5} / ${s.vitals.cpu.load15}`]] : []), ["Memory", capacityText(s.vitals.memory.totalBytes, s.vitals.memory.availableBytes)], ["System uptime", uptimeText(s.vitals.uptimeSeconds)], ...s.vitals.filesystems.map(fs => [fs.mount, capacityText(fs.totalBytes, fs.freeBytes)])] as [string, string][] }] }] : []),
     ...(s.vitalsError ? [{ title: "Computer vitals error", blocks: [{ kind: "lines" as const, lines: [s.vitalsError] }] }] : []),
-    ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : s.update.channel === "desktop" ? "set in Cotal Desktop" : "off"], ...(legacyOutcome ? [["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ["Next attempt", s.update.nextAttempt ?? "none"]] : []), ...(s.update.fallback ? [["Release that did not start", `${s.update.fallback.version}: ${s.update.fallback.reason}. Its error text is in the service log (journalctl --user -u cotal-daemon on Linux, daemon.log in the daemon folder on macOS)`]] as [string, string][] : [])] as [string, string][] }] }] : []),
+    ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : s.update.channel === "desktop" ? "set in Cotal Desktop" : "off"], ...(legacyOutcome ? [["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ["Next attempt", s.update.nextAttempt ?? "none"]] : []), ...(s.update.fallback ? [["Release that did not start", `${s.update.fallback.version}: ${s.update.fallback.reason}. Its error text is in the service log (journalctl --user -u cotal-daemon on Linux, daemon.log in the daemon folder on macOS and Windows)`]] as [string, string][] : [])] as [string, string][] }] }] : []),
     ...(s.automaticUpdate ? [{ title: "Automatic update", blocks: [{ kind: "lines" as const, lines: [automaticUpdateNoticeLine(s.automaticUpdate, true)] }] }] : []),
     ...(s.account?.unread && s.account.unread !== s.account.message ? [{ title: "Saved accounts", blocks: [{ kind: "lines" as const, lines: [s.account.unread] }] }] : []),
     ...(s.account ? (s.account.accounts?.length ? s.account.accounts : [s.account]).map(account => ({ title: `Account computer${account.machineId ? `: ${account.machineId}` : ""}`, blocks: [{ kind: "fields" as const, rows: [["Computer", account.machineId ?? "not registered"], ["Mode", account.mode], ["Host support", account.hostSupport], ["Last registration", account.lastRegistration ?? "none"], ["Desired revision", String(account.desiredRevision ?? "unknown")], ...(account.message ? [["Next", account.message]] : []), ...account.spaces.map((space) => [space.space, `${space.desired ? "desired" : "connected here, not in the account's list"}: ${space.observed}${space.lastRefusal ? ` (${space.lastRefusal})` : ""}${space.custodyRecovery ? "; open the app and choose Move to this account to confirm moving this connection" : ""}${space.machineService === "approval-pending" ? "; machine status service waits for the space owner's approval" : space.machineService ? `; machine status service ${space.machineService}` : ""}`])] as [string, string][] }] })) : []),
     ...(held ? [{ title: "Agents without a Manager (all spaces on this computer)", blocks: [{ kind: "lines" as const, lines: [held] }] }] : []),
+    ...(s.agents ? [] : [{ title: "Agents", blocks: [{ kind: "lines" as const, lines: ["The background service didn't list the running agents. It can be changing to another version. Check again in a few seconds."] }] }]),
     ...(s.agents ?? []).map(inventory => ({ title: `Agents: ${inventory.space}`, blocks: inventory.state === "unreadable"
       ? [{ kind: "lines" as const, lines: [inventory.message] }]
       : inventory.agents.length ? inventory.agents.map(agent => ({ kind: "fields" as const, rows: [["Name", agent.name], ["Application", agent.application], ["Model", agent.model ?? "not pinned"], ["Space", inventory.space], ["Folder", agent.cwd], ["Started", agent.startedAt], ["State", agent.state]] as [string, string][] }))
@@ -249,10 +251,11 @@ async function runningAgentNames(paths: DaemonPaths, home: string | undefined): 
     }
     return undefined;
   }
-  if (!reply.ok) return undefined;
+  // A service that is changing its worker answers without the list. That says nothing about the agents.
+  if (!reply.ok || !reply.result.agents) return undefined;
   const names: string[] = [];
   for (const manager of reply.result.managers ?? []) if (manager.state === "starting") names.push(`Manager for ${manager.space}`);
-  for (const inventory of reply.result.agents ?? []) {
+  for (const inventory of reply.result.agents) {
     if (inventory.state !== "read") return undefined;
     for (const agent of inventory.agents) if (agent.state === "running") names.push(agent.name);
   }
@@ -935,6 +938,7 @@ async function serveWorkerOwner(running: Awaited<ReturnType<typeof serveDaemon>>
 
 /** What a refused serve ends with. A native service also says it in its log. */
 async function refusedStart(e: unknown, paths: DaemonPaths, home: string | undefined, nativeLinux: boolean): Promise<unknown> {
+  if (e instanceof EndpointRefusal && (e.code === "LOCK_HELD" || e.code === "ALREADY_RUNNING")) dismissStart();
   if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") {
     process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
     if (e instanceof EndpointRefusal && e.startupReason) process.stderr.write(`daemon startup refusal code: ${e.startupReason}\n`);
@@ -1001,6 +1005,9 @@ async function serve(args: ParsedArgs): Promise<void> {
   await confirmStart(running.paths, stopRequests);
   if (home === undefined) void keepProgramCache(line => process.stderr.write(`${line}\n`));
   const ended = new AbortController(), startupCheck = ownership.start(ended.signal);
+  // On Linux the worker does this.
+  if (home === undefined && process.platform !== "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1")
+    ended.signal.addEventListener("abort", clearOldRuntimes(paths, homeCotalDir(), line => process.stderr.write(`${line}\n`), binVersion()).close);
   await new Promise<void>((resolve, reject) => {
     let closed = false, stopWatching = () => {};
     let recoveryTimer: ReturnType<typeof setInterval> | undefined;

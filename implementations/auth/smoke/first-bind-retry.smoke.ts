@@ -17,6 +17,8 @@ import {
   deriveOwnerToken, grantManagedActor, loadOwnerSecret, newActorToken, observeLiveManagerIngress, startAuthService,
   type AuthServiceHandle,
 } from "../src/index.js";
+import { withManagedGrantTransaction } from "../src/ledger.js";
+import { recordServiceCheckedEnrollment } from "../src/live-channel-admission.js";
 import { startHostedAuthFixture, type HostedAuthAccount } from "./_hosted-auth-fixture.js";
 
 const cells = [
@@ -172,8 +174,13 @@ async function exercise(a: HostedAuthAccount, servers: string, cell: Cell, obser
   assert.ok(ownerSecret);
   const target = { space, owner: deriveOwnerToken(ownerSecret, "first-bind-fixture"), actor: cell.actor, lifecycleUid: mintLifecycleUid() };
   const { actorToken, tokenHash } = newActorToken();
-  grantManagedActor(stateDir, { ...target, scope: [...cell.scope], allowSubscribe: [], allowPublish: [], tokenHash,
-    custody: { kind: "foreground" } });
+  const row = { ...target, scope: [...cell.scope], allowSubscribe: [], allowPublish: [], tokenHash, custody: { kind: "foreground" as const } };
+  // A host chooses the service-checked profile when it enrolls the agent. A sign-in never upgrades an agent enrolled without it.
+  if (cell.id === "C") withManagedGrantTransaction(stateDir, tx => {
+    tx.grantManaged(row, false, undefined, "service-checked");
+    recordServiceCheckedEnrollment(stateDir, target);
+  });
+  else grantManagedActor(stateDir, row);
   await provision(a, servers, target);
   // The issuer's hosted profile selection is local to this lifecycle. No live Manager calls are made.
   const eligible = (candidate: Target) => candidate.owner === target.owner && candidate.actor === target.actor &&

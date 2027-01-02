@@ -92,6 +92,9 @@ cotal up -f <cotal.yaml> [--dry-run] [options]
 | `--rotate-sys` | Renew the system account's credentials on a stopped mesh. See [System account rotation](#system-account-rotation). |
 | `--max-agents <n>`, `--manager-name <name>` | Set the Manager's seat slots (1 to 120, default 50) and its name. Later starts keep them. |
 
+To change an option of a stack that is running, see
+[Change a start option without losing agents](cli-maintenance.mdx#manager-start-option).
+
 Run `cotal help up` for every option, including the legacy user-auth exchange flags in [Publish the credential exchange](operate-and-upgrade.mdx#split-host-bind).
 
 #### System account rotation [#system-account-rotation]

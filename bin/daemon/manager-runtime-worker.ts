@@ -6,6 +6,7 @@ import { executionInventory, executionSha256, protectedExecutionEntry } from "..
 import { protectExecutionCopy } from "../execution-copy-modes.js";
 import { appNode } from "./app-node.js";
 import { checkDir, ensureDir } from "./endpoint.js";
+import { homebrewNode } from "./homebrew-node.js";
 import { retainedManagerNode } from "./manager-runtime-node.js";
 import { cloneTree, copyPnpmRuntime, pnpmRuntimeRoot, readPnpmRuntime } from "./pnpm-runtime.js";
 
@@ -35,16 +36,17 @@ function pnpmKey(nodeHash: string, root: string, source: string, inventory: stri
 }
 
 /** Verify and retain the runtime off the serving thread. A Manager's lazy imports and the
- * bearer commands it gives seats must keep working even if the installed app disappears. */
-function retainAppRuntime(home: string, source: string, storeName = "app-manager-runtimes", installedCli = false, pnpmRoot?: string, appVersion?: string): string {
+ * bearer commands it gives seats must keep working even if the installed app disappears.
+ * With `fixedNode` they run on Homebrew's own Node.js, which needs the files around it, so no copy of it is made. */
+function retainAppRuntime(home: string, source: string, storeName = "app-manager-runtimes", installedCli = false, pnpmRoot?: string, appVersion?: string, fixedNode?: string): string {
   const inventory = (root: string, installedSource = false) => {
     if (!lstatSync(root).isDirectory()) throw new Error("the Cotal app runtime is not a real directory");
     return pnpmRoot ? pnpmInventory(root) : JSON.stringify(executionInventory(root, installedSource));
   };
   const pnpm = pnpmRoot ? readPnpmRuntime(pnpmRoot, source) : undefined;
   const expected = pnpm?.inventory ?? inventory(source, true);
-  const nodeSource = nodeRuntimeSource(source, installedCli, appVersion);
-  const nodeHash = executionSha256(readFileSync(nodeSource));
+  const nodeSource = fixedNode === undefined ? nodeRuntimeSource(source, installedCli, appVersion) : undefined;
+  const nodeHash = executionSha256(nodeSource === undefined ? fixedNode! : readFileSync(nodeSource));
   const store = join(home, "daemon", process.platform === "win32" ? "mr" : storeName);
   // An explicit daemon home already exists, but may not have its runtime parent yet.
   if (process.platform === "linux" && !lstatSync(dirname(store), { throwIfNoEntry: false })) {
@@ -60,8 +62,9 @@ function retainAppRuntime(home: string, source: string, storeName = "app-manager
   const verify = (root: string): void => {
     checkDir(root);
     const node = retainedManagerNode(root);
-    protectedExecutionEntry(node);
-    if (!lstatSync(node).isFile() || executionSha256(readFileSync(node)) !== nodeHash || inventory(join(root, "runtime")) !== expected)
+    if (nodeSource !== undefined) protectedExecutionEntry(node);
+    const right = nodeSource === undefined ? homebrewNode(fixedNode!) === fixedNode : lstatSync(node).isFile() && executionSha256(readFileSync(node)) === nodeHash;
+    if (!right || inventory(join(root, "runtime")) !== expected)
       throw new Error("the retained Cotal app runtime differs from the installed app");
   };
   if (!existsSync(retained)) {
@@ -72,9 +75,11 @@ function retainAppRuntime(home: string, source: string, storeName = "app-manager
       if (pnpmRoot && pnpm) copyPnpmRuntime(pnpmRoot, runtime, pnpm.instances);
       else cloneTree(source, runtime);
       protectExecutionCopy(runtime, false);
-      const node = retainedManagerNode(staging);
-      copyFileSync(nodeSource, node, constants.COPYFILE_FICLONE);
-      chmodSync(node, 0o700);
+      if (nodeSource !== undefined) {
+        const node = retainedManagerNode(staging);
+        copyFileSync(nodeSource, node, constants.COPYFILE_FICLONE);
+        chmodSync(node, 0o700);
+      }
       verify(staging);
       if ((pnpmRoot ? readPnpmRuntime(pnpmRoot, source).inventory : inventory(source, true)) !== expected)
         throw new Error("The installed Cotal runtime changed while it was being retained");
@@ -100,14 +105,14 @@ function reusePnpmRuntime(root: string, source: string): string {
   return retained;
 }
 
-function retainCliRuntime(home: string, source: string, logicalEntry: string, daemonRuntimeNode?: string, retainedPnpmRoot?: string, appVersion?: string): string {
+function retainCliRuntime(home: string, source: string, logicalEntry: string, daemonRuntimeNode?: string, retainedPnpmRoot?: string, appVersion?: string, fixedNode?: string): string {
   const pnpmRoot = retainedPnpmRoot ?? pnpmRuntimeRoot(source);
   // A Linux service and its Managers run the same version from the same copy.
   const store = daemonRuntimeNode || process.platform === "linux" ? "daemon-runtimes" : "app-manager-runtimes";
   // The native owner already prepared the initial worker's store. Reverify the private
   // tree against its content address without rediscovering or copying the same closure.
   const retained = retainedPnpmRoot && dirname(dirname(retainedPnpmRoot)) === join(home, "daemon", store)
-    ? reusePnpmRuntime(retainedPnpmRoot, source) : retainAppRuntime(home, source, store, !existsSync(join(source, "desktop-runtime.json")), pnpmRoot, appVersion);
+    ? reusePnpmRuntime(retainedPnpmRoot, source) : retainAppRuntime(home, source, store, !existsSync(join(source, "desktop-runtime.json")), pnpmRoot, appVersion, fixedNode);
   const runtime = join(retained, "runtime");
   const loadedEntry = join(runtime, pnpmRoot ? relative(pnpmRoot, source) : "", "dist", "cotal.js");
   const program = relative(retained, join(dirname(loadedEntry), "cotal-program.js")).split(sep).map(encodeURIComponent).join("/");
@@ -123,7 +128,7 @@ await import(${pnpmRoot ? JSON.stringify(`./${program}`) : "'./runtime/dist/cota
   return file;
 }
 
-const { home, source, logicalEntry, daemonRuntimeNode, retainedPnpmRoot, appVersion } = workerData as {
-  home: string; source: string; logicalEntry?: string; daemonRuntimeNode?: string; retainedPnpmRoot?: string; appVersion?: string;
+const { home, source, logicalEntry, daemonRuntimeNode, retainedPnpmRoot, appVersion, fixedNode } = workerData as {
+  home: string; source: string; logicalEntry?: string; daemonRuntimeNode?: string; retainedPnpmRoot?: string; appVersion?: string; fixedNode?: string;
 };
-parentPort!.postMessage(logicalEntry ? retainCliRuntime(home, source, logicalEntry, daemonRuntimeNode, retainedPnpmRoot, appVersion) : retainAppRuntime(home, source));
+parentPort!.postMessage(logicalEntry ? retainCliRuntime(home, source, logicalEntry, daemonRuntimeNode, retainedPnpmRoot, appVersion, fixedNode) : retainAppRuntime(home, source));

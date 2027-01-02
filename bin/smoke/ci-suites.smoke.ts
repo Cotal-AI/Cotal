@@ -128,6 +128,20 @@ check("every suite of the hosted list is in the gate", hosted.length > 0 && host
 check("the hosted list names no suite the runner skips by policy", hosted.every((suite) => !/^smoke:mutation(?:-|$)/.test(suite)), hosted.filter((suite) => /^smoke:mutation(?:-|$)/.test(suite)));
 check("the hosted list names each suite once", new Set(hosted).size === hosted.length, hosted.filter((suite, i) => hosted.indexOf(suite) !== i));
 
+// The platform job builds once, then disables pnpm's pre/post hooks for the suite step.
+const platform = readCiSuites(join(process.cwd(), "bin/smoke/platform-suites.txt")) as string[];
+const standaloneBuilds = new Map<string, string>([
+  ...["who-roster", "history-read", "docs-ext-read", "daemon-full-access", "desktop-waiting-bridge", "daemon-agent-app-status-win", "daemon-agent-app-script-win", "daemon-cloud-view"]
+    .map((suite) => [`smoke:${suite}`, "pnpm --filter cotal-ai... build"] as const),
+  ["smoke:win32-custody", "pnpm --filter @cotal-ai/workspace... build"] as const,
+]);
+const missingBuilds = [...standaloneBuilds].filter(([name, build]) => !platform.includes(name) || packageScripts[`pre${name}`] !== build);
+check("standalone platform commands still build their dependencies", !missingBuilds.length, missingBuilds);
+const unsafeHooks = platform.filter((name) => (`pre${name}` in packageScripts && !standaloneBuilds.has(name)) || `post${name}` in packageScripts);
+check("the platform job skips only builds", !unsafeHooks.length, unsafeHooks);
+const rebuilds = platform.filter((name) => /\bpnpm\b.*\bbuild\b/.test(packageScripts[name] ?? ""));
+check("platform suites do not rebuild the checkout inline", !rebuilds.length, rebuilds);
+
 // ---- Simultaneous tail appends must stop for ordering ------------------------------------------------
 // `merge=union` kept both additions but placed the incoming branch block before main's newer block.
 // Because the chain is assigned by index, that clean merge silently moved main's suites to different
@@ -172,7 +186,7 @@ check(
   simultaneousAppendsConflict,
 );
 
-const EXPECTED = 27;
+const EXPECTED = 30;
 check(
   `every cell ran - ${EXPECTED} expected, so a cell that stops existing is not mistaken for one that passed`,
   passed() + failed() === EXPECTED,

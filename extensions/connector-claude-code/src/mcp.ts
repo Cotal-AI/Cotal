@@ -25,12 +25,14 @@ import {
   DOCS_VERSION,
   registerOnceExit,
 } from "@cotal-ai/connector-core";
+import { LAUNCH_MATERIAL_ENV } from "@cotal-ai/core/launch-material";
 import { homedir } from "node:os";
 import { dirname, join, parse } from "node:path";
 import { CODE_GATEWAY_TOOLS, createAppHost } from "./app-host.js";
 import { readCliRecord } from "./cli-record.js";
 import { openWakeFeed } from "./wake-feed.js";
 import { openCommandFeed } from "./command-feed.js";
+import { keepSeatEnd, type SeatEnd } from "./end-record.js";
 import { endHost, recordHost } from "./once-exit.js";
 import { connectNeeds, hosted, markNeeded } from "./sdk-hold.js";
 import { startClaudeControlServer, type ClaudeControlServerHandle } from "./claude-control-server.js";
@@ -196,15 +198,23 @@ async function main(): Promise<void> {
   // that parent while it is still the same process, or declines.
   const host = recordHost(process.env);
   registerOnceExit(() => endHost(host));
+  const ended = keepSeatEnd(process.env[LAUNCH_MATERIAL_ENV]?.trim(), (line) => void process.stderr.write(`[cotal-connector] ${line}\n`));
   const session = await serveClaudeSession({
     env: process.env,
     input: process.stdin,
     output: process.stdout,
     fatalBind: true,
+    onEnding: ended,
     onShutdown: (code) => process.exit(code),
     claudePid: process.ppid,
+  }).catch((e: unknown) => {
+    ended("start-failed", e);
+    throw e;
   });
-  const stop = () => void session.close().finally(() => process.exit(0));
+  const stop = (signal: NodeJS.Signals) => {
+    ended("signal", signal);
+    void session.close().finally(() => process.exit(0));
+  };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 }
@@ -217,6 +227,8 @@ export interface ClaudeSessionOptions {
   /** Exit the process when the control socket cannot be bound. A host serving several sessions
    *  leaves it off, and the call rejects instead. */
   fatalBind?: boolean;
+  /** The session ends by itself, and why. Called once, before teardown, so that the cause is known also when teardown never ends. */
+  onEnding?: (cause: SeatEnd, error?: unknown) => void;
   /** A shutdown frame or the end or closure of `input` ended the session. Called once after teardown;
    *  `code` is 1 if teardown failed, or the requested exit code otherwise. */
   onShutdown?: (code: number) => void;
@@ -330,14 +342,14 @@ async function startSession(
     onLatchCleared: () => swap?.onLatchCleared(),
     startRefused: (error) => {
       warn(`fatal: ${error instanceof Error && error.stack ? error.stack : String(error)}`);
-      shutdown(1);
+      shutdown("start-failed", 1, error);
     },
   });
 
   guards.activateWorker(activeWorkerId);
   let activeWorker: ClaudeWorkerHandle = initialMod.createClaudeWorker(makeSurface(activeWorkerId));
 
-  const onInputClose = () => shutdown();
+  const onInputClose = () => shutdown("input-closed");
   const close = (): Promise<void> =>
     (stopping ??= (async () => {
       opts.input.off("end", onInputClose);
@@ -353,9 +365,10 @@ async function startSession(
         await mcp?.close().catch(() => {});
       }
     })());
-  const shutdown = (code = 0): void => {
+  const shutdown = (cause: SeatEnd, code = 0, error?: unknown): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    opts.onEnding?.(cause, error);
     void close().then(
       () => opts.onShutdown?.(code),
       (e) => {
@@ -392,7 +405,7 @@ async function startSession(
     guards,
     fatalBind: opts.fatalBind ?? false,
     getWorker: () => activeWorker,
-    onShutdown: () => void shutdown(),
+    onShutdown: () => void shutdown("asked"),
     onUpgradeConnector: (frame) => swap!.handleUpgrade(frame),
     onHookSettled: () => swap?.onLatchCleared(),
   });

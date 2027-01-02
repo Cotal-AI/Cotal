@@ -82,7 +82,7 @@ pub(crate) mod review {
     }
 
     /// The next result that the program writes. Any other line says nothing.
-    async fn frame(says: &mut Receiver<CommandEvent>) -> Option<Value> {
+    pub(crate) async fn frame(says: &mut Receiver<CommandEvent>) -> Option<Value> {
         while let Some(event) = says.recv().await {
             let CommandEvent::Stdout(line) = event else { continue };
             let said = serde_json::from_slice::<Value>(&line).ok().filter(|frame| frame["v"] == 1 && frame["event"] == "result");

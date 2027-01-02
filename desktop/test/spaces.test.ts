@@ -1217,6 +1217,84 @@ test("a list that no account was asked for, or that one of them didn't give, say
   assert.equal(spaces.empty(), "unread", "a refresh that failed takes it back too");
 });
 
+// A name that is taken --------------------------------------------------------------------------------------------------------------
+const PERMIT = { owner: "a".repeat(64), id: "catalog-team", entry: "b".repeat(64) }, TEAM = { space: "team", label: "Team", provider: CLOUD, held: "by-hand", server: "nats://192.0.2.4:4222", permit: PERMIT } as const;
+const without = (taken: readonly Record<string, unknown>[], more: Record<string, unknown> = {}) => ({ ...catalog, refresh: "partial", collisions: taken.length, collisionSpaces: taken.map(({ space }) => space), failedProviders: [], taken, ...more });
+
+test("a name that is taken has its own row, and the account's space gets it only for what that row said", async context => {
+  const it = await open(context), { spaces, operations } = it.app, key = `taken:team ${CLOUD}`, state = () => { const { state, error } = operations.of(key) ?? {}; return [state, (error as { code?: string } | undefined)?.code]; };
+  it.replies.spaces = without([TEAM]);
+  await spaces.refresh();
+  assert.deepEqual([spaces.get().taken, spaces.get().notice], [[TEAM], ""]);
+  it.replies["space-replace"] = refused("LIFECYCLE_BLOCKED", { message: 'This computer still keeps agents of the other "team": writer.' });
+  await spaces.take(spaces.get().taken[0]!);
+  assert.deepEqual([it.sent("space-replace"), state(), spaces.get().taken], [[{ op: "space-replace", space: "team", ...PERMIT }], ["failed", "LIFECYCLE_BLOCKED"], [TEAM]]);
+  // The agents are stopped by now, and the entry is another one.
+  it.replies["space-replace"] = refused("CONFLICT", { message: 'The other "team" on this computer changed in the meantime.' });
+  operations.again(key);
+  await settle();
+  assert.deepEqual([it.sent("space-replace").length, state()], [2, ["failed", "CONFLICT"]]);
+  const now = { ...TEAM, server: "nats://192.0.2.9:4222", permit: { ...PERMIT, entry: "c".repeat(64) } };
+  it.replies.spaces = without([now]);
+  operations.again(key);
+  await settle();
+  assert.deepEqual([it.sent("space-replace").length, spaces.get().taken, state()], [2, [now], [undefined, undefined]], "it only looks, and the row says what is true now");
+  it.replies["space-replace"] = () => { it.replies.spaces = { spaces: [...catalog.spaces, listed("team", "Team")] }; return { space: "team", kept: "/home/ada/.cotal/meshes/space.7465616d.json.aside.1" }; };
+  await spaces.take(spaces.get().taken[0]!);
+  assert.deepEqual([it.sent("space-replace").at(-1), spaces.get().taken, state()], [{ op: "space-replace", space: "team", ...now.permit }, [], [undefined, undefined]]);
+  assert.equal(row(it, "team").label, "Team");
+  assert.deepEqual(it.app.window.get().notices.map(({ text, problem }) => [text, problem]), [['"team" now means your account\'s space on this computer. Cotal kept the entry that was added by hand in this file:\n/home/ada/.cotal/meshes/space.7465616d.json.aside.1', false]]);
+});
+
+test("a list that lost the account's space while its name was being taken is read again", async context => {
+  const it = await open(context), { spaces, operations } = it.app, key = `taken:team ${CLOUD}`;
+  it.replies.spaces = without([TEAM]);
+  await spaces.refresh();
+  it.replies["space-replace"] = refused("OPERATION_PARTIAL", { message: "Your account doesn't have this space any more. The entry that was added by hand is off the list now, and a copy of it is kept." });
+  await spaces.take(TEAM);
+  assert.deepEqual([it.state(key), (operations.of(key)?.error as { code?: string }).code], ["failed", "OPERATION_PARTIAL"]);
+  it.replies.spaces = { spaces: catalog.spaces, refresh: "complete", failedProviders: [] };
+  operations.again(key);
+  await settle();
+  assert.deepEqual([it.sent("space-replace").length, spaces.get().taken, it.state(key)], [1, [], undefined]);
+});
+
+test("Cancel on a name that is being taken over doesn't say that nothing happened", async context => {
+  const it = await open(context), { spaces, operations } = it.app, key = `taken:team ${CLOUD}`;
+  it.replies.spaces = without([TEAM]);
+  await spaces.refresh();
+  it.replies["space-replace"] = undefined;
+  const taking = spaces.take(TEAM);
+  await settle();
+  operations.end(key);
+  await taking;
+  assert.deepEqual([it.state(key), (operations.of(key)?.error as { code?: string }).code], ["failed", "OPERATION_UNKNOWN"]);
+  it.replies.spaces = { spaces: [...catalog.spaces, listed("team", "Team")], refresh: "complete", failedProviders: [] };
+  operations.again(key);
+  await settle();
+  assert.deepEqual([it.sent("space-replace").length, spaces.get().taken, it.state(key), row(it, "team").label], [1, [], undefined, "Team"]);
+});
+
+test("a name stays taken while its account's list can't be read, and is over once that account signs out", async context => {
+  const both = () => working({ account: { ...account([connected("acme")]), accounts: [account([connected("acme")]), account([], { idpUrl: SELF })] }, managers: [host("acme")] });
+  const it = await open(context, both()), { spaces, service } = it.app, other = { ...TEAM, provider: SELF, held: "here", permit: undefined };
+  const { permit: _, ...here } = other;
+  it.replies.spaces = without([TEAM, here]);
+  await spaces.refresh();
+  assert.deepEqual(spaces.get().taken, [TEAM, here]);
+  await spaces.take(spaces.get().taken[1]!);
+  assert.deepEqual(it.sent("space-replace"), [], "a space this computer runs keeps its name");
+  it.replies.spaces = without([TEAM], { failedProviders: [SELF] });
+  await spaces.refresh();
+  assert.deepEqual(spaces.get().taken, [TEAM, here], "nobody said that it is free");
+  it.replies.spaces = refused("UNREACHABLE");
+  await spaces.refresh();
+  assert.deepEqual(spaces.get().taken, [TEAM, here]);
+  it.status = working({ account: account([connected("acme")]), managers: [host("acme")] });
+  await service.read();
+  assert.deepEqual(spaces.get().taken, [TEAM]);
+});
+
 test("a refresh that one account didn't answer still counts for what the others said", async context => {
   const it = await open(context), { spaces, operations } = it.app;
   it.replies.setup = refused("OPERATION_UNKNOWN", { message: "No answer." });

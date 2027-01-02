@@ -186,7 +186,7 @@ export class CommandDispatch {
   private readonly skills: ManagerSkills;
   private readonly agentApps: ManagerAgentApps;
 
-  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {
+  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning" | "seatCap" | "maxSessions">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {
     this.skills = new ManagerSkills(config, deps.localSkillExecution, deps.findManagedByTarget, (id, uid) => deps.lifecycleMembershipRefusal(id, uid) !== undefined);
     this.agentApps = new ManagerAgentApps(config, deps.localSkillExecution);
   }
@@ -360,10 +360,10 @@ export class CommandDispatch {
     });
   }
 
-  private serveSetLimits(ctx: EpServeContext, maxAgents: unknown) {
+  private serveSetLimits(ctx: EpServeContext, change: Parameters<typeof setManagerLimits>[1]) {
     return this.serveGated(ctx, async () => {
       await authorizeManagerLimitChange(this.config, this.auth, ctx);
-      return setManagerLimits(this.config, maxAgents, this.deps.occupancy().used);
+      return setManagerLimits(this.config, change, this.deps.occupancy().used);
     });
   }
 
@@ -440,7 +440,7 @@ export class CommandDispatch {
       agentAppAccount: (ctx) => this.serveGated(ctx, () => this.agentApps.serve("account", ctx)),
       ...this.skillHandlers(),
       vitals: (ctx) => this.serveGated(ctx, () => measureManagerVitals()),
-      setLimits: (ctx) => this.serveSetLimits(ctx, args(ctx).maxAgents),
+      setLimits: (ctx) => this.serveSetLimits(ctx, args(ctx)),
       status: (ctx) => this.serveStatus(ctx),
       ps: (ctx) => this.serveGated(ctx, async () => this.list(await this.psOwnerFilter(ctx.subject.caller, false), args(ctx).recovery === true)),
       inspect: (ctx) => this.serveGated(ctx, async () => {

@@ -970,6 +970,8 @@ for (const [args, usage, foreign] of [
       ["implementations/cli/src/seed/reconcile.ts", /and this cotal \$\{\} does not move it back/],
       ["implementations/cli/src/commands/status-render.ts", /^cotal \$\{\} {2}· {2}Node \$\{\}/], // cotal, the program, and its version
       ["implementations/cli/src/lib/nearest-word.ts", /^cotal \$\{\} has no subcommand /], // a refusal that starts with its command
+      ["implementations/cli/src/commands/update-stay.ts", /^ {2}\$\{\}cotal down --space \$\{\} && cotal up --space \$\{\}$/], // a step on a line of its own
+      ["bin/daemon/guidance.ts", /^cotal daemon stop && cotal daemon uninstall; \$\{\}$/], // a remedy that is one shell line
       ["implementations/cli/src/commands/service-registry.ts", /^cotal up or cotal supervise$/], // startedBy, a data value
       ["packages/core/src/connector-config.ts", /^modelPolicy\.\$\{\} in the cotal config$/], // the config file
       ["extensions/connector-claude-code/src/setup.ts", /remove the heavy ones from the cotal config or spawn/],

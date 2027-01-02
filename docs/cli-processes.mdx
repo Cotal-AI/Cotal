@@ -52,8 +52,8 @@ Next names the folder that hosts the space.
 | `--execution <runtime\|none>` | `runtime` | `none` starts a control instance for a hosting user-auth root, with no runtime, connector inspection, workload or terminal execution |
 | `--console-port <n>` | none | Protocol-console port |
 | `--console-host <host>` | loopback | Bind host for the console endpoint. Loopback keeps it machine-local; `cotal up` passes the address it bound the broker to, which is what lets the browser console reach this manager from another machine. `cotal attach` does not use this face: it redeems a mesh session grant over the broker, or asks this computer's own manager over its private socket |
-| `--max-sessions <n>` | 64 | Live-session ceiling. Each console pane and each `cotal attach` is one session, so size for agents × panes, not agent count. A capacity refusal names this flag. `cotal up --max-sessions` records the same number on the mesh so a later `supervise` started by repair keeps it |
-| `--seat-cap <n\|unlimited>` | `unlimited` | Live seats this manager admits for one owner. `unlimited` leaves only the Manager-wide slot limit. Set a number where several owners share a manager, and one owner cannot take the host. A launch over it is refused before anything is reserved, naming the owner's count, the cap and the remedy. It is recorded in this root, so a later start without the flag keeps it. A recorded cap that cannot be read fails the start, naming the record's path, and the next step is to remove or repair that record. With no record, the start uses `unlimited` |
+| `--max-sessions <n>` | 64 | Live-session ceiling. Each console pane and each `cotal attach` is one session, so size for agents × panes, not agent count. A capacity refusal names this flag. `cotal up --max-sessions` records the same number on the mesh so a later `supervise` started by repair keeps it. The manager also records the ceiling in this root, so a later start without the flag keeps it. `cotal manager set --max-sessions <n>` changes it while the manager runs, and that number holds until a start names another one |
+| `--seat-cap <n\|unlimited>` | `unlimited` | Live seats this manager admits for one owner. `unlimited` leaves only the Manager-wide slot limit. Set a number where several owners share a manager, and one owner cannot take the host. A launch over it is refused before anything is reserved, naming the owner's count, the cap and the remedy. It is recorded in this root, so a later start without the flag keeps it. `cotal manager set --seat-cap <n>` changes it while the manager runs. A recorded cap that cannot be read fails the start, naming the record's path, and the next step is to remove or repair that record. With no record, the start uses `unlimited` |
 | `--max-agents <n>` | 50 | New spawns use this Manager's slot ceiling (1 to 120). A startup value is kept for the root and space. If the record cannot be read, startup reports the file and uses 50 for new spawns. Existing seats can still resume. |
 | `--name <name>` | none | The manager's name. Its presence card carries it, `who --all` and the manager choice show it, and `--on` takes it on a user-auth mesh. It is recorded in this root, so a later start without `--name` keeps it. Without a name, the manager shows as `<host>/<runtime>` |
 | `--roster <file>` | none | Declarative roster to boot at startup. See [Roster files](define-a-team.mdx#roster-files) |
@@ -126,7 +126,7 @@ gets `PERMISSION_DENIED` and the folder that hosts it, when this folder holds no
 
 For a stopped seat with a runtime custody reference, shutdown carries that reference into retirement so the runtime can reap its recorded work before footprint cleanup. If another writer holds the run record when the custodian sends a stop signal, the custodian tries to record the stop again when the process exits.
 
-Normal `SIGINT`/`SIGTERM` uses the sparing stop policy. The manager stops process-bound seats gracefully, so a seat can stop a helper that has left its process group before the runtime escalates to SIGKILL. It releases seats the runtime can leave running, and applies retained-state policy to preserved seats. For a seat selected for stop, the runtime must prove exit before the manager releases its lease or service registration. A stop that
+Normal `SIGINT`/`SIGTERM` uses the sparing stop policy. The manager stops process-bound seats gracefully, so a seat can stop a helper that has left its process group before the runtime escalates to SIGKILL. It releases seats the runtime can leave running, and applies retained-state policy to preserved seats. An agent whose saved conversation can be opened again stays asleep for the next manager. Any other agent that ended with its manager is retired. Its name is free for a new one once the sign-in service has confirmed that. For a seat selected for stop, the runtime must prove exit before the manager releases its lease or service registration. A stop that
 cannot prove exit fails loud and keeps manager authority instead of reporting a clean shutdown while
 an orphan still holds broker rails. When the runtime refuses the stop itself, the shutdown fails at
 once and its error names the refusal as `stop failed: <message>`. A manager that a controller stack
@@ -927,6 +927,13 @@ side, and a second change of the same app is refused with `LIFECYCLE_BLOCKED`. T
 install itself, whatever state the service is in. It hands the other changes to the service, and holds a
 second lock for the app (`agent-app-<name>.asked.lock`) from before it asks until the answer.
 
+Cotal downloads an app's installer script whole, up to 4 MB, before any of it runs. A download that fails or is cut off runs
+nothing. After an install, and after an update that runs the installer again, Cotal writes
+`<COTAL_HOME>/daemon/agent-apps/installed/<app>.script.json`. It holds the script's address and SHA-256, the SHA-256 of the
+program that starts the app, the app's version and the time. For Hermes and pi that program is only a small starter. The file
+stays on this computer, Cotal decides nothing by it, and removing the app through Cotal removes it. It says what ran, and doesn't
+show that the maker wrote it.
+
 An install and a check of the agent apps never restart the service. Each hosted Manager reads the account's own `PATH`
 when it starts an agent and when it is asked for its status, so it finds a new app while other agents run. Only
 `cotal daemon setup` and Repair restart the service so that its recorded `PATH` has the app's folder too. An app window
@@ -1045,7 +1052,7 @@ The bridge's private `about` request with `ownership: true` reads the native ser
 result says whether the service is recorded and, if it is, whether it belongs to this installation. Another
 installation's owner is identified only as `app` or `cli`.
 
-On Linux and Windows, when the package that the recorded service starts was removed, for example after `npm uninstall -g cotal-ai`, and the service is down and was not stopped by you,
+When the package that the recorded service starts was removed, for example after `npm uninstall -g cotal-ai`, and the service is down and was not stopped by you,
 the bridge's `status` refusal carries `detail.programRemoved: true`. A package is removed only when nothing stands at its path, not even a link, while the runtime
 that starts it is there and the folder that held it, `node_modules` for an npm install, is still there and can be read. A missing volume, a folder that is not
 mounted yet, a path that can't be searched, a folder where the program was, a link and a package that npm is
@@ -1054,8 +1061,8 @@ service to itself without asking, once for each time it is opened, only when not
 the service is running. It then says what was done and that **Remove** in Settings takes the service away again. To go back
 to the npm copy, choose **Remove**, install it again and run `cotal daemon install` from it. On Windows npm refuses to
 install Cotal beside the app, so uninstall the app first. Your choices about MCP servers, skills and updates stay as they were,
-because the move writes only the service's unit or task and its record. Otherwise the card with **Use this app** stays. The plan's step carries `removed: true`
-for such a service. On macOS, Repair asks before moving a service. The plan still marks a program that is not found as one to move by hand, with your yes, as it does for a copy on an ejected disk image.
+because the move writes only the service's unit, LaunchAgent or task and its record. Otherwise the card with **Use this app** stays. The plan's step carries `removed: true`
+for such a service. The plan still marks a program that is not found as one to move by hand, with your yes, as it does for a copy on an ejected disk image.
 When the daemon does not answer, desktop status and watch use the local service receipt to tell a
 stopped service from one that has not been set up. Start and a fix check the native service when
 you choose them.
@@ -1207,6 +1214,20 @@ probe alone does not report a startup failure for a running Manager. After a dae
 only saved refusals with a recognized code can supply a report before another attempt. An empty
 list clears previous failures. A missing field means the failure state is unknown. Neither an
 empty nor an absent list means that every Manager is running.
+A host can take a key of this computer. When it says so, the daemon makes one for the account in the
+account's protected record folder. The private half never leaves the computer. A heartbeat signed
+with that key can carry `processes`, the agents of the account's Managers here: the catalog space ID,
+the agent's lifecycle ID, its name, when it started, whether it runs, and when and why it ended where
+that is known. It has no folder, model, command or chat. At most 32 agents of one space and 64 in all
+are listed. `completeness` is `truncated` when there are more, and `partial` when a Manager did not
+answer or still takes running agents back. Signing out keeps the key, and removing the computer from
+the account deletes it. With any other host the heartbeat stays as it is without a key. Cotal Cloud
+does not show these agents yet.
+Such a host can also ask for the end of one of these agents. The order names one start of one agent in
+one of the account's spaces. It has a fixed time and runs at most once, over the same route as Stop
+in the desktop app. The heartbeat's `stopAcks` answers with `stopped`, `not-found`,
+`manager-not-running`, `refused`, or `not-confirmed` when the daemon cannot know whether the agent
+was stopped. A host cannot start or wake an agent this way. Cotal Cloud does not offer this yet.
 The heartbeat includes `vitals`: its sampling time, logical CPU count, CPU utilisation over a
 short observation interval, memory bytes, home-volume capacity and the free bytes this account
 can write, and system uptime.
@@ -1336,7 +1357,7 @@ While this computer's identity record for an account can't be used, the account 
 identity, and `reason` says why: `computer-record-damaged` when signing out and in again solves it, `computer-record-newer` when a
 newer Cotal may have written the record, and `computer-record-unreadable` when the file is a link, is open to others or can't be read. The daemon log names the file.
 A host without the route reports account computers unsupported and keeps per-space behavior.
-A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Turning a space on or off from this computer ends the current wait: the list is read once after the write, and a host that refuses that read sets the next step. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud answered with an error." A rate limit says "Cotal Cloud asked this computer to wait." For another server, the sentence names its address, for example "Can't reach cotal.example.com." Each adds " Running agents keep running." while a space of that account is connected on this computer, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`, even when the token route also rejects its session. Without the removal code, a rejected session says "sign in again." Network failures retain existing connections.
+A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Turning a space on or off from this computer ends the current wait: the list is read once after the write, and a host that refuses that read sets the next step. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud answered with an error." A rate limit says "Cotal Cloud asked this computer to wait." For another server, the sentence names its address, for example "Can't reach cotal.example.com." Each adds " Running agents keep running." while a space of that account is connected on this computer, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`, even when the token route also rejects its session. Without the removal code, a rejected session says "sign in again." The next sign-in of the same person is then taken up within about five seconds and without a restart, also one made with `cotal login`. A removed computer waits for a sign-in made in the app or with `cotal daemon login`. Network failures retain existing connections.
 When another account holds a local space connection, the daemon does not transfer it automatically.
 Status names the holding account's sign-in address when the retained identity is known.
 The app's space row does not show that address. It says "This space is set up under another
@@ -1394,7 +1415,7 @@ On Linux, removing a space also ends the agents that a Manager of this space lef
 them can't be ended, the command says so, and running it again tries once more.
 An agent that starts after that last check can still be stopped.
 
-Daemon status includes `agents`, a per-space local inventory read from each hosted Manager over its parent IPC channel. A `read` observation contains agent name, application, optional pinned model, folder, start time and running or exited state. An `unreadable` observation means the Manager did not answer, changed during the read or exceeded the response bound. It never means no agents. While the service is starting a Manager, its `unreadable` observation also carries `starting: true`: the Manager is not running yet, so there is nothing to read. A running Manager that did not answer has no `starting`. Text and JSON show the same observation. The read changes no seat or admission state and carries no prompts, credentials or console links.
+Daemon status includes `agents`, a per-space local inventory read from each hosted Manager over its parent IPC channel. A `read` observation contains agent name, application, optional pinned model, folder, start time and running or exited state. An `unreadable` observation means the Manager did not answer, changed during the read or exceeded the response bound. It never means no agents. While the service is starting a Manager, its `unreadable` observation also carries `starting: true`: the Manager is not running yet, so there is nothing to read. A running Manager that did not answer has no `starting`. Text and JSON show the same observation. While the service changes to another version, its answer can have no `agents` at all. That doesn't mean that no agents run: text output says that they weren't listed, and `cotal daemon stop` asks first. The read changes no seat or admission state and carries no prompts, credentials or console links.
 
 When the daemon observes a write failure because a filesystem is out of space or over quota,
 status includes `diskFull: true` and the text output adds a Disk row. Status requests and a
@@ -1692,12 +1713,13 @@ from the Manager implementation it loaded.
 On macOS and Linux, a desktop app daemon starts its Managers from a verified private copy of
 its runtime. Daemon status remains available while the copy is prepared or verified. A running
 Manager can load an installed connector and launch new seats after the app path disappears.
-On Linux the service and its Managers share one copy of each version. Once a day the service removes
-the copies of earlier versions that nothing uses any more. A copy stays for seven days after its
-version was replaced, and for as long as a program, a Manager, an agent, a start line or the setup of
-an agent app uses it. It also stays while a Claude Code or Codex chat from that time is open. The
-version that an update can go back to always stays. The service's log names what was removed, and what
-stays and why. If something can't be read, no copy is removed.
+On Linux the service and its Managers share one copy of each version. On every system the service
+removes the copies of earlier versions by itself, once a day, when nothing uses them any more. A copy
+stays for seven days after its version was replaced, and for as long as a program, a Manager, an agent,
+a start line or the setup of an agent app uses it. It also stays while a Claude Code or Codex chat from
+that time is open, and on Windows until everybody who is signed in to the computer has signed in again
+after the update. The version that an update can go back to always stays. The service's log names what
+was removed, and what stays and why. If something can't be read, no copy is removed.
 This does not change the service's recorded program or repair a missing app.
 Status does not wait for a starting Manager to report its hosted agents.
 Every Manager using installed extensions checks each first-party connector's manifest version

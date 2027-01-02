@@ -41,6 +41,9 @@ export interface Handle {
  *  failure, so a look that fails or is stopped settles nothing about it. */
 export interface Start { label: string; failure: string; way?: "leave"; turns?: "on" | "off"; again?: (error: unknown) => void; look?: true; retriesApps?: true }
 
+/** How long the same words are gone before they are said again. */
+export const GONE_MS = 1_000;
+
 /** Runs what the person starts: one operation per thing, any number of things at once, each with its own way out. */
 export class Operations extends Store<{ readonly all: Readonly<Record<string, Operation>>; /** What just ended, for a screen reader. The row shows it. */ readonly said?: { readonly id: number; readonly text: string } }> {
   private readonly open = new Map<string, { stop: AbortController; leave: () => void }>();
@@ -126,9 +129,10 @@ export class Operations extends Store<{ readonly all: Readonly<Record<string, Op
   say(text: string): void {
     const said = { id: ++this.sentences, text };
     if (this.get().said?.text !== text) return this.set({ said });
-    // A screen reader hears a change, and the same words in the same place are none. So the ones before go first.
+    // A screen reader hears a change, and the same words in the same place are none. So the ones before go first, for as long as
+    // VoiceOver needs to see that they are gone.
     this.set({ said: undefined });
-    setTimeout(() => { if (this.sentences === said.id) this.set({ said }); });
+    setTimeout(() => { if (this.sentences === said.id) this.set({ said }); }, GONE_MS);
   }
 
   /** The button on what failed. */
@@ -153,7 +157,7 @@ export function pagesOf(key: string): readonly Page[] {
   const [kind] = key.split(":");
   switch (kind) {
     case "service": case "account": case "fix": return ["home", "settings"];
-    case "space": case "spaces": case "agent": return ["home"];
+    case "space": case "spaces": case "taken": case "agent": case "cloud": return ["home"];
     case "app": case "apps": return ["apps"];
     case "move": return ["home", "settings"];
     default: return ["settings"];

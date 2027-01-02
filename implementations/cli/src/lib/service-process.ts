@@ -87,6 +87,10 @@ export function retainedStopRequest(value: ServiceInstance): NativeStopEvidence 
   return publishedNativeStop(value);
 }
 
+/** Whether this record's process ended without a stop of ours, also while a start that was never
+ *  confirmed still has it `starting` or `unknown`. The next start or stop settles such a record. */
+export const endedWithoutStop = (value: ServiceInstance): boolean => goneWithoutStop(value) && retainedStopRequest(value) === undefined;
+
 /** Settle the native stop this record retains from its adapter's own evidence. The caller holds the
  *  definition's writer lock. When the adapter confirms that request's `completed` receipt and the
  *  exact process exit, it has released its reservation, and the record is recorded `stopped` with
@@ -212,12 +216,21 @@ export function settleInterruptedLaunches(): void {
   for (const settle of unpinnedLaunches) settle();
 }
 
+/** The stop this record retains, whoever sent it: its adapter's native stop (see {@link retainedStopRequest}),
+ *  or the signal stop of a broker or process, whose request this record itself holds. */
+export function retainedStop(value: ServiceInstance): NativeStopEvidence | undefined {
+  return value.nativeStopRequired ? retainedStopRequest(value) : value.state === "stopping" && value.process ? { requestId: value.requestId, publication: "published" } : undefined;
+}
+
 /** The command that gives up the stop `requestId` a service outside a stack retains. */
 export const abandonStopCommand = (name: string, instance: string, space: string, requestId: string): string => `cotal service stop ${name} --instance ${instance} --space ${space} --abandon-stop ${requestId} --yes`;
 
 /** The way out a refusal over a retained published stop adds, for a service outside a stack. A stack's own commands name theirs. */
 const abandonStep = (name: string, instance: string, space: string, retained: NativeStopEvidence | undefined): string => retained?.publication !== "published" || (Object.values(STACK_DEFINITION) as string[]).includes(name) ? ""
   : `; once its process and the command that sent the stop have exited, \`${abandonStopCommand(name, instance, space, retained.requestId)}\` gives that stop up`;
+
+/** Where to read the stop this record retains and, for a service outside a stack, how to give it up. */
+const retainedStopRemedy = ({ name, record: { value } }: ServiceInstanceSnapshot, retained = retainedStop(value)): string => `inspect the original request with \`cotal service status ${value.definition} --instance ${name} --space ${value.space}\`${abandonStep(value.definition, name, value.space, retained)}`;
 
 /** The refusal for a retained native stop, made before any readiness probe, stop request or record
  *  write. This command has no effect, so it is refused; only the earlier stop's outcome is unknown. A
@@ -226,7 +239,7 @@ function retainedNativeStop(definition: ServiceDefinitionSnapshot, row: ServiceI
   return new CommandFailure("refused", "LIFECYCLE_BLOCKED", retained.publication === "published"
     ? "an earlier native stop request is retained without its terminal receipt, so its outcome is unknown; nothing was submitted or written and its exit was not settled as a crash"
     : "this launch's native stop request file does not read as its own, so whether an earlier stop was published is unknown; nothing was submitted or written and its exit was not settled as a crash",
-  { target: { ...instanceProjection(row), requestId: retained.requestId, stopPublication: retained.publication }, remedy: `inspect the original request with \`cotal service status ${definition.name} --instance ${row.name} --space ${row.record.value.space}\`${abandonStep(definition.name, row.name, row.record.value.space, retained)}` });
+  { target: { ...instanceProjection(row), requestId: retained.requestId, stopPublication: retained.publication }, remedy: retainedStopRemedy(row, retained) });
 }
 
 /** Settle every instance of one definition under its writer lock. */
@@ -685,7 +698,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
       const retired = rebootedManager && value.launch.type === "adapter" && retirePreviousBootManagerStop(value.launch.options, selected.record.value, serviceInstanceStore(value.space).directory()!, retained?.requestId);
       if (retained && !retired) throw retainedNativeStop(definition, selected, retained);
       if (declaredAdapter?.declaration.stop === "native" && selected.record.value.process && !settledExit && !retired && !(selected.record.value.state === "stopped" && selected.record.value.nativeStop)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original native service process is gone and its terminal stop was not confirmed; no replacement was launched", { target: instanceProjection(selected), remedy: `inspect the original instance with \`cotal service status ${definition.name} --instance ${selected.name} --space ${value.space}\`` });
-      if (declaredAdapter?.declaration.stop === "kernel-exit" && selected.record.value.process && !settledExit && !(selected.record.value.state === "stopped" && selected.record.value.kernelStop)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original broker process disappeared during its retained stop request, without this controller's recorded exact-exit stop; no replacement listener was launched over its store", { target: instanceProjection(selected), remedy: `inspect the original request with \`cotal service status ${definition.name} --instance ${selected.name} --space ${value.space}\`` });
+      if (declaredAdapter?.declaration.stop === "kernel-exit" && selected.record.value.process && !settledExit && !(selected.record.value.state === "stopped" && selected.record.value.kernelStop)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original broker process disappeared during its retained stop request, without this controller's recorded exact-exit stop; no replacement listener was launched over its store", { target: instanceProjection(selected), remedy: retainedStopRemedy(selected) });
     }
     // HTTP readiness proves only that something answers, so an address that answers before the
     // launch could pass a child that never listened, such as a second instance on the first one's port.
@@ -903,7 +916,7 @@ export async function prepareKernelServiceStop(definition: ServiceDefinitionSnap
   if (!controlsRecordedAdapter(selected.record.value, declared) || selected.record.value.definitionRevision !== definition.record.revision || selected.record.value.kernelStopRequired !== true) throw new CommandFailure("refused", "CONFLICT", "the selected broker pins another definition, adapter revision or stop policy");
   if (selected.record.value.state === "stopped" && selected.record.value.kernelStop && gone(observeServiceProcess(selected.record.value))) return undefined;
   if (goneWithoutStop(selected.record.value)) return undefined;
-  if (selected.record.value.state === "stopping") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "an earlier broker stop request is retained without its exact-exit receipt; it was not resubmitted", { target: instanceProjection(selected) });
+  if (selected.record.value.state === "stopping") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "an earlier broker stop request is retained without its exact-exit receipt; it was not resubmitted", { target: instanceProjection(selected), remedy: retainedStopRemedy(selected) });
   if (observeServiceProcess(selected.record.value) !== "running" || !selected.record.value.process) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the broker has no live attributable process for a stop scope; disappearance was not treated as a completed stop", { target: instanceProjection(selected) });
   const provider = await loadServiceAdapter(declared, value.launch.type === "adapter" ? value.launch.options : {});
   const began = Date.now();
@@ -1095,7 +1108,7 @@ async function stopKernelService(definition: ServiceDefinitionSnapshot, current:
   // Already gone without a stop of ours: record that exit under this lock. No exit is attributed
   // to a signal, and no kernel-exit receipt is written.
   if (goneWithoutStop(value)) return { instance: settleExitedInstance(row), noOp: true };
-  if (value.state === "stopping") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "an earlier broker stop request is retained without its exact-exit receipt; it was not resubmitted", { target: instanceProjection(row) });
+  if (value.state === "stopping") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "an earlier broker stop request is retained without its exact-exit receipt; it was not resubmitted", { target: instanceProjection(row), remedy: retainedStopRemedy(row) });
   if (initial === "members-running") return await endLeftoverJob(row, true);
   if (initial !== "running" || !value.process) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the broker has no current attributable process or retained exact-exit receipt; disappearance was not treated as a completed stop", { target: instanceProjection(row) });
   if (!kernel?.plan) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "a broker stop requires its current exact scope and explicit confirmation; no signal was sent");
@@ -1136,7 +1149,7 @@ async function stopKernelService(definition: ServiceDefinitionSnapshot, current:
     if (state !== "running" && state !== "members-running") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the broker exit could not be attributed; its stop request was retained", { target: instanceProjection(row) });
     await delay(100);
   }
-  throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the broker did not exit within its stop window; the request was retained without force kill or restart", { target: instanceProjection(row), remedy: "inspect the exact broker instance before another action; a later stop of this instance is refused until it is reconciled" });
+  throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the broker did not exit within its stop window; the request was retained without force kill or restart", { target: instanceProjection(row), remedy: `inspect the exact broker instance before another action; a later stop of this instance is refused until it is reconciled${abandonStep(definition.name, row.name, row.record.value.space, retainedStop(row.record.value))}` });
 }
 
 export function assertNoServiceUnitAttempts(space: string, name: string): void {
@@ -1161,7 +1174,7 @@ export function removableServiceInstances(space: string, name: string, instanceI
   for (const row of rows) if (!gone(observeServiceProcess(row.record.value))) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "service remove requires every recorded owned instance stopped and its supervisor uninstalled", { target: instanceProjection(row), remedy: `use \`cotal service stop ${name} --instance ${row.name}\` before removing ${instanceId === undefined ? "its definition" : "its record"}` });
   // A settled exit is a record of evidence, not an unknown request. An unsettled one is settled by
   // the named stop, which signals nothing when the process is already gone.
-  const settle = (row: ServiceInstanceSnapshot) => row.record.value.state === "stopping" || retainedStopRequest(row.record.value) ? { remedy: `inspect the original request with \`cotal service status ${name} --instance ${row.name} --space ${space}\`${abandonStep(name, row.name, space, retainedStopRequest(row.record.value))}` }
+  const settle = (row: ServiceInstanceSnapshot) => row.record.value.state === "stopping" || retainedStopRequest(row.record.value) ? { remedy: retainedStopRemedy(row) }
     : UNSETTLED_RUN.includes(row.record.value.state) ? { remedy: `record the exit with \`cotal service stop ${name} --instance ${row.name} --space ${space} --yes\`, then remove it` } : {};
   for (const row of rows) if (row.record.value.nativeStopRequired && row.record.value.process && !row.record.value.nativeStop && !exitedWithoutStop(row.record.value)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the native service has no confirmed terminal stop; its launch and unknown request cannot be forgotten merely because the process disappeared", { target: instanceProjection(row), ...settle(row) });
   for (const row of rows) if (row.record.value.kernelStopRequired && row.record.value.process && !row.record.value.kernelStop && !exitedWithoutStop(row.record.value)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the broker has no recorded exact-exit stop from this controller; its launch cannot be forgotten merely because the process disappeared", { target: instanceProjection(row), ...settle(row) });

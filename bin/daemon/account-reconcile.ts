@@ -224,23 +224,29 @@ export function holdOfflineAccountWithdrawal(home: string, space: string): void 
   saveAccountSpaces(file, saved);
 }
 
-/** A failed attempt holds a space for 30 s. The hold keeps the list row the attempt failed with, in the same record, so no
- *  path can set or clear the time without the row. A hold is keyed by the space's name alone, as it has always been. */
+/** The list row an attempt failed with, and the account whose list it was. */
+type FailedRow = { owner: string; signature: string };
+
+/** A failed attempt holds a space for 30 s. The hold keeps the list row each account's attempt failed with, in the same record, so no
+ *  path can set or clear the time without the row. A hold is keyed by the space's name. Two accounts that list one space send different
+ *  rows for it, so each row is compared with the last one of its own account. */
 interface Holds {
-  set(space: string, failedWith?: string): void;
+  set(space: string, failed?: FailedRow): void;
   clear(space: string): void;
+  /** Drops what one account's attempt left. The hold stands for the others. */
+  forget(space: string, owner: string): void;
   active(space: string): boolean;
   /** Whether a removal that failed holds the space. A start that failed holds up no removal. */
   removing(space: string): boolean;
-  /** Whether the list now carries a held space as served in a row that differs from the one it failed with. The same row again, or a
-   *  row that still marks it unavailable, keeps the hold. */
-  endedBy(row: { slug: string }, signature: string): boolean;
+  /** Whether this account's list now carries a held space as served in a row that differs from the one its last attempt failed with. The
+   *  same row again, or a row that still marks it unavailable, keeps the hold. */
+  endedBy(row: { slug: string }, seen: FailedRow): boolean;
 }
 
 type HeldRow = { id: string; slug: string; registration?: unknown };
 
 function createHolds(): Holds {
-  const held = new Map<string, { until: number; failedWith?: string }>();
+  const held = new Map<string, { until: number; rows?: Map<string, string> }>();
   const active = (space: string) => {
     const hold = held.get(space);
     if (!hold) return false;
@@ -249,17 +255,18 @@ function createHolds(): Holds {
     return false;
   };
   return {
-    set: (space, failedWith) => {
+    set: (space, failed) => {
       const now = Date.now();
       for (const [key, hold] of held) if (hold.until <= now) held.delete(key);
-      held.set(space, { until: now + 30_000, ...(failedWith !== undefined ? { failedWith } : {}) });
+      held.set(space, { until: now + 30_000, ...(failed ? { rows: new Map(held.get(space)?.rows).set(failed.owner, failed.signature) } : {}) });
     },
     clear: space => { held.delete(space); },
+    forget: (space, owner) => { held.get(space)?.rows?.delete(owner); },
     active,
-    removing: space => active(space) && held.get(space)?.failedWith === undefined,
-    endedBy: (row, signature) => {
-      const failedWith = held.get(row.slug)?.failedWith;
-      return failedWith !== undefined && !("unavailable" in row) && failedWith !== signature;
+    removing: space => active(space) && held.get(space)?.rows === undefined,
+    endedBy: (row, { owner, signature }) => {
+      const rows = held.get(row.slug)?.rows;
+      return rows !== undefined && !("unavailable" in row) && rows.get(owner) !== signature;
     },
   };
 }
@@ -274,7 +281,7 @@ function releaseHolds(holds: Holds, spaces: Iterable<string>, owner: string, des
   for (const space of spaces) {
     const savedByOther = saved.spaces[space] !== undefined && saved.spaces[space]!.owner !== owner;
     const wantedByOther = [...desiredByOwner].some(([key, wanted]) => key !== owner && wanted.has(space));
-    if (!savedByOther && !wantedByOther) holds.clear(space);
+    if (!savedByOther && !wantedByOther) holds.clear(space); else holds.forget(space, owner);
   }
 }
 
@@ -284,8 +291,9 @@ function replaceDesired(owner: string, desired: Set<string>, desiredByOwner: Map
   desiredByOwner.set(owner, desired);
 }
 
-/** The name goes in only when it is a space name the daemon accepts anywhere else; the account host's text never reaches the log raw. */
-const didNotStart = (space: string) => `daemon: the Manager for ${isDaemonSpaceName(space) ? space : "a space"} did not start; trying again when the list changes or in 30 seconds`;
+/** The name goes in only when it is a space name the daemon accepts anywhere else; the account host's text never reaches the log raw. The
+ *  reason is the one the status shows: a fixed sentence, or a message of letters, spaces and hyphens only. */
+const didNotStart = (space: string, reason: string) => `daemon: the Manager for ${isDaemonSpaceName(space) ? space : "a space"} did not start; trying again when the list changes or in 30 seconds. Reason: ${reason}`;
 
 function clearOwnerState(
   owner: string,
@@ -659,19 +667,19 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         return;
       }
       // Taken before the import below, which replaces row.registration with its checked copy: a hold must compare the row as the list sent it.
-      const signature = rowSignature(row, bindingRevisions), start = `${account.ownerKey}:${signature}`;
+      const signature = rowSignature(row, bindingRevisions), start = `${account.ownerKey}:${signature}`, failedRow = { owner: account.ownerKey, signature };
       // Its start from an earlier list is under way, and nothing about the space has changed. The next list looks at it again.
       if (queue.starting(row.slug, start)) return;
-      if (holds.active(row.slug) && !holds.endedBy(row, signature)) return;
+      if (holds.active(row.slug) && !holds.endedBy(row, failedRow)) return;
       // One for what an earlier list said counts for nothing from here on. This one starts once that one has ended.
       const earlier = queue.drop(row.slug);
       const failed = (error: unknown) => {
         const safe = isCommandFailure(error) && error.native?.code === "HOME_WRITE_PROTECTION"
-          ? "Cotal couldn't save the space list. Run cotal status to see what to do."
+          ? "Cotal couldn't save the space list. Run `cotal status` to see what to do."
           : error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
         const previous = refusals.get(row.slug);
-        refusals.set(row.slug, safe); holds.set(row.slug, signature);
-        if (!managers.hasLiveChild(row.slug)) log(didNotStart(row.slug));
+        refusals.set(row.slug, safe); holds.set(row.slug, failedRow);
+        if (!managers.hasLiveChild(row.slug)) log(didNotStart(row.slug, safe));
         else if (previous !== safe) log(`daemon: the Manager for ${isDaemonSpaceName(row.slug) ? row.slug : "a space"} is running, but its status could not be confirmed; trying again`);
         if (!managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
           failures.set(row.id, managerStartupCode(error));
@@ -700,9 +708,9 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         const manager = await unlessStopped(ensureHostedManager(row.slug, { refresh: managers.refresh,
           start: space => queue.start(ready => still() ? managers.start(space, () => { ready(); begun(); }) : Promise.resolve(managers.status(space))) }), cancelled);
         if (!still()) return;
-        if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); holds.set(row.slug, signature); log(didNotStart(row.slug)); return; }
+        if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); holds.set(row.slug, failedRow); log(didNotStart(row.slug, "the broker refused the Manager status request")); return; }
         if (manager.accessObservation === SPACE_ACCESS_UNCONFIRMED) {
-          refusals.set(row.slug, SPACE_ACCESS_UNCONFIRMED); holds.set(row.slug, signature); return;
+          refusals.set(row.slug, SPACE_ACCESS_UNCONFIRMED); holds.set(row.slug, failedRow); return;
         }
         if (manager.state !== "answering") throw new Error("Manager is not answering");
         // An agent host is all that the account's spaces need here. A service registration that this computer already has in the space

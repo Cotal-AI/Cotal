@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { randomBytes } from "node:crypto";
-import { canonicalLocalProcessPath, MANAGER_PIDFILE, stopReservationPath, type LocalProcessContext } from "./local-process.js";
+import { canonicalLocalProcessPath, localProcessPath, MANAGER_PIDFILE, stopReservationPath, type LocalProcessContext } from "./local-process.js";
 import {
   assertRecordIdentity,
   identityPinPath,
@@ -213,7 +213,9 @@ export function armManagerShutdownIntent(
   const cannotArm = (reason: string): Error => new Error(policy === "spare"
     ? `cannot publish the manager stop request: ${reason}`
     : `cannot arm --with-agents: ${reason}; destructive policy was not published`);
-  const pidPath = canonicalLocalProcessPath(MANAGER_PIDFILE, context);
+  // The stop reserves the record it found. A manager from before spaces had records of their own
+  // has only the root-scoped one, and no process token.
+  const pidPath = localProcessPath(MANAGER_PIDFILE, context);
   if (attempt.stopper.marker !== stopReservationPath(pidPath))
     throw cannotArm("stop reservation marker is not this manager's");
   let stopperPid: number | undefined;

@@ -402,7 +402,7 @@
           },
           "wsUrl": {
             "type": "string",
-            "description": "Broker WebSocket URL used for the mesh session."
+            "description": "Broker WebSocket URL used for the mesh session. It names 127.0.0.1. A client on another computer keeps the port and uses the host it reached this console at."
           },
           "creds": {
             "type": "string",

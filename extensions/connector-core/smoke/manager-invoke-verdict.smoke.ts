@@ -490,7 +490,7 @@ for (const [label, config, expected] of [
 {
   const runId = "run-0123456789abcdef0123456789abcdef";
   const runTool = cotalToolSpecs(cfg).find((t) => t.name === "cotal_run")!;
-  const renderRunStatus = async (journal: Array<Record<string, unknown>>) => {
+  const renderRunStatus = async (journal: Array<Record<string, unknown>>, state = "failed", revoked?: { by: string; reason: string }) => {
     const agent = selfAgent(cfg);
     (agent as unknown as { ep: unknown }).ep = {
       principal: { owner: "local", actor: "caller" },
@@ -501,7 +501,8 @@ for (const [label, config, expected] of [
           data: {
             runId,
             endpoint: "manager",
-            status: { state: "failed", holder: "m1", epoch: 1 },
+            status: { state, holder: "m1", epoch: 1 },
+            ...(revoked ? { revoked } : {}),
             journal,
           },
         },
@@ -565,9 +566,41 @@ for (const [label, config, expected] of [
     ].join("\n"),
     withoutError,
   );
+  const answeredStep = { n: 1, kind: "step", step: "/checkpoint:one#0", state: "pending", outcome: "pending", asks: "First?", answer: { answerId: "a1", value: 1, by: "someone" } };
+  const answeredRows = ["#1  step  /checkpoint:one#0  pending", "      asks: First?"];
+  const unrecorded = await renderRunStatus([{ n: 0, kind: "activation", holder: "m1", epoch: 1, replayedTo: 0 }, answeredStep], "running");
+  check(
+    "cotal_run status says that an answered step is not recorded yet and how the run goes on",
+    !unrecorded.isError && unrecorded.text === [
+      `run ${runId} on manager: running, holder m1, epoch 1`,
+      "#0  activation  holder=m1 epoch=1 replayedTo=0",
+      ...answeredRows,
+      "      answered, not recorded by the run yet",
+      `The run has not recorded the answer to /checkpoint:one#0 yet. A running driver does that within seconds, so read the status again first. If this stays, nothing may be driving the run: the manager that had it has to start again, or cotal_run(verb="resume", runId="${runId}") continues it.`,
+    ].join("\n"),
+    unrecorded,
+  );
+  const revoked = await renderRunStatus([answeredStep], "running", { by: "smoke-operator", reason: "withdrawn" });
+  check(
+    "cotal_run status does not advise to resume a revoked run",
+    revoked.text === [
+      `run ${runId} on manager: running, holder m1, epoch 1`,
+      ...answeredRows,
+      "      answered, not recorded by the run yet",
+      "The answer to /checkpoint:one#0 is saved, but the run's admission is revoked, so the run is not resumed or taken back.",
+    ].join("\n"),
+    revoked,
+  );
+  const open = await renderRunStatus([{ ...answeredStep, answer: undefined }], "running");
+  const ended = await renderRunStatus([answeredStep]);
+  check(
+    "cotal_run status adds nothing for an open step or an ended run",
+    open.text === [`run ${runId} on manager: running, holder m1, epoch 1`, ...answeredRows].join("\n") && ended.text === [`run ${runId} on manager: failed, holder m1, epoch 1`, ...answeredRows].join("\n"),
+    { open, ended },
+  );
 }
 
-const EXPECTED_CELLS = 129;
+const EXPECTED_CELLS = 132;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"} — ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

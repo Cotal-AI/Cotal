@@ -166,8 +166,8 @@ test('Darwin after-update proof still fails when the status child misses the ext
   assert.equal(verdict.checks.find(check => check.name === 'public daemon status').passed, false);
 });
 
-test('staged route acceptance binds selectedCliVersion to target and packageManagerRecordVersion to expected npm record', async t => {
-  const f = await fixture(t, { platform: 'linux' });
+for (const platform of ['linux', 'win32']) test(`staged route acceptance on ${platform} binds selectedCliVersion to target and packageManagerRecordVersion to expected npm record`, async t => {
+  const f = await fixture(t, { platform });
   const obs = f.diagnostics.observations.find(r => r.kind === 'installed-version');
   const writeObs = record => {
     const bytes = Buffer.from(JSON.stringify(record));

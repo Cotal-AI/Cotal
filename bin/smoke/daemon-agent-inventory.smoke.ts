@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { HOSTED_AGENT_INVENTORY_BYTES, needsNetworkStop, parseHostedAgents } from "../daemon/agents.js";
+import { HOSTED_AGENT_INVENTORY_BYTES, needsNetworkStop, parseHostedAgents, readHostedAgents } from "../daemon/agents.js";
 import { createHostedManagers, hostedAgentActions, type Live } from "../daemon/manager.js";
 import { hostedAgentInventory } from "../daemon/manager-hosted-ops.js";
 import type { HostedAgent, HostedAgents } from "../daemon/protocol.js";
@@ -34,6 +34,17 @@ function stopRoute() {
   check("only a current Manager with local custody gets a direct Stop",
     !needsNetworkStop(local!) && needsNetworkStop(local!, true) && needsNetworkStop(remote!) &&
     !Object.hasOwn(parseHostedAgents(rows)[1]!, "networkStop"));
+}
+
+async function managerTakesNoOrder() {
+  const child = fork(fixture, [JSON.stringify([agent])], { execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"] }), exit = once(child, "exit");
+  try {
+    const route = async (takesChanges: () => Promise<boolean>) => needsNetworkStop((await readHostedAgents(Object.assign(child, { takesChanges }), true))[0]!);
+    const takes = await route(async () => true), silent = await route(async () => { throw new Error("no answer"); }), refuses = await route(async () => false);
+    const [shown] = await readHostedAgents(child);
+    check("a Manager that takes no order from this service gets each Stop over the space",
+      refuses && !takes && !silent && !Object.hasOwn(shown!, "networkStop"), { takes, silent, refuses, shown });
+  } finally { child.kill(); await exit; }
 }
 
 async function responseLimit() {
@@ -128,6 +139,6 @@ async function uncertainHost() {
   check("an unverified retained host or a previous instance is still unreadable", blocked?.state === "unreadable" && previous?.state === "unreadable");
 }
 
-try { stopRoute(); await responseLimit(); await agentWithoutTerminal(); await listAfterFailedMove(); await refusedBeforeLaunch(); await uncertainHost(); }
+try { stopRoute(); await managerTakesNoOrder(); await responseLimit(); await agentWithoutTerminal(); await listAfterFailedMove(); await refusedBeforeLaunch(); await uncertainHost(); }
 finally { rmSync(home, { recursive: true, force: true }); }
 finish();

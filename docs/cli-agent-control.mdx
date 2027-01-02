@@ -107,10 +107,11 @@ peer's holding manager, as the [agent view reference](cli-agent-views.mdx#named-
 The refusal does not show that no manager process runs, because a manager that is still starting or cannot register is not listed.
 The registry's own answer stays under `error.cause`. A registry that could not be read is reported
 as it was. When a default local stack's manager PID record proves its process died, `ps` and
-`ps --slots` instead say no manager runs and name bare `cotal up`. When that recorded process is
-still alive but does not answer, they name its PID. If the operating system reports that the manager
-is suspended, resume it with `kill -CONT <pid>` when ready and repeat the read. Otherwise, if it stays
-unresponsive, they suggest ending it before starting it again. Neither read sends a signal.
+`ps --slots` instead say no manager runs and name bare `cotal up`. When no manager answers and the
+operating system reports that the recorded one is suspended, they name its PID. Resume it with
+`kill -CONT <pid>` when ready and repeat the read. Otherwise they name no process, because every
+manager of a space takes requests from one queue and the silent one can be on another computer.
+Their Next is `cotal status`, which asks this stack's own manager. Neither read sends a signal.
 
 When managers answer but the `attach` picker has no agents to offer, its suggested `cotal ps` and
 `cotal spawn` commands keep the explicit space, broker and manager selectors.
@@ -245,7 +246,10 @@ mesh while its slot is held
 (`seat offline on the mesh: <name> - last heartbeat <time>; process <state>`), including one its
 watch first sees offline after a reconnect, and each one that comes back
 (`seat back on the mesh: <name>`), so a watchdog that only checks process liveness has a line to
-act on. The manager does not reap or re-key such a seat. The mesh fact is only a verdict while the
+act on. The manager does not reap or re-key such a seat. When only the process that keeps an agent on the
+mesh ended, a Claude Code agent in a terminal [comes back by itself](claude-connector-reference.mdx#agent-commands).
+Where that does not happen, `cotal sleep <name> --now` and then `cotal wake <name>` start the agent
+again. The mesh fact is only a verdict while the
 manager's own presence watch is fresh: when that watch has been silent past the liveness window, or
 has not replayed the bucket yet, every row prints `mesh unknown` with the reason instead (`--json`
 carries it as `meshView: stale | unpopulated`), because `offline` and `not in roster` would then
@@ -292,9 +296,9 @@ answer, the row says that this could not be checked. The manager ends nothing by
   Either registry read can also confirm there are no live
   registrations and refuse with `TARGET_UNAVAILABLE`. No roster request is sent in that case.
   If the registry stream is missing, the read still refuses with `LIFECYCLE_BLOCKED` (exit 2).
-  None of these cases returns a roster. When nothing answered and this root's stack manager process still runs, as a hung
-  one does, `ps` refuses `TARGET_UNAVAILABLE` naming its pid, and its Next ends that process so bare
-  `cotal up` starts the manager again.
+  None of these cases returns a roster. When nothing answered and this root's stack manager process still runs,
+  `ps` refuses `TARGET_UNAVAILABLE` and its Next is `cotal status`. That names the stack manager and its
+  pid only when this manager itself does not answer.
 
 
 ### Versioned endpoint rails
@@ -515,7 +519,8 @@ carry the message, so an attach that flaps does not eat the manager's session sl
 time. If that message never gets a link, the attach says so when it ends. The live-session ceiling
 defaults to 64 concurrent sessions (`--max-sessions`); the browser console opens one session per
 pane, so a dashboard over a large mesh should size for agents × panes. A pane whose agent name is missing or only whitespace is labelled with that agent's id. Hitting the ceiling refuses
-before a credential is minted and names `--max-sessions`.
+before a credential is minted and names `--max-sessions`. `cotal manager set --max-sessions <n>` raises it
+on a running Manager in an authenticated space.
 
 A viewer that loses its connection for good cannot tell the Manager. While a slot is free, its session
 stays open. While live sessions take every slot, the Manager asks the broker whether each session still has a
@@ -560,11 +565,15 @@ session. The connection it opens expires with the session grant.
 
 Terminal bytes stream over the mesh; the manager's own HTTP/WS face serves the console. That endpoint binds
 **loopback by default**, so nothing is exposed by accident; `cotal up --host <addr>` passes its bind
-address down, which is what lets you reach the browser console (`cotal console`) for an agent whose manager runs on another machine.
+address down, which is what lets you reach the browser console for an agent whose manager runs on another machine.
+Its terminal panes connect to the broker's websocket at the host you opened the page at. From another
+computer the terminal text crosses the network unencrypted in both directions, so use it only on a
+network you trust.
 `attach` does not use that face: it redeems a signed mesh session grant over the broker instead (see above), so it reaches a
 remote manager regardless of the bind address. A
 bare `cotal supervise` and an embedded manager stay machine-local. Set it directly with
-`supervise --console-host <host>`.
+`supervise --console-host <host>`. Start the broker with the same `--host`. Otherwise the page opens at
+that address, but its terminal panes can't connect.
 
 The browser console removes its launch token from the address bar after its page scripts load.
 Its page sends `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`.

@@ -1170,7 +1170,7 @@ export async function matrixCell(options) {
             try {
               npmInstall = ok(await npmCall('manual npm install follow-on target', ['install', '-g', '--prefix', prefix, `cotal-ai@${report.target}`, '--no-audit', '--no-fund']), 'manual npm follow-on install');
               bareVersion = await cotal('bare manual npm CLI version observation', ['--version']);
-              bareRoute = inspectInstalledUpdateRoute(pkg, process.platform);
+              bareRoute = inspectInstalledUpdateRoute(pkg);
               barePayloads = manualNpmPayloads(await observeExtensions('bare manual npm extension root'));
               bareRecovery = existsSync(join(cotalHome, 'update-recovery.json')) ? json(join(cotalHome, 'update-recovery.json')) : null;
               for (let i = 0; i <= 60; i++) {
@@ -1353,7 +1353,7 @@ export async function matrixCell(options) {
           continue;
         }
         let installedState;
-        try { installedState = inspectInstalledUpdateRoute(pkg, process.platform); }
+        try { installedState = inspectInstalledUpdateRoute(pkg); }
         catch (error) { if (error.code === 'ENOENT') { report.schedulerReplacementObserved = true; continue; } throw error; }
         const installedVersion = installedState.selectedCliVersion;
         const status = await cotal('scheduler observation', ['daemon', 'status', '--json']);
@@ -1370,7 +1370,7 @@ export async function matrixCell(options) {
         uncertain = true;
         throw new Error(`scheduler outcome unknown after observation deadline: ${attempt.result}; native service retained for runner teardown`);
       }
-      const postSchedulerRoute = inspectInstalledUpdateRoute(pkg, process.platform);
+      const postSchedulerRoute = inspectInstalledUpdateRoute(pkg);
       check('scheduler completed within observation deadline', report.source === report.target ? attempt.result === 'up to date' : postSchedulerRoute.selectedCliVersion === report.target && /^(?:repaired and )?updated to /i.test(attempt.result), attempt);
       update = { exit: 0, stdout: existsSync(join(cotalHome, 'update-attempt.log')) ? readFileSync(join(cotalHome, 'update-attempt.log'), 'utf8') : '', stderr: '' };
       save(join(output, `${id}-scheduler-after.json`), { check: json(join(cotalHome, 'update-check.json')), attempt: json(join(cotalHome, 'update-attempt.json')) });
@@ -1450,7 +1450,7 @@ export async function matrixCell(options) {
     report.updaterSelectedVersions = selectedVersions;
     report.updaterSelectedVersion = selectedVersions[0];
     check('upgrade exits successfully', update.exit === 0, update);
-    const installedRoute = inspectInstalledUpdateRoute(pkg, process.platform);
+    const installedRoute = inspectInstalledUpdateRoute(pkg);
     report.updateRoute = installedRoute.updateRoute;
     report.selectedCliVersion = installedRoute.selectedCliVersion;
     report.packageManagerRecordVersion = installedRoute.packageManagerRecordVersion;

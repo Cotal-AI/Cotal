@@ -2,6 +2,7 @@
 // socket or write to a running child's stdin, so a reader relays the seat server's requests on its
 // stdout and a one-shot helper carries each answer back.
 
+import { keepServer } from './server-back.js';
 import { stopStream, streamTo } from './stream.js';
 
 const ALLOW = 'allow';
@@ -611,16 +612,24 @@ async function listen($) {
 // A personal SDK conversation can bind after startup or explicitly reconnect. Both
 // paths use the same reader as an interactive start; never replace a running reader.
 let listening = false;
+let readerWanted = false;
 export function startCommandReader($) {
   if (listening) return;
   listening = true;
+  readerWanted = true;
   void listen($).catch(() => {}).finally(() => { listening = false; });
+}
+
+/** Whether the reader runs, and `undefined` before its first start. */
+export function commandReaderUp() {
+  return readerWanted ? listening : undefined;
 }
 
 export function register(on) {
   on('session.start', { isInteractive: true }, async ($, e, next) => {
     const started = await next(e);
     startCommandReader($);
+    void keepServer($, { cwd: e.cwd, main: () => ({ running: turnId !== undefined, turns }), reader: { up: () => listening, start: () => startCommandReader($) } }).catch(() => {});
     return started;
   });
   on('command.describe', async ($, e, next) => {

@@ -94,6 +94,7 @@ export class Stage implements Native {
     app_update_check: () => ({ phase: "current", checkedAt: NOW }),
     app_update_receipt: () => null,
     app_update_service_record: () => null,
+    open_cloud: () => ({ v: 1, event: "result", ok: true, result: { opened: true } }),
   };
   /** The links that opened the app. */
   opened: string[] = [];
@@ -122,8 +123,9 @@ export class Stage implements Native {
     const answer = this.commands[command]?.(given) ?? null;
     if (answer instanceof Error) throw answer;
     if (typeof id !== "number") return answer as T;
-    // Until the person has answered, the question's program saves nothing. After that nobody sees what a stop came too late for.
-    const { frame } = command === "open_full_access_review" ? STOPPED : UNSEEN;
+    // Until the person has answered, the question's program saves nothing, and a window that was still opening is gone. After that nobody sees
+    // what a stop came too late for.
+    const { frame } = ["open_full_access_review", "open_cloud"].includes(command) ? STOPPED : UNSEEN;
     try { return await Promise.race([answer, new Promise(resolve => { this.numbered.set(id, () => resolve({ v: 1, event: "result", ok: false, ...frame })); })]) as T; }
     finally { this.numbered.delete(id); }
   }

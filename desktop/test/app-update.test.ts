@@ -182,6 +182,10 @@ test("a program still running from the installation is named as the thing to clo
   const unconfirmed = { ...receipt, reason: "Setup code 21: Close programs using this installation before retrying: node.exe (5724). No files were replaced. Recovery was not confirmed: The owned task could not complete enable. Run the installer again." };
   assert.equal(updateStillClosing(unconfirmed), true);
   assert.equal(appliedUpdateSummary(unconfirmed, "0.164.8", undefined), "Cotal 0.164.9 wasn't installed because a Cotal command or program is still running from this installation. Close it, then choose Try again.");
+  // A setup that had been cut off leaves the service off, so that refusal doesn't say it either.
+  const cutOff = { ...receipt, reason: "Setup code 21: Close programs using this installation before retrying: node.exe (5724). An earlier setup did not finish, so the background service stays off until setup finishes." };
+  assert.equal(updateStillClosing(cutOff), true);
+  assert.equal(appliedUpdateSummary(cutOff, "0.164.8", undefined), appliedUpdateSummary(unconfirmed, "0.164.8", undefined));
   // Other code-21 refusals keep their own row.
   assert.equal(updateStillClosing({ ...receipt, reason: "Setup code 21: Another Cotal setup is running. Wait for it to finish, then retry." }), false);
   assert.equal(updateStillClosing({ ...receipt, phase: "installed" }), false);
@@ -189,6 +193,18 @@ test("a program still running from the installation is named as the thing to clo
   const partway = appliedUpdateSummary({ ...receipt, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." }, "0.164.8", undefined)!;
   assert.equal(partway, "Cotal 0.164.9 stopped partway through installing, so its background service is off. Install again finishes the update.");
   assert.equal(forTerminal(partway), false);
+  // The next try met a program of this installation: closing it comes first, and Install again is still the button.
+  for (const message of [
+    "Close programs using this installation before retrying: node.exe (5724). An earlier setup did not finish, so the background service stays off until setup finishes.",
+    "Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced by this run.",
+    "Cannot identify node.exe process 5724, parent 1, created unknown (Win32 error 5). Close it before running setup again.",
+  ]) {
+    const held = { ...receipt, reason: `Setup code 25: ${message}` }, sentence = appliedUpdateSummary(held, "0.164.8", undefined)!;
+    assert.equal(sentence, "Cotal 0.164.9 stopped partway through installing, so its background service is off. A Cotal command or program was still running from this installation. Close it, then choose Install again.");
+    assert.equal(forTerminal(sentence), false);
+    const card = stoppedPartwayRecovery(held, { phase: "available", version: "0.164.9" })!;
+    assert.deepEqual([card.description, card.label], [sentence, "Install again"]);
+  }
   // The interrupted-setup card offers Install again whenever the updater is configured, and keeps the
   // installer download only for a build without one.
   const stopped = { ...receipt, reason: "Setup code 25: x" };

@@ -1,4 +1,4 @@
-import { bindIssuedStores, DEFAULT_SERVER, DEV_OWNER, dialerFor, drainAndClose, ensureAuthorityStores, epAuthBucket, inspectCredHealth, mintCreds, newIdentity, principalKey, recordsBucket, rejectionText, standaloneConnectOpts } from "@cotal-ai/core";
+import { bindIssuedStores, DEFAULT_SERVER, DEV_OWNER, dialerFor, drainAndClose, ensureAuthorityStores, epAuthBucket, inspectCredHealth, mintCreds, newIdentity, principalKey, reconcileSpaceMemoryBuckets, recordsBucket, rejectionText, standaloneConnectOpts } from "@cotal-ai/core";
 import type { CotalEndpoint, EpServeHandle, IssuanceSeam, IssuedStore, LifecycleStateTransport } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -45,6 +45,8 @@ export function brokerTransportDeps(m: Manager): BrokerTransportDeps {
 /** Dialing the broker, tracking and retiring connections, and the scoped one-shot executor connections the manager's writes ride. */
 export class BrokerTransport {
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: BrokerTransportDeps, private readonly parts: Pick<ManagerParts, "credentialRenewal">, private readonly state: ManagerStartState) {}
+
+  private restoring: Promise<void> = Promise.resolve();
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
@@ -257,6 +259,31 @@ export class BrokerTransport {
     if (!this.auth) throw new Error("withProvisioner: no space auth (an open mesh has no scoped creds)");
     // Onboarding runs several provisioning ops, so it keeps the provisioner profile's five-minute window.
     return withScopedEndpoint({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth: this.auth }, "provisioner", "provisioner", fn, 5 * 60);
+  }
+
+  /** What a broker keeps only in memory is gone after its restart: presence and the channel membership view. Where credentials
+   *  are in use, only a provisioner may create those stores, so this Manager does what `cotal up` does. In an open mesh every
+   *  endpoint creates presence itself. A try that fails is repeated after each of `waits`, and the last failure is logged. */
+  restoreMemoryBuckets(waits: readonly number[] = []): Promise<void> {
+    const auth = this.auth;
+    if (!auth) return Promise.resolve();
+    // One after another: a broker that restarts again during a pass needs a pass of its own.
+    return this.restoring = this.restoring.then(async () => {
+      for (const wait of [...waits, undefined]) {
+        if (this.leaseStopping) return;
+        try {
+          const creds = await mintCreds(auth, newIdentity(), "provisioner", { expiresInSeconds: 60 });
+          for (const done of await reconcileSpaceMemoryBuckets({ servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, creds }))
+            console.error(done.recreated
+              ? `manager: created ${done.stream} again; the broker keeps it in memory and lost it in a restart`
+              : `manager: set the TTL of ${done.stream} to ${done.toMs}ms`);
+          return;
+        } catch (e) {
+          if (wait === undefined) console.error(`! the presence and membership stores of this space could not be checked: ${rejectionText(e)}`);
+          else await new Promise<void>((resolve) => { setTimeout(resolve, wait).unref(); });
+        }
+      }
+    });
   }
 
   /** A connection holding this instance's transfer reader grants (docs/design/resume-transfer.md

@@ -55,7 +55,7 @@ import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
 import { unusableTempFolder } from "./update-services.js";
 import { readRestRecord, reopensAfterSleep, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestHost, type WakeDeps } from "./update-rest.js";
-import { finishLaterLines, listedAgents, managerStack, moveRight, noMoveLines, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
+import { finishLaterLines, keepsVersionLine, listedAgents, managerStack, moveRight, noMoveLines, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
 import {
   cutoverRefusal,
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
@@ -75,7 +75,7 @@ const LONGEST_REQUEST_MS = 120_000;
 const RESUME_MS = 600_000;
 
 /** A sign-in for this one Manager. */
-const signIn = (manager: OwnUpdateManager): Promise<ControlTarget> =>
+export const signIn = (manager: OwnUpdateManager): Promise<ControlTarget> =>
   resolveControlTarget({ space: manager.space, server: manager.server }, "control-caller-admin", manager.instanceId, { onRefusal: "throw", readOnly: true });
 
 type AskManager = (command: Parameters<typeof askManager>[3], args: Parameters<typeof askManager>[4], timeoutMs: number) => Promise<ManagerReply>;
@@ -95,13 +95,13 @@ function askerFor(manager: OwnUpdateManager, first: ControlTarget, pin: Paramete
 }
 
 /** Ask this Manager about many agents, over one connection. */
-const askerOver = (manager: OwnUpdateManager, first: ControlTarget): ManagerAsker =>
+export const askerOver = (manager: OwnUpdateManager, first: ControlTarget): ManagerAsker =>
   managerAsker(cliControl, { instanceId: manager.instanceId }, () => signIn(manager), first);
 
 const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
 /** The wait for busy agents. A person at a terminal can end it with Ctrl-C. */
-function waitForAgents(): { watched: boolean; pause: (ms: number) => Promise<boolean>; close: () => void } {
+export function waitForAgents(): { watched: boolean; pause: (ms: number) => Promise<boolean>; close: () => void } {
   const watched = process.stdin.isTTY === true && process.stdout.isTTY === true;
   let ended = false, wakeUp = (): void => {};
   const end = (): void => { ended = true; wakeUp(); };
@@ -132,13 +132,14 @@ async function restForMove(cut: LocalLegacyCutoverOptions, staying: StayingManag
   } finally { wait.close(); end(); }
 }
 
-/** Wake what an update put to sleep on this Manager, which has its new version now. True when every agent is awake. */
-async function wakeOnNewVersion(manager: OwnUpdateManager, targetVersion: string, out: (line: string) => void, sleepStart?: WakeDeps["sleepStart"]): Promise<boolean> {
+/** Wake what an update or a stop put to sleep on this Manager, which serves the stack now. True when every agent is awake. */
+async function wakeOnNewVersion(manager: OwnUpdateManager, targetVersion: string, out: (line: string) => void, more: Pick<WakeDeps, "sleepStart" | "stopped"> = {}): Promise<boolean> {
   const host: RestHost = { space: manager.space, root: manager.root, targetVersion };
-  if (!readRestRecord(host)) return true;
+  const record = readRestRecord(host);
+  if (!record) return true;
   const { ask, end } = askerOver(manager, await signIn(manager));
-  const woken = await wakeRested(host, { ask, pause, ...(sleepStart ? { sleepStart } : {}) }).finally(end);
-  for (const line of wokenLines(manager.space, woken)) out(line);
+  const woken = await wakeRested(host, { ask, pause, ...more }).finally(end);
+  for (const line of wokenLines(manager.space, woken, record.by)) out(line);
   return woken.asleep.length === 0;
 }
 
@@ -147,16 +148,20 @@ const shownSleepStart = (manager: OwnUpdateManager): WakeDeps["sleepStart"] => a
   (await rosterOf({ space: manager.space, server: manager.server })).find((seen) => seen.lifecycleUid === lifecycleUid && seen.status === "asleep")?.sleep?.at;
 
 /** `cotal up` goes on from an update that ended while agents were asleep: it wakes them once the Manager has the installed
- *  version. The stack is up by then, so what goes wrong here is said and does not change the result of `up`. */
-export async function wakeAfterUp(root: string, version: string, out: (line: string) => void): Promise<void> {
+ *  version. Agents that `cotal down --keep-agents` put to sleep wake on whatever version serves the stack. The stack is up by then, so what goes wrong here is said and does not change the result of `up`.
+ *  Once `stopped` says that the stack is to stop, no further agent wakes and the rest stay in the record. */
+export async function wakeAfterUp(root: string, version: string, out: (line: string) => void, stopped: () => boolean = () => false): Promise<void> {
   for (const { space } of recordedLocalProcessPaths(REST_RECORD, root)) {
     if (space === undefined) continue;
+    let by: "stop" | undefined;
     try {
+      const record = readRestRecord({ root, space });
+      by = record?.by;
       const manager = (await selectUpdateManagers({ space })).managers.find((own) => canonicalRoot(own.root) === canonicalRoot(root));
-      if (manager && await managerToMove(manager, version) === "current") await wakeOnNewVersion(manager, version, out, shownSleepStart(manager));
-      else for (const line of restingLines(readRestRecord({ root, space }), root)) out(line);
+      if (manager && (by === "stop" || await managerToMove(manager, version) === "current")) await wakeOnNewVersion(manager, version, out, { sleepStart: shownSleepStart(manager), stopped });
+      else for (const line of restingLines(record, root)) out(line);
     } catch (error) {
-      out(`The space ${space} is up. The agents an update had put to sleep there could not be woken: ${oneLine(error instanceof Error ? error.message : String(error))}. Run \`cotal update\` to wake them.`);
+      out(`The space ${space} is up. The agents ${by ? "the stop" : "an update"} had put to sleep there could not be woken: ${oneLine(error instanceof Error ? error.message : String(error))}. Run \`${by ? "cotal up" : "cotal update"}\` to wake them.`);
     }
   }
 }
@@ -198,9 +203,9 @@ async function managerToMove(
 }
 
 /** Why a person needs no restart command for this Manager before the update goes on. `answered-later`:
- *  {@link cutoverLocalLegacyManagers} is going to move it or say why it stays. `current`: it has the
- *  version already. Undefined when neither is known. */
-export async function noRestartNeededYet(manager: OwnUpdateManager, target: Record<string, unknown>, targetVersion: string): Promise<"answered-later" | "current" | undefined> {
+ *  {@link cutoverLocalLegacyManagers} is going to move it or say why it stays, which no update does on
+ *  Windows. `current`: it has the version already. Undefined when neither is known. */
+export async function noRestartNeededYet(manager: OwnUpdateManager, target: Record<string, unknown>, targetVersion: string, platform: NodeJS.Platform = process.platform): Promise<"answered-later" | "current" | undefined> {
   try {
     if (!await hasEligibleLocalLegacyCutover(target)) return undefined;
     const own = (await selectUpdateManagers(target)).managers;
@@ -208,9 +213,20 @@ export async function noRestartNeededYet(manager: OwnUpdateManager, target: Reco
     const found = await managerToMove(manager, targetVersion);
     if (!found || found === "silent") return undefined;
     if (found === "current") return found;
+    if (platform === "win32") return undefined;
     announced.add(manager.instanceId);
     return "answered-later";
   } catch { return undefined; }
+}
+
+/** What a person reads about the Managers of this computer that a self-update on Windows leaves on their version. */
+export async function olderManagerLines(target: Record<string, unknown>, targetVersion: string): Promise<string[]> {
+  const lines: string[] = [];
+  for (const manager of (await selectUpdateManagers(target)).managers) {
+    const found = await managerToMove(manager, targetVersion).catch(() => undefined);
+    if (typeof found === "object") lines.push(keepsVersionLine(manager));
+  }
+  return lines;
 }
 
 function isOwnedLoopbackBroker(root: string, space: string, servers: string): boolean {
@@ -635,7 +651,7 @@ export async function cutoverLocalLegacyManagers(
       stayed = true;
       continue;
     }
-    if (found === "current" && !await wakeOnNewVersion(manager, targetVersion, out, shownSleepStart(manager))) stayed = true;
+    if (found === "current" && !await wakeOnNewVersion(manager, targetVersion, out, { sleepStart: shownSleepStart(manager) })) stayed = true;
     if (!found || typeof found === "string") continue;
     const { controlTarget, oldVersion, sourceEpoch } = found;
     const temp = unusableTempFolder();

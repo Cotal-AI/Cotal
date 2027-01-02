@@ -359,7 +359,7 @@ async function exerciseRestoreWait(opts: {
     writeFileSync(gate, "ready");
     if (!bound) {
       const result = await launching;
-      check("Restore lets the waiting launch settle with the existing refusal", !result.ok && /an update is in progress, retry in a minute|lifecycle\/control work is fenced/.test(result.error ?? ""), result);
+      check("Restore lets the waiting launch settle with the existing refusal", !result.ok && /an update is in progress, retry in a minute|takes no new requests/.test(result.error ?? ""), result);
       check("Restore reconciles without operator repair after the launch settles", await finished === 1 && !readUpdateRecovery() && output().includes("was restored and reconciled") && !output().includes("Automatic updates are paused."), output());
       return;
     }
@@ -6693,8 +6693,8 @@ process.exit(result.status ?? 93);
               const inventory = daemon.agents?.find((row: any) => row.space === ON);
               const evidence = daemon.update?.restartEvidence;
               console.log("MANUAL_ADMISSION empty install direct spawn", JSON.stringify({ started, during, inventory, evidence }));
-              check("Manual empty install fences real spawn before connector loading", !started.ok && started.answered === true && started.outcome === "not-executed" && /fenced/.test(started.error ?? ""), started);
-              assert.ok(!during.ok && during.answered === true && during.outcome === "not-executed" && /fenced/.test(during.error ?? ""), "ordinary status must report its real maintenance refusal");
+              check("Manual empty install fences real spawn before connector loading", !started.ok && started.answered === true && started.outcome === "not-executed" && /fenced|takes no new requests/.test(started.error ?? ""), started);
+              assert.ok(!during.ok && during.answered === true && during.outcome === "not-executed" && /fenced|takes no new requests/.test(during.error ?? ""), "ordinary status must report its real maintenance refusal");
               assert.ok(evidence?.prepared === true && evidence.managers.some((row: any) => row.space === ON && row.fenced === true && row.seats === 0) && inventory?.state === "read" && inventory.agents.length === 0, "prepared install must retain empty fenced evidence and independent IPC inventory");
               if (restoreObstructed) mkdirSync(join(journal.snapshot, "failed-extensions"));
             } else {

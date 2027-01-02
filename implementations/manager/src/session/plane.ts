@@ -128,7 +128,8 @@ export function kvManagerSessionLedger(source: KV | (() => KV), instanceId: stri
  *  ({@link ManagerSessionPlaneDeps.maxSessions}) because the right number is deployment-shaped: the
  *  browser console opens a session PER PANE, so a dashboard over a large mesh legitimately holds
  *  many at once, and a ceiling low enough to feel like a bound would break it. Operators set it with
-   *  `--max-sessions` (`cotal supervise` / `cotal up`); this constant is the default when they do not. */
+   *  `--max-sessions` (`cotal supervise` / `cotal up`, or `cotal manager set` on a running one); this constant is the
+   *  default when they do not. */
 export const MAX_LIVE_SESSIONS_DEFAULT = 64;
 
 export interface ManagerSessionPlaneDeps {
@@ -149,6 +150,7 @@ export interface ManagerSessionPlaneDeps {
   window?: number;
   /**
    * Global ceiling on concurrently live sessions; defaults to {@link MAX_LIVE_SESSIONS_DEFAULT}.
+   * It is read at each use, so a change applies to the next session. Lowering it ends none.
    *
    * Redemption is caller-triggered and each session now mints a credential and opens a connection,
    * so without a ceiling an authorized caller could drive both without bound. This is deliberately
@@ -212,7 +214,6 @@ export class ManagerSessionPlane {
    *  {@link endForTarget} on the free-slot path. */
   readonly #expectedEnd = new Map<string, AttachEndReason>();
   readonly #ledger: SessionLedger;
-  readonly #maxSessions: number;
   #watching = false;
   /** Each session the broker last reported without a viewer, and what its connection had received when that
    *  question went out. Replaced whenever a slot comes free: then every session counts from the start. */
@@ -223,7 +224,6 @@ export class ManagerSessionPlane {
   constructor(deps: ManagerSessionPlaneDeps) {
     this.#deps = deps;
     this.#ledger = kvManagerSessionLedger(() => deps.ledgerKv, deps.serving.instanceId);
-    this.#maxSessions = deps.maxSessions ?? MAX_LIVE_SESSIONS_DEFAULT;
     if (!Number.isSafeInteger(this.#maxSessions) || this.#maxSessions < 1)
       throw new Error(`maxSessions must be a positive integer; got ${JSON.stringify(deps.maxSessions)}`);
   }
@@ -452,9 +452,13 @@ export class ManagerSessionPlane {
     return this.#live.size + this.#direct.size;
   }
 
-  /** The configured global ceiling (surfaced so an operator-facing status can report it). */
+  /** The global ceiling in force (surfaced so an operator-facing status can report it). */
   get maxSessions(): number {
     return this.#maxSessions;
+  }
+
+  get #maxSessions(): number {
+    return this.#deps.maxSessions ?? MAX_LIVE_SESSIONS_DEFAULT;
   }
 
   /**
@@ -479,11 +483,14 @@ export class ManagerSessionPlane {
    * read source to learn which knob to raise.
    */
   claimSlot(): { release(): void } {
-    if (this.liveSessions + this.#reserved >= this.#maxSessions)
+    if (this.liveSessions + this.#reserved >= this.#maxSessions) {
+      // A lowered ceiling can fill the plane without a new session, so the look for lost viewers starts here too.
+      if (!this.#watching) void this.#endLostViewers();
       throw new EpEnvelopeError(
         "resource-exhausted",
-        `the manager is already serving its maximum of ${this.#maxSessions} concurrent sessions (raise --max-sessions, or try again in a minute: a session that has lost its viewer may have ended by then); no session was established and no credential was minted (SPEC 13.6)`,
+        `the manager is already serving its maximum of ${this.#maxSessions} concurrent sessions (raise it with \`cotal manager set --max-sessions <n>\`, or try again in a minute: a session that has lost its viewer may have ended by then); no session was established and no credential was minted (SPEC 13.6)`,
       );
+    }
     this.#reserved++;
     let released = false;
     return { release: () => { if (!released) { released = true; this.#reserved--; } } };

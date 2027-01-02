@@ -19,6 +19,7 @@ import {
   authDir,
   isCommandFailure,
   readMaintenanceJournal,
+  recordedLocalProcessPaths,
   recordsElsewhereError,
   restoreRolledBackRuns,
   brokerAddressForDisplay,
@@ -69,7 +70,7 @@ import { cliVersion, cliProvenance, readExtensionVersions } from "../lib/version
 import { agentSkillsSkew } from "../lib/agent-skills.js";
 import { cliPackageRoot } from "../seed/paths.js";
 import { automaticUpdateNotes } from "./update-fallback-notice.js";
-import { readRestRecord, restingLines } from "./update-rest.js";
+import { readRestRecord, REST_RECORD, restingLines } from "./update-rest.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
 import { clientStatusRows, connectorHarnesses, connectorStatusRows, machineStatus, recordedWebUrl, webInstalled, type HarnessStatus } from "../lib/status.js";
@@ -295,6 +296,8 @@ export async function status(args: ParsedArgs): Promise<void> {
   const recoveringOtherSpace = sourceMissing && maintenance !== null && (target.space !== maintenance.space || target.root !== undefined && !sameDir(target.root, maintenance.root));
   if (!recovery || recoveringOtherSpace) hints.push(...selectedHints);
   if (selected.ok) readRestingAgents(selected.target, gaps, hints);
+  for (const { space } of blocked ? [] : recordedLocalProcessPaths(REST_RECORD, root))
+    if (space !== undefined && !(selected.ok && selected.target.space === space && sameDir(selected.target.root, root))) readRestingAgents({ root, space }, gaps, hints, true);
   if (sourceMissing && maintenance?.space) withdrawOperationNote("FOLDER_SPACE_NOT_RUNNING", maintenance.space);
   if (!blocked) readStackStoreWarnings(root, gaps, hints);
   if (selected.ok && selected.target.origin === "up" && !sameDir(root, selected.target.root))
@@ -383,10 +386,12 @@ function unreadFolder(root: string, code: string): StatusResult["folder"] {
   return { root, auth: { state: "unreadable", spaces: [], userAuth: false, error }, personas: { root: personaDir(root), default: "unreadable", demo: null, error }, launches: null, processes: null, processSpace: null, storedState: false, controllerStack: false, stackJournal: "unreadable", noManager: false, stackBlock: null };
 }
 
-/** Name the agents an update left asleep and what it waits for. */
-function readRestingAgents(target: { root: string; space: string }, gaps: Gaps, hints: string[]): void {
+/** Name the agents an update or a stop left asleep and what an update waits for. `unselected`: this folder's stack is
+ *  stopped or not the selected one. Only those of a stop are named then, since an update goes on with a running agent host. */
+function readRestingAgents(target: { root: string; space: string }, gaps: Gaps, hints: string[], unselected = false): void {
   try {
-    hints.push(...restingLines(readRestRecord(target), target.root).map((line) => line.trim()));
+    const record = readRestRecord(target);
+    if (!unselected || record?.by === "stop") hints.push(...restingLines(record, target.root).map((line) => line.trim()));
   } catch (error) {
     gaps.add("UPDATE_RECORD_UNREADABLE", (error as Error).message, target);
   }
@@ -969,7 +974,7 @@ async function managerProcess(target: MeshTarget | undefined, state: PidfileStat
   }
   const running = (extra?: string): ProcessRow => ({ name: "manager", state: "running", pid: state.pid ?? null, detail: [...details, ...(extra ? [extra] : [])].join(" · ") });
   if (!target) return running("service unchecked");
-  const localId = target.mode === "user" ? localManagerInstanceId(target.root, space) : undefined;
+  const localId = localManagerInstanceId(target.root, space);
   // A live pid whose instance is not on this root must not take an unpinned answer.
   if (target.mode === "user" && localId === undefined) return running("service unchecked");
   const { endpoint } = await managerEndpoint(target, localId);
@@ -980,9 +985,9 @@ async function managerProcess(target: MeshTarget | undefined, state: PidfileStat
 
 /** One probe of the space's manager service endpoint. Only a definitive no-answer is
  *  `not-answering`; a refused probe or an `unavailable` user-mode credential is `unchecked`, so a
- *  failed probe never reads as a dead rail. The operator's credential calls the class rail, so with
- *  `instanceId` an answer from another manager instance is `unchecked` too. Omitting
- *  `instanceId` leaves the answer unpinned, for a probe that is not attributing a local process. */
+ *  failed probe never reads as a dead rail. With `instanceId` the probe goes to that manager's own
+ *  address, so a no-answer is that manager's. Without it any manager of the space may be asked, for
+ *  a probe that is not attributing a local process. */
 async function managerEndpoint(target: MeshTarget, instanceId?: string): Promise<ManagerObservation> {
   try {
     let status: ManagerServiceStatus;
@@ -991,7 +996,7 @@ async function managerEndpoint(target: MeshTarget, instanceId?: string): Promise
       if (credential.kind !== "user") return { endpoint: "unchecked" };
       status = await userManagerStatus(target, instanceId);
     } else {
-      status = await managerServiceHealth(target, await staticServiceAuth(target.auth));
+      status = await managerServiceHealth(target, await staticServiceAuth(target.auth, instanceId), instanceId);
     }
     if (instanceId !== undefined && status.instanceId !== instanceId) return { endpoint: "unchecked" };
     return { endpoint: "answered", ...(typeof status.instanceId === "string" && status.instanceId ? { instanceId: status.instanceId } : {}) };
@@ -1002,14 +1007,15 @@ async function managerEndpoint(target: MeshTarget, instanceId?: string): Promise
 
 /** A controller stack's manager is an owned service, and its instance record reads `running` while
  *  the process lives, a hung one included. So a running stack manager gets the probe the legacy
- *  manager row gets. In user mode only an answer from the instance this root persisted counts. */
+ *  manager row gets, at its own address: the Next of a silent one ends its process. In user mode only
+ *  the instance this root persisted is asked. */
 async function readStackManager(target: MeshTarget, services: OwnedServiceStatus): Promise<StatusResult["stackManager"]> {
   const row = services.instances?.find((item) => item.definition === STACK_DEFINITION.manager && item.observedProcess === "running");
   if (!row?.pid) return undefined;
   const unchecked = { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" } as const;
   if (!usesRecordedBroker(target)) return unchecked;
   const pin = target.mode === "user" ? localManagerInstanceId(target.root, target.space) : row.nativeEndpoint?.instanceId;
-  if (target.mode === "user" && pin === undefined) return unchecked;
+  if (pin === undefined) return unchecked;
   const suspended = processStopped(row.pid);
   const { endpoint } = await managerEndpoint(target, pin);
   return { instanceId: row.instanceId, pid: row.pid, endpoint, ...(suspended && endpoint === "not-answering" && processStopped(row.pid) ? { suspended: true } : {}) };

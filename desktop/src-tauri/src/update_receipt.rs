@@ -232,6 +232,8 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
     receipt.phase = "failed".into();
     // Setup that went back to the version before (26) finished what an earlier one had left partway.
     if !stopped_partway(&receipt) || matches!(code, 25 | 26) { receipt.reason = Some(reason.clone()); }
+    // It is still partway, and this try says what was in its way, such as a program to close.
+    else if matches!(code, 21 | 24) { receipt.reason = Some(format!("Setup code 25: {message}")); }
     (receipt, Some(reason))
 }
 
@@ -591,10 +593,18 @@ mod tests {
         assert!(reason.as_deref().is_some_and(|reason| reason.starts_with("Setup code 25: ")));
         let mut retry = stopped;
         retry.phase = "installing".into();
-        let refused = serde_json::json!({"schema":1,"outcome":"refused","code":21,"message":"Another program still uses the interrupted installation.","toVersion":"0.164.9"});
-        let (mut retry, reason) = reconcile_setup(retry, "0.164.8", Ok(Some(&refused)));
-        assert!(stopped_partway(&retry));
-        assert!(reason.unwrap().starts_with("Setup code 21:"));
+        // No answer from the next try leaves what is known. A refused one says which program was in its way.
+        let (silent, _) = reconcile_setup(retry.clone(), "0.164.8", Ok(None));
+        assert_eq!(silent.reason, retry.reason);
+        for code in [24, 21] {
+            let message = format!("Close programs using this installation before retrying: node.exe (57{code}).");
+            let refused = serde_json::json!({"schema":1,"outcome":"refused","code":code,"message":message,"toVersion":"0.164.9"});
+            let (after, reason) = reconcile_setup(retry.clone(), "0.164.8", Ok(Some(&refused)));
+            assert!(stopped_partway(&after));
+            assert_eq!(after.reason.as_deref(), Some(format!("Setup code 25: {message}").as_str()));
+            assert_eq!(reason.as_deref(), Some(format!("Setup code {code}: {message}").as_str()));
+            retry = Receipt { phase: "installing".into(), ..after };
+        }
         // The version before is back, after the next try or after a restart of the computer: its files are whole again and its service runs.
         let back = serde_json::json!({"schema":1,"outcome":"went-back","code":26,"message":"The update to Cotal 0.164.9 did not work, so Cotal 0.164.8 is installed again and its background service is running. What happened: Its background service ended twice right after its start.","fromVersion":"0.164.8","toVersion":"0.164.9"});
         for phase in ["installing", "failed"] {

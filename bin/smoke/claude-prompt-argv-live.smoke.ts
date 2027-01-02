@@ -38,11 +38,13 @@ mkdirSync(home, { recursive: true });
 mkdirSync(shim, { recursive: true });
 // The `claude` the connector finds on PATH. Only the inventory cases need a live seat. A managed
 // spawn that names a variant reads claude's model catalog first, so the shim answers that read with
-// one model and records no launch for it.
+// one model and records no launch for it. A managed spawn also asks for claude's version first; that
+// question is no launch either.
 writeFileSync(
   join(shim, "claude"),
   `#!${process.execPath}
 const argv = process.argv.slice(2);
+if (argv.length === 1 && argv[0] === "--version") return;
 if (argv.includes("--input-format")) {
   const answers = {
     initialize: { account: { tokenSource: "claude.ai" }, models: [{ value: "opus", displayName: "Opus", supportedEffortLevels: ["low", "medium", "high"] }] },

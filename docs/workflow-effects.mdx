@@ -126,7 +126,9 @@ connection's own identity even when the harness strips the shell's mesh environm
 sends a matching pending ask answer to the manager instance that delivered the relay. When the
 manager accepts that answer, it retires the matching attempt's relay. A refused record is followed
 by the next attempt, and a conforming record lets the seat receive its next turn without waiting for
-the ask deadline. Checkpoint relays keep their existing yield and deadline behavior. When the
+the ask deadline. An agent whose process ends while it works on an `ask` does not get the question again
+when it is woken, and the `ask` stays open until its deadline. Give an `ask` a short deadline and ask again:
+the next one fails at once with L4030 while the agent is asleep. Checkpoint relays keep their existing yield and deadline behavior. When the
 seat's local turn list does not hold that pause, it refreshes its pending turns once from its
 launching manager before falling back to the unpinned route. If that
 instance cannot accept the answer, the seat's answer is refused and is not sent to another manager.
@@ -250,7 +252,11 @@ the manager restarted just then. That turn is L4003 too. The seat has five minut
 to retry, and then the manager records the turn as `uncertain`, because the work may have been done.
 A seat that dies mid-turn is read off its own presence row by the run itself, with the
 same 30-second confirmation for a lapsed row, and is the catchable L4002, and a death the manager
-marked on the deadline terminal reads the same way. Two
+marked on the deadline terminal reads the same way. An agent that the manager keeps asleep after its
+process ended unexpectedly, or after `cotal sleep --now`, still has a presence row. For such a sleeper the run
+asks the manager that accepted the turn, and the turn is L4002 as soon as that manager reports the end
+and no answer is being saved. After ordinary sleep, or when that manager does not confirm the end, the
+turn keeps its deadline. An agent that is awake again before the run has asked is one such case. Two
 turns on one seat, from two branches or from two runs, reach it one at a time: the language
 dispatches the second when the first settles, and the manager shows a seat the oldest unsettled
 turn alone. A turn's goal id belongs to the caller that submitted it, so two callers may each submit
@@ -290,6 +296,12 @@ not reached the broker again, is asked again too. The step fails on such an erro
 go on 30 seconds after the broker is back. Deadlines go on in the meantime. A pause, a question, a
 wait or a turn whose deadline passed ends by its deadline, and a turn whose agent has used up its
 `wallClock` permit is not submitted any more.
+
+A manager that has just restarted takes its running agents back one after the other. A turn or a question
+for an agent that it has not taken back yet waits and is submitted again. A turn waits there for at most
+the length of its deadline and then fails with the catchable L4003. A run that ends in that time asks for
+about two minutes to have its agents ended. An agent that the sign-in service no longer accepts is not
+waited for.
 
 For every effect kind, the host reads the run's journal before it hands the effect to its handler,
 and reads it again after the handler records a binding, to check that the binding landed. A

@@ -38,6 +38,7 @@ import {
   ConfirmationRequired, findMesh, folderSpace, folderSpaceHeld, getCurrent, targetErrorCode, targetErrorSpace, workspaceErrorParts, type MeshEntry, type MeshTargetError, type SeatCap,
   deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
   managerMaxAgentsFlag, parseManagerMaxAgentsFlag, inspectManagerMaxAgents, recordManagerMaxAgents,
+  readManagerMaxSessions, recordManagerMaxSessions, startedMaxSessions,
   brokerRevocationForDaemonEndpoint, DAEMON_ENDPOINT_BOOTSTRAPS, keepRunningVersion,
 } from "@cotal-ai/workspace";
 import { Manager, type ManagerStopOptions } from "./manager.js";
@@ -92,6 +93,29 @@ function resumeCommitToken(v: Values, allowArgv: boolean): string | undefined {
   return readResumeCommitFile(v["resume-commit-file"], v["resume-commit-sha256"]);
 }
 
+/** Mark this process as a build that leaves delivery to its own daemon, and return the removal. Only
+ *  the marker of this same process is removed: a successor may have written its own meanwhile. */
+function markDeliveryAware(ctx: { root: string; space: string }): () => void {
+  const path = canonicalLocalProcessPath(MANAGER_DELIVERY_AWARE_MARKER, ctx);
+  const mine = String(process.pid);
+  // A symlink at the marker is refused.
+  writePrivateRecord(path, mine);
+  return () => {
+    try { if (readFileSync(path, "utf8").trim() === mine) rmSync(path, { force: true }); }
+    catch { /* already gone, or unreadable: leaving a record we cannot prove is ours is the safe error */ }
+  };
+}
+
+/** Take the starting slot of a managed child, with the marker beside it. A start can wait minutes for
+ *  the delivery daemon, and `cotal up` starts that daemon only beside a marked manager. */
+export function claimStartingManager(ctx: { root: string; space: string }): () => void {
+  const release = claimServicePid(ctx, MANAGER_PIDFILE);
+  let unmark: () => void;
+  try { unmark = markDeliveryAware(ctx); }
+  catch (error) { release(); throw error; }
+  return () => { unmark(); release(); };
+}
+
 /**
  * RECORD THIS PROCESS as the running manager, and un-record it on a clean exit.
  *
@@ -124,23 +148,17 @@ export function recordManagerPid(root: string, space: string): () => void {
   reclaimDeadPreUpgradeRecord(MANAGER_PIDFILE, ctx);
   reclaimDeadPreUpgradeRecord(MANAGER_DELIVERY_AWARE_MARKER, ctx);
   const pidPath = canonicalLocalProcessPath(MANAGER_PIDFILE, ctx);
-  const markerPath = canonicalLocalProcessPath(MANAGER_DELIVERY_AWARE_MARKER, ctx);
   const mine = String(process.pid);
   // #969/#1238: publish the pair by rename so a later teardown never sees a torn pairing.
   // Both records are created 0o600 under fresh names and renamed into place (writePidPair).
   writePidPair(pidPath, process.pid);
   // Written together and removed together: the marker proves the LIVE pid is a non-hosting build,
-  // and it is only meaningful while it names that same pid. A symlink at the marker is refused.
-  writePrivateRecord(markerPath, mine);
+  // and it is only meaningful while it names that same pid.
+  const unmark = markDeliveryAware(ctx);
   return () => {
-    for (const p of [markerPath, pidPath]) {
-      try {
-        if (p === pidPath) removePidPair(pidPath, mine);
-        else if (readFileSync(p, "utf8").trim() === mine) rmSync(p, { force: true });
-      } catch {
-        /* already gone, or unreadable: leaving a record we cannot prove is ours is the safe error */
-      }
-    }
+    unmark();
+    try { removePidPair(pidPath, mine); }
+    catch { /* already gone, or unreadable: leaving a record we cannot prove is ours is the safe error */ }
   };
 }
 
@@ -394,7 +412,7 @@ function serveParentGeneration(mgr: Manager, control: MachineManagerControl, sto
       return;
     }
     if (frame.kind === "machine-agents" && typeof frame.attemptId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(frame.attemptId)) {
-      try { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: mgr.hostedAgents() }); }
+      try { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: mgr.hostedAgents(), ...mgr.hostedEndings() }); }
       catch { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: false }); }
       return;
     }
@@ -446,6 +464,23 @@ function recordManagerStartSettings(context: { root: string; space: string }, fl
   }
 }
 
+/** The session ceiling this start named, and the one this root's Manager serves for it. */
+function managerStartSessions(context: { root: string; space: string }, raw: string | undefined): { maxSessions?: number; savedMaxSessions?: number } {
+  const maxSessions = parsePositiveIntegerFlag("--max-sessions", raw);
+  try { return { maxSessions, savedMaxSessions: startedMaxSessions(context, maxSessions) }; }
+  catch (e) {
+    console.error(c.yellow(`! the saved session limit does not apply: ${rejectionText(e)}`));
+    return { maxSessions };
+  }
+}
+
+/** Keep the ceiling this start named, for a later start that names none. */
+function recordStartSessions(context: { root: string; space: string }, start: number | undefined): void {
+  if (start === undefined) return;
+  try { if (readManagerMaxSessions(context)?.start !== start) recordManagerMaxSessions(context, { maxSessions: start, start }); }
+  catch (e) { console.error(c.yellow(`! the session limit was not recorded, so a start that names none does not keep it: ${rejectionText(e)}`)); }
+}
+
 function managerStartLimit(context: { root: string; space: string }, raw: string | undefined) {
   const record = inspectManagerMaxAgents(context);
   const requested = parseManagerMaxAgentsFlag(raw);
@@ -492,7 +527,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // The machine daemon's child has no native service receipt, but must take the same local
   // custody before it can register over a live instance. Retain it through serving and teardown.
   const releaseStartingCustody = service || (control && target.remoteUser)
-    ? claimServicePid(managerContext, MANAGER_PIDFILE) : undefined;
+    ? claimStartingManager(managerContext) : undefined;
   let remoteAuthority: NonNullable<ConstructorParameters<typeof Manager>[0]["remoteAuthority"]> | undefined;
   if (target.remoteUser) {
     try {
@@ -840,9 +875,9 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // machine-local console. `cotal up` passes the address it bound the broker to when the operator
   // asked for an exposed console; the terminal itself rides the mesh either way.
   const attachHost = v["console-host"];
-  let maxSessions: number | undefined;
+  let sessions: ReturnType<typeof managerStartSessions>;
   try {
-    maxSessions = parsePositiveIntegerFlag("--max-sessions", v["max-sessions"]);
+    sessions = managerStartSessions({ root: managerRoot, space }, v["max-sessions"]);
   } catch (e) {
     if (service) throw unconfirmedStart(e);
     console.error(c.red(`✗ ${rejectionText(e)}`));
@@ -892,7 +927,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       consolePort,
       wsPort,
       attachHost,
-      maxSessions,
+      ...sessions,
       ...(seatCap !== undefined ? { seatCap } : {}),
       maxAgents: managerLimit.maxAgents, maxAgentsWarning: managerLimit.maxAgentsWarning, maxAgentsReady: () => maxAgentsReady,
       waitingStarts,
@@ -997,6 +1032,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // A stop that arrived during start owns the exit; this process never announces itself ready.
   if (shuttingDown) return;
   saveManagerStartLimit(mgr, managerContext, managerLimit);
+  recordStartSessions(managerContext, sessions.maxSessions);
   maxAgentsReady = true;
   // The control capability precedes the settled record. A managed child already owns the
   // starting PID slot; this records the same process now that its endpoint is ready.

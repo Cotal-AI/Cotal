@@ -26,10 +26,8 @@ import { processStatFields } from "./proc-stat.js";
  *     and two reclaimers can never both remove. A dead sentinel holder is fail-loud (manual cleanup),
  *     never a recursive unsafe reclaim.
  *
- * Liveness is the owner PID being alive AND, where the OS makes it cheap (Linux `/proc`, macOS/BSD
- * `ps`), its process-start token still matching. When the token is unobtainable the lock is treated as
- * active/unknown (bounded-wait → fail loud), NEVER reclaimed on the missing token alone; only a
- * PID-dead owner is reclaimable.
+ * A live PID keeps the lock unless comparable start times prove reuse. When either start time is
+ * unavailable, the waiter has its ordinary time limit.
  */
 
 /** The fully-written owner record published inside the canonical lock file. */
@@ -112,12 +110,47 @@ export function processStartToken(pid: number): string | undefined {
   // Linux: field 22 (starttime) is index 19 after comm.
   if (process.platform === "linux") return processStatFields(pid)?.[19];
   try {
-    // macOS/BSD: the process start date is stable for the life of the PID.
+    // Keep the local spelling for callers that compare it with their own saved records.
     const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     return out || undefined;
   } catch {
     return undefined;
   }
+}
+
+type StoredOwner = LockOwner & { readonly darwinStartMs?: number };
+
+/** A service and a terminal can see the same start in different languages and time zones. */
+function darwinStartMs(pid: number): number | undefined {
+  try {
+    const start = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"], timeout: 2_000, env: { LC_ALL: "C", TZ: "UTC" },
+    }).trim();
+    const ms = Date.parse(`${start} UTC`);
+    return Number.isFinite(ms) ? ms : undefined;
+  } catch { return undefined; }
+}
+
+/** Store the Mac start alongside the local text that older readers expect. */
+export function macStartEvidence(pid: number): { darwinStartMs?: number } {
+  return process.platform === "darwin" ? { darwinStartMs: darwinStartMs(pid) } : {};
+}
+
+/** Compare a running PID's start. Only false proves reuse. An old Mac display can differ for the same process. */
+export function processStartMatches(pid: number, stored: string | undefined, utcMs?: number, observed?: string): boolean | undefined {
+  if (process.platform === "darwin" && utcMs !== undefined) {
+    if (!Number.isSafeInteger(utcMs) || utcMs <= 0) return undefined;
+    const current = darwinStartMs(pid);
+    return current === undefined ? undefined : current === utcMs;
+  }
+  if (stored === undefined) return undefined;
+  const current = observed ?? processStartToken(pid);
+  if (current === undefined || (process.platform === "darwin" && current !== stored)) return undefined;
+  return current === stored;
+}
+
+function ownerIdentity(): Omit<StoredOwner, "ts" | "nonce" | "label"> {
+  return { pid: process.pid, start: processStartToken(process.pid), ...macStartEvidence(process.pid) };
 }
 
 /** Sleep synchronously without spawning a process (safe inside a sync acquire loop). */
@@ -137,7 +170,7 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-function readOwner(path: string): { owner?: LockOwner; ino?: number } | undefined {
+function readOwner(path: string): { owner?: StoredOwner; ino?: number } | undefined {
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
@@ -157,7 +190,7 @@ function readOwner(path: string): { owner?: LockOwner; ino?: number } | undefine
     /* raced removal */
   }
   try {
-    return { owner: JSON.parse(raw) as LockOwner, ino };
+    return { owner: JSON.parse(raw) as StoredOwner, ino };
   } catch {
     return { ino }; // torn/legacy content
   }
@@ -186,10 +219,10 @@ function inspectLockSnapshot(path: string): LockInspection & { readonly ino?: nu
     return { state: "stale", ino };
   }
   if (!pidAlive(owner.pid)) return { state: "stale", ino };
-  // PID alive — but is it still the SAME process? A recorded start token that no longer matches means
-  // the PID was recycled: the original owner is gone (stale). A token we simply cannot obtain is NOT
-  // grounds to reclaim — the live PID keeps the lock active/unknown.
-  if (owner.start !== undefined) {
+  if (process.platform === "darwin") {
+    // An older record has only local text. A difference there cannot prove PID reuse.
+    if (processStartMatches(owner.pid, undefined, owner.darwinStartMs) === false) return { state: "stale", ino };
+  } else if (owner.start !== undefined) {
     const fields = process.platform === "linux" ? processStatFields(owner.pid) : undefined;
     const now = process.platform === "linux" ? fields?.[19] : processStartToken(owner.pid);
     // Linux keeps zombies addressable by kill(pid, 0). Judge state and identity from one snapshot.
@@ -225,7 +258,7 @@ function publishAtomic(path: string, content: string): boolean {
  *  holder fails loud (never a recursive unsafe reclaim). */
 function reclaimStale(path: string, inspectedIno: number | undefined): LockOwner | undefined {
   const sentinel = `${path}.reclaim`;
-  const mine = JSON.stringify({ pid: process.pid, start: processStartToken(process.pid), nonce: randomBytes(8).toString("hex"), ts: Date.now() });
+  const mine = JSON.stringify({ ...ownerIdentity(), nonce: randomBytes(8).toString("hex"), ts: Date.now() });
   if (!publishAtomic(sentinel, mine)) {
     // Lost the sentinel race. Only a STALE (dead-owner) sentinel is fail-loud — a live one is a
     // reclaim in progress and an absent one is a reclaim that just finished; both mean "let the acquire
@@ -268,9 +301,8 @@ interface Attempt {
 function newAttempt(path: string, opts: AcquireOptions): Attempt {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const nonce = randomBytes(12).toString("hex");
-  const owner: LockOwner = {
-    pid: process.pid,
-    start: processStartToken(process.pid),
+  const owner: StoredOwner = {
+    ...ownerIdentity(),
     nonce,
     ts: Date.now(),
     ...(opts.label ? { label: opts.label } : {}),

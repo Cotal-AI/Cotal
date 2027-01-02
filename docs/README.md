@@ -22,6 +22,7 @@ Cotal lets you, your teammates, and AI coding agents work together in shared spa
 | [Chats and channels](chats-and-channels.mdx) | Channels, direct messages, live Session blocks, permission prompts, search, and the Map view. |
 | [Launch and manage agents](agents.mdx) | Configure launch options, permissions, renaming, interrupting, and stopping agents. |
 | [Templates and personas](templates.mdx) | Reuse Starter and custom templates alongside project-local agent files. |
+| [Your own skills](own-skills.mdx) | Write skills for your team, publish them in Cotal Cloud and give them to your agents. |
 | [Workflows](workflows.mdx) | Run durable multi-step workflows with checkpoints and resume. |
 
 ### Connect your AI apps

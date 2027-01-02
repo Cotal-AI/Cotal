@@ -27,6 +27,8 @@
   },
   "type": "module",
   "cotalPreinstall": { "v": 1, "entry": "./dist/execution-preinstall.js" },
+  "cotalRunningRecords": 1,
+  "cotalRunningRecordsOnWindows": 1,
   "bin": {
     "cotal": "./dist/cotal.js"
   },

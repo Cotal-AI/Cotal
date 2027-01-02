@@ -758,6 +758,14 @@ export function unansweredHostFailure(command: string, space: string, e: EpEnvel
   return new CommandFailure("refused", "TARGET_UNAVAILABLE", unansweredManagerRefusal(e), { ...options, remedy: unansweredHostRead(space, values) });
 }
 
+/** A hosted verb that could not read the manager's contract. Every verb reads it before its own
+ *  request, so nothing went out, whatever the verb would have changed. */
+export function unreadContractFailure(space: string, e: EpEnvelopeError): CommandFailure {
+  return new CommandFailure("failed", "OPERATION_FAILED", `the manager's contract could not be read${e.code === "deadline-exceeded" ? ` within ${CONTRACT_READ_DEADLINE_MS / 1000} seconds` : ""}, so the request was not sent`, {
+    target: { space }, native: { code: e.code, detail: e.message }, remedy: "nothing changed, so it is safe to run the same command again",
+  });
+}
+
 function unansweredHostRead(space: string, values: RunValues): string {
   if (values.creds !== undefined || (values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server))
     return "check whether the manager answers using the same space, broker and caller as the original command";
@@ -843,6 +851,9 @@ function reportInterruptedStart(values: RunValues, space: string): () => void {
 
 const OPEN_READ_WITHOUT_MANAGER = Symbol();
 
+/** What a hosted verb allows the manager's describe and the contract reads after it, together. */
+const CONTRACT_READ_DEADLINE_MS = 10_000;
+
 /** One command to the mesh's manager over the endpoint rails: a fresh resolve (describe, store
  *  fetch, digest-verified recompile), then the invoke, re-issued after a bind split
  *  ({@link invokeRepairingSplit}). The reply's data on success; a refusal throws as
@@ -876,6 +887,7 @@ async function askHost(values: RunValues, command: string, args: Record<string, 
   const auth: ControlAuth = t.auth;
   const connectOpts = standaloneConnectOpts(auth.creds ? { creds: auth.creds, tls: auth.tls === true } : auth.bearer ? { bearer: auth.bearer, sentinelCreds: auth.sentinelCreds, tls: auth.tls === true } : { tls: auth.tls === true });
   const nc = await dialerFor(t.server)({ servers: t.server, ...connectOpts, maxReconnectAttempts: 0 });
+  let readingContract = false;
   try {
     // Only the operator's own unpinned instrument holds the registry rows `ps` scatters on; a seat's
     // credential and a user's manager view hold none.
@@ -895,11 +907,13 @@ async function askHost(values: RunValues, command: string, args: Record<string, 
     const caller = auth.bearer !== undefined && auth.managerInstanceId !== undefined
       ? await issuedUserCaller(nc, t.space, String(connectOpts.name), who.caller)
       : who.caller;
+    readingContract = true;
     const service = await resolveService(nc, t.space, BASELINE_LIFECYCLE_ENDPOINT, caller, {
-      deadlineMs: 10_000,
+      deadlineMs: CONTRACT_READ_DEADLINE_MS,
       commands: [command],
       ...(auth.managerInstanceId !== undefined ? { instanceId: auth.managerInstanceId } : {}),
     });
+    readingContract = false;
     // A start or resume is answered only once the drive has activated, which the manager waits on
     // for a bounded time; the deadline here outlives that wait, so the manager's own "still
     // launching" refusal is what a slow activation reads as, never a manager that did not answer.
@@ -940,6 +954,7 @@ async function askHost(values: RunValues, command: string, args: Record<string, 
     // No answer is not a usage error. Only this machine's records can name a manager that runs and
     // does not answer, and `cotal status` reads them.
     if (e instanceof EpEnvelopeError && unansweredRequest(e)) throw unansweredHostFailure(command, t.space, e, values);
+    if (readingContract && e instanceof EpEnvelopeError && (e.code === "deadline-exceeded" || e.code === "unavailable")) throw unreadContractFailure(t.space, e);
     if (e instanceof EpEnvelopeError) {
       console.error(`${e.code}: ${e.message}`);
       process.exit(1);

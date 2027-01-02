@@ -23,7 +23,7 @@
  * Run: pnpm smoke:seat-locality-honesty   (no broker)
  */
 import { AgentManagerUnsettled, managerChoiceFailure } from "../src/lib/manager-choice.js";
-import { locateSeatIn, seatMissRefusal, type SeatLocation, type ScatterInstanceReply, managersByInstance } from "@cotal-ai/workspace/control";
+import { handingOver, locateSeatIn, pastHandover, seatMissRefusal, type SeatLocation, type ScatterInstanceReply, managersByInstance } from "@cotal-ai/workspace/control";
 
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown): void => {
@@ -125,9 +125,33 @@ console.log("\n4. a name held on several managers is a choice among those manage
     restated?.code === "TARGET_AMBIGUOUS" && restated.outcome === "refused" && [A, B].every((id) => restated.remedy?.includes(`stop seat --json --on ${id}`)) && restated.remedy?.split(" or ").length === 2, restated);
 }
 
+console.log("\n5. a manager that hands over is told apart from every other refusal, and the wait for it ends on time");
+{
+  const handsOver = { ...refused(B), code: "unavailable", outcome: "not-executed" };
+  check("only an unavailable refusal that says the request did not run is a handover",
+    handingOver()([answered(A), handsOver]) && !handingOver()([answered(A), { ...refused(B), code: "unavailable" }]) && !handingOver()([answered(A), { ...refused(B), code: "unavailable", outcome: "unknown" }]));
+  const held = handingOver();
+  const rounds = [[answered(A), silent(B)], [answered(A), handsOver], [answered(A), silent(B)], [answered(A), answered(B)]].map((round) => held(round));
+  check("silence counts only after that refusal, and an ordinary answer ends it", rounds.join() === "false,true,true,false", rounds);
+  const two = handingOver();
+  const pair = [[{ ...handsOver, instanceId: A }, handsOver], [answered(A), handsOver], [silent(A), answered(B)]].map((round) => two(round));
+  check("a manager that has answered is not waited for again when it falls silent later", pair.join() === "true,true,false", pair);
+  const asksUntil = async (end: number) => {
+    const asked: number[] = [];
+    await pastHandover(end, async () => { asked.push(performance.now() - end); }, () => true);
+    return asked;
+  };
+  const inTime = await asksUntil(performance.now() + 2_200);
+  check("it is asked again, but not once the time is up", inTime.length > 1 && inTime.every((at) => at < 0), inTime);
+  const end = performance.now() + 600;
+  setTimeout(() => { while (performance.now() < end + 50); }, 10);
+  const late = await asksUntil(end);
+  check("a pause that ends late is not followed by another ask", late.length === 1, late);
+}
+
 // DECLARED, not implied: a suite that ends early reddens no line, and `fail === 0` with a zero exit
 // reads as a pass in every one of those ways out. The count is checked however the process leaves.
-const EXPECTED_CELLS = 25;
+const EXPECTED_CELLS = 30;
 process.on("exit", () => {
   const ran = pass + fail;
   if (ran !== EXPECTED_CELLS) {

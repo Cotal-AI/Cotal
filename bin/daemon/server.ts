@@ -30,7 +30,7 @@ import type { ObserveWrite } from "./write-observation.js";
 import { tryServiceAdmission } from "./agent-app-admission.js";
 import { createAckLedger, type AckConnection } from "./ack-ledger.js";
 import { createDaemonWorker, managerResultError } from "./worker.js";
-import { createRetainStop } from "./retain-stop.js";
+import { createRetainStop, seconds, STOP_PROBE_BOUND_MS, TIMED_OUT, within } from "./retain-stop.js";
 import { holdRetainStopDomains, retainedStopActivity } from "./retain-admission.js";
 import { DAEMON_OWNER_PROTOCOLS } from "./worker-protocol.js";
 
@@ -98,6 +98,8 @@ export interface ServeOptions {
   readonly independentManagerUnits?: boolean;
   /** Test hook: the platform `daemon-retain-stop` answers for. Defaults to this process's. */
   readonly retainPlatform?: string;
+  /** Test hook: how long the probe of `daemon-stop` may look. Defaults to STOP_PROBE_BOUND_MS. */
+  readonly stopProbeMs?: number;
   readonly holdRetainStopUpdate?: () => () => void;
   readonly runtimeNotice?: string;
   readonly serviceNodeNotice?: () => string | undefined;
@@ -399,12 +401,15 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         // The reply acknowledges the request, not completed shutdown. The uninstaller
         // independently waits for this process and endpoint to disappear.
         void (async () => {
-          const observation = req.commit ? stopPrepared : await opts.stopAllowed?.(peerLifetime);
+          const probeMs = opts.stopProbeMs ?? STOP_PROBE_BOUND_MS;
+          // A look that ends after its requester was refused prepares nothing.
+          const observation = req.commit ? stopPrepared : await within(Promise.resolve(opts.stopAllowed?.(peerLifetime)), probeMs);
           const allowed = typeof observation === "object" ? observation.state === "owned" : observation === true;
           if (!allowed) {
             const unknown = typeof observation === "object" && observation.state === "unknown";
-            await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: unknown
-              ? "the daemon native launch provenance is still unknown; it was not stopped"
+            await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: observation === TIMED_OUT
+              ? `the check of the daemon's native launch provenance did not finish in ${seconds(probeMs)}; it was not stopped`
+              : unknown ? "the daemon native launch provenance is still unknown; it was not stopped"
               : "the daemon has no verified native launch provenance; it was not stopped" } });
             return;
           }

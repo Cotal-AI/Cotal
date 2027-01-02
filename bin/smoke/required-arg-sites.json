@@ -227,6 +227,7 @@
   "implementations/manager/smoke/retained-rights.smoke.ts": 1,
   "implementations/manager/smoke/run-owned-agents.smoke.ts": 5,
   "implementations/manager/smoke/seat-input-live.smoke.ts": 2,
+  "implementations/manager/smoke/serve-stop-outage.smoke.ts": 1,
   "implementations/manager/smoke/session-cap.smoke.ts": 1,
   "implementations/manager/smoke/session-ledger-family.smoke.ts": 2,
   "implementations/manager/smoke/session-transfer.smoke.ts": 2,

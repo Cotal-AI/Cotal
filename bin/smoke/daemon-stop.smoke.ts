@@ -372,11 +372,11 @@ if (process.platform === "linux") {
   chmodSync(livePaths.dir!, 0o700);
   const birth = processBirth(process.pid);
   writeFileSync(livePaths.lock, `${JSON.stringify({ v: 1, pid: process.pid, start: birth, startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
-  let readable = true;
+  let readable = true, changingWorker = false;
   const statusNow = () => ({
     state: "ready", protocol: 1, version: "test", pid: process.pid, startedAt: "t", uptimeMs: 1,
-    managers: [{ space: "acme", state: "starting", restarts: 0 }],
-    agents: readable ? [] : [{ space: "s", state: "unread", observedAt: "t" }],
+    managers: [{ space: "acme", state: changingWorker ? "answering" : "starting", restarts: 0 }],
+    ...(changingWorker ? {} : { agents: readable ? [] : [{ space: "s", state: "unread", observedAt: "t" }] }),
   });
   const server = createServer((socket: Socket) => {
     let buffer = "";
@@ -440,6 +440,28 @@ if (process.platform === "linux") {
     pty.onExit((event) => resolve({ code: event.exitCode, text }));
   });
   check("a declined prompt names the Manager, says nothing was stopped, and exits 0", declined.code === 0 && declined.text.includes("Manager for acme") && declined.text.includes("Nothing was stopped.") && !declined.text.includes("90 seconds") && !declined.text.includes("start again with the service"), { code: declined.code, text: declined.text });
+  // A service that is changing its worker answers for its Managers and leaves the agents out, while they go on.
+  const statusText = () => new Promise<string>((resolve) => {
+    const child = spawn(process.execPath, [daemon, "daemon", "status", "--daemon-home", home, "--plain"], { cwd: root, env: liveEnv });
+    let text = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { text += chunk.toString("utf8"); });
+    child.on("close", () => resolve(text));
+  });
+  const notListed = "didn't list the running agents";
+  const listedStatus = await statusText(), beforeChanging = disables();
+  changingWorker = true;
+  const changingStatus = await statusText(), changingAsk = await app({ op: "stop" }), changingRefusal = await live("stop");
+  const changingStop = await new Promise<{ code: number; text: string }>((resolve) => {
+    let text = "", open = true;
+    const pty = ptySpawn(process.execPath, [daemon, "daemon", "stop", "--daemon-home", home], { name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: liveEnv as Record<string, string> });
+    pty.onData((data) => { text += data; if (open && text.includes("[y/N]")) { open = false; pty.write("n\n"); } });
+    pty.onExit((event) => resolve({ code: event.exitCode, text }));
+  });
+  changingWorker = false;
+  check("a status without the agent list says that the agents weren't listed", changingStatus.includes("Manager: acme") && changingStatus.replace(/\s+/g, " ").includes(notListed) && listedStatus.includes("Manager: acme") && !listedStatus.replace(/\s+/g, " ").includes(notListed), { changingStatus, listedStatus });
+  check("the app's stop question says that the agents could not be read when the service leaves them out", changingAsk?.result?.state === "needs-confirm" && changingAsk.result.unread === true, changingAsk);
+  check("without a terminal the refusal says so too", changingRefusal.status === 1 && changingRefusal.doc?.error?.message?.includes("could not read which agents are running") === true, changingRefusal);
+  check("a terminal stop asks first when the service leaves its agents out, and a no stops nothing", changingStop.code === 0 && changingStop.text.includes("could not read which agents are running") && changingStop.text.includes("Nothing was stopped.") && disables() === beforeChanging, { ...changingStop, disables: disables() - beforeChanging });
   // As in a terminal with another HOME: a service answers, and this home has neither its lock nor one of its spaces.
   const ownLock = readFileSync(livePaths.lock);
   writeFileSync(livePaths.lock, `${JSON.stringify({ v: 1, pid: process.ppid, start: processBirth(process.ppid), startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });

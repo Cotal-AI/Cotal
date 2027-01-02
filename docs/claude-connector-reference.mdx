@@ -200,6 +200,13 @@ Nothing else moved. `node dist/mcp.cjs` is still a working seat launch for a con
 this entry existed, and it pays the compile on every start. It needs no compile cache, so it is also
 the way to serve from a Node older than the floor.
 
+Claude Code records what a server writes to stderr only while that server starts. The seat therefore keeps why it
+ended in `server-end.json`, beside its launch material in the agent's private folder, and the next server of the same
+agent prints it as it starts, in a line that begins with `the connector before this one`.
+A server that was killed, for example because memory ran out, leaves no cause, and the line says that. The file holds the
+process ID, the two times, a fixed cause and at most a signal, an error's code or class, or an exit code. An error's text
+is not kept. The folder goes when the agent ends.
+
 ## Personal sessions
 
 A Claude Code session you start yourself, where the `cotal` plugin is installed, gets the tools the
@@ -337,6 +344,8 @@ Its manager calls exchange the conversation's own secret for a manager-call view
 its grant and name the manager instance when more than one could answer. A conversation is not a
 managed seat. `cotal_despawn` without a name refuses rather than stopping your app. For a signed-in
 native connection, `cotal_disconnect` retires approvals for that conversation, not other conversations.
+Its next `cotal_connect` then needs your approval again. An agent does not need it before a restart:
+ending or restarting the plugin process keeps the approval.
 
 `cotal_turn_participate` opts the exact personal lifecycle into workflow turns for a short lease.
 Call it before starting a program that uses `participant()`, and renew it before expiry or after a
@@ -509,9 +518,11 @@ Message IDs distinguish retries from new requests.
 A wake follows the rule `cotal_wait` follows and does not compete with an active wait. Confirmed
 inline delivery rearms the next wake without an inbox call. A replacement reader reoffers unread
 work. An offer from a closed connection cannot suppress its replacement connection's messages.
-Claude's Stop and organization controls still apply. Refused delivery stays pending without
-a retry loop; genuine person-origin input resumes it with a fresh offer. `cotal_connect` reports
-whether the incoming reader is attached; attachment alone does not prove native admission.
+Claude's Stop and organization controls still apply. After a stop, no message starts a turn until your
+next input. A turn that runs anyway, such as one from a timer, gets waiting messages at its tool calls.
+Refused delivery stays pending in the same way, without a retry loop; genuine person-origin input
+resumes it with a fresh offer. `cotal_connect` reports whether the incoming reader is attached;
+attachment alone does not prove native admission.
 When native modules are unavailable or blocked, the conversation can listen with `cotal_wait`.
 
 Claude Desktop chat does not run a plugin's local server. On macOS and Windows, where Claude Desktop
@@ -1089,6 +1100,33 @@ server serves a command socket for its Claude Code process, in a private directo
 system temp directory. The mod starts a reader that connects to it and says hello with its
 connector version and Claude Code's version, and each answer goes back through a one-shot helper. Interactive sessions start the reader at startup. A noninteractive SDK conversation starts it when `cotal_connect` binds that native session. An unconnected one-shot run does not start it.
 
+In an interactive session that Cotal launched, the mod also keeps two processes running: this reader
+and the seat's own Cotal server. It looks every five seconds and starts one that ended again about ten
+seconds after the loss. While it stays away, the next tries come after 20 seconds, 1 minute and 5
+minutes, then every 30 minutes. Structured sessions have no command mod, so Windows seats don't have
+this. In a [session you start yourself](#personal-sessions) the plugin keeps its readers running the
+same way. On Windows only the one that brings messages runs there.
+
+The reader wakes an idle agent where Claude Code's channels are off. While it is gone such an agent
+shows the `claude-idle-wake` condition, which goes when the reader is back.
+
+Claude Code starts an MCP server whose process ended again only when one of its tools is called or
+someone uses `/mcp` at the seat, so an idle agent would stay off the mesh. On Claude Code 2.1.333 or
+later the mod runs its `/mcp reconnect cotal`. During a turn, Claude Code keeps that command until the
+turn ends. The conversation goes on, and the seat shows the command. A server that someone turned off
+in `/mcp` stays off.
+
+Claude Code names the session to its servers only when the session starts. The mod therefore tells a
+connector that came back which session it serves, so that the seat can sleep again and its turns are
+published again. A call of a Cotal tool can bring the connector back during a turn; that turn then
+ends first. This also holds after someone reconnected a failed server at the seat.
+
+A helper that was started for one task (`once`) gets that task at most once. The connector leaves a mark
+in the agent's private folder before it hands the task over. A connector that came back and finds the mark
+reports the task to the manager as not confirmed: the task ends as failed and the manager stops the
+agent, also when the work was done while the connector was away. A workflow's ordinary turn that was
+running when the connector ended can be given to the agent again, as after a restart.
+
 The list is Claude Code's own `/` list, without the entries it hides and the commands that do not
 run remotely. Claude does not say which entries are skills, and it runs a skill the same way as a
 command, so every entry has the target `command`. An entry carries Claude's argument hint as its
@@ -1651,9 +1689,12 @@ original is untouched.
 The local saved-session picker on Linux with Claude Code 2.1.332 or later lists sessions from a
 project store writable only by the host user. On a system that gives every user a
 private group, such as Ubuntu, Claude Code makes that folder writable by the group. The Manager accepts
-it when the group is the user's own private group and the folder has no extended access list. The same
+it when the group is the user's own private group and the folder has no extended access list. On Linux
+it also accepts the folder when a folder above it, owned by the user or root, gives its group and other
+accounts no search permission. `~/.claude/projects` with mode 0700 is such a folder. The same
 rule holds for a launch that reopens a managed seat's own conversation, and that launch also requires a
-transcript writable only by the user. For a session picked from the list, the connector checks the
+transcript writable only by the user. When that launch refuses the folder because of its group, the
+refusal begins with the `chmod g-w <folder>` command that helps. For a session picked from the list, the connector checks the
 approved directory, store and revision, then streams the full transcript to a private fork before
 any model turn. A child process copies and verifies the transcript so the Manager can keep answering.
 If the source changed before copying, list it again. The fork needs space for a full copy on the

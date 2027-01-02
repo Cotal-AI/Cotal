@@ -59,7 +59,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertSmokeSandboxDown, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
@@ -1218,17 +1218,26 @@ try {
     check("…and the TLS host stops", hostDown.status === 0, hostDown.out);
   }
 
-  // ---------- F. down + fail-closed re-up ----------
-  console.log("F) down stops the auth service; re-up without --user-auth is refused");
+  // ---------- F. down + a re-up that keeps the sign-in ----------
+  console.log("F) down stops the auth service; a re-up that names no mode keeps user auth, and none starts without it");
   const down = await cotal(["down", "--yes"]);
   check("down exits 0 and stops the user-auth service", down.status === 0 && down.out.includes("user-auth service"), down.out);
   check("auth-service pid file is gone", !existsSync(join(root, ".cotal", `auth-service.${spaceKey(SPACE)}.pid`)));
   let brokerGone = false;
   for (let i = 0; i < 30 && !brokerGone; i++) { brokerGone = !(await isReachable(SERVER)); if (!brokerGone) await wait(200); }
   check("broker is gone", brokerGone);
-  const reup = await cotal(["up", "--detach", "--server", SERVER, "--space", SPACE]);
+  // Without a readable broker file of the last run, nothing says how the folder ran, so the state alone refuses the start.
+  const brokerFile = join(root, ".cotal", "auth", "server.conf"), idpFile = join(userAuthStateDir(root, SPACE), "idp.json");
+  const withInstead = async (file: string, text?: string) => {
+    renameSync(file, `${file}.kept`);
+    try {
+      if (text !== undefined) writeFileSync(file, text, { mode: 0o600 });
+      return await cotal(["up", "--detach", "--server", SERVER, "--space", SPACE]);
+    } finally { rmSync(file, { force: true }); renameSync(`${file}.kept`, file); }
+  };
+  const reup = await withInstead(brokerFile);
   check(
-    "re-up WITHOUT --user-auth is refused fail-closed, as a refusal (CONFLICT, exit 2, names --user-auth)",
+    "re-up WITHOUT --user-auth and without a broker file is refused fail-closed, as a refusal (CONFLICT, exit 2, names --user-auth)",
     reup.status === 2 && reup.out.includes("Request refused") && reup.out.includes("CONFLICT") && reup.out.includes("nothing was started") && reup.out.includes("add --user-auth"),
     reup.out,
   );
@@ -1241,6 +1250,27 @@ try {
     openReup.status === 2 && openReup.out.includes("Request refused") && openReup.out.includes("CONFLICT") && openReup.out.includes("--open would serve its streams without auth") && openReup.out.includes("replace --open with --user-auth"),
     openReup.out,
   );
+  const unreadable = await withInstead(brokerFile, "host: 127.0.0.1\nport: none\n");
+  check("…also with a broker file that names no address",
+    unreadable.status === 2 && unreadable.out.includes("CONFLICT") && unreadable.out.includes("nothing was started") && unreadable.out.includes("add --user-auth"), unreadable.out);
+  const unpinned = await withInstead(idpFile);
+  check("…and without the pinned IdP, where the refusal names the whole command and no IdP is assumed",
+    unpinned.status === 2 && unpinned.out.includes("CONFLICT") && unpinned.out.includes("nothing was started") && unpinned.out.includes("up --user-auth --idp <auth base URL>") && !existsSync(`${idpFile}.kept`), unpinned.out);
+  check("no broker runs after the refused starts", !(await isReachable(SERVER)));
+  const idpPin = readFileSync(idpFile);
+  const again = await cotal(["up"]);
+  check("a plain `up` starts the downed user-auth root again with user auth, at its recorded address and with a manager",
+    again.status === 0 && plain(again.out).includes("as it last ran") && plain(again.out).includes("with user auth") && /running in the background:.*user-auth service.*manager/.test(plain(again.out)) && await isReachable(SERVER), again.out);
+  check("…under the same pinned IdP", readFileSync(idpFile).equals(idpPin));
+  const overRunning = await cotal(["up"]);
+  check("…and a plain `up` over the running stack refreshes it", overRunning.status === 0 && await isReachable(SERVER), overRunning.out);
+  const firstDown = await cotal(["down", "--yes"]), named = await cotal(["up", "--server", SERVER]);
+  check("a start that names only the address keeps user auth too, and says so",
+    firstDown.status === 0 && named.status === 0 && plain(named.out).includes("in the mode it last ran: user auth") && readFileSync(idpFile).equals(idpPin), firstDown.out + named.out);
+  const againDown = await cotal(["down", "--yes"]);
+  const downAgain = await cotal(["down"]);
+  check("down stops it again, and both it and a down of the stopped stack name the plain `up`",
+    againDown.status === 0 && downAgain.status === 0 && [againDown, downAgain].every(({ out }) => /\n\s*(?:pnpm )?cotal up\s{2,}Start it/.test(plain(out))), againDown.out + downAgain.out);
 
   // ---------- G. a reset names the IdP trust and the actor ledger it removes ----------
   console.log("G) clean all and reset space name the IdP trust and the actor ledger they remove");

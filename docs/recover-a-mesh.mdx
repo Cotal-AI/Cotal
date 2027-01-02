@@ -33,7 +33,9 @@ If an endpoint reports `presence-write-stuck`, treat the roster as last known. A
 2. Restart the broker through its normal supervisor, keeping the recorded store. Do not delete the presence stream.
 3. Run `cotal who --all --space main` and confirm that the expected endpoints appear online again. Check their logs if writes still fail.
 
-The restart clears the in-memory file-store write latch. Current Cotal creates presence in memory when the bucket is missing, but an existing file-backed bucket keeps its storage type. `nats-server` 2.14.5 fixes the latch; Cotal warns when it finds a file-backed presence bucket on an older broker. Cotal requires `nats-server` 2.12 or later.
+If the message says that the broker has or may have no presence bucket, check whether the broker restarted without `cotal up`. Presence is kept in memory, and that restart loses it. Run `cotal up` in the space's project folder. It creates the bucket again and keeps the stored messages. If it refuses because something already answers at the broker address, stop that broker first.
+
+For a file-backed bucket, the restart clears the in-memory file-store write latch. Current Cotal creates presence in memory when the bucket is missing, but an existing file-backed bucket keeps its storage type. `nats-server` 2.14.5 fixes the latch; Cotal warns when it finds a file-backed presence bucket on an older broker. Cotal requires `nats-server` 2.12 or later.
 
 ## Check startup reconciliation [#static-reconciliation]
 

@@ -21,7 +21,7 @@ import {
 } from "@cotal-ai/core";
 import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
 import { checkEventStartup, EventStateConflictError } from "./event-startup.js";
-import { claimOnceHandoff } from "./once.js";
+import { claimOnceHandoff, markOnceHandoff } from "./once.js";
 import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
 import { invokeCheckedEndpoint } from "./checked-endpoint-call.js";
 import { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
@@ -346,16 +346,15 @@ export class MeshAgent extends EventEmitter {
     return this._transportConnected;
   }
 
-  /** Current connection failure, including repeated presence writes refused on a live transport.
-   *  A successful write clears that diagnosis. Pre-bind failures survive stop for post-mortem use. */
+  /** Current connection failure, including repeated presence writes or acknowledgements refused on a
+   *  live transport. A successful write clears the first. Pre-bind failures survive stop for post-mortem use. */
   get connectionIssue(): string | undefined {
-    const presence = this._connected && this._transportConnected && !this._stopping
-      ? this.presenceWriteFailure
-      : undefined;
+    const live = this._connected && this._transportConnected && !this._stopping;
+    const presence = live ? this.presenceWriteFailure : undefined;
     if (presence !== undefined && presence.consecutiveFailures >= 2) {
       return `presence writes to bucket ${JSON.stringify(presence.bucket)} have failed ${presence.consecutiveFailures} consecutive times: ${presence.error ?? "write failed"}`;
     }
-    return this.lastConnectionError;
+    return (live ? this.ep.acknowledgementRefusal() : undefined) ?? this.lastConnectionError;
   }
 
   /** #1356: the space's presence bucket has been refusing writes since this time, or `undefined`.
@@ -490,7 +489,7 @@ export class MeshAgent extends EventEmitter {
     if (this._connected) {
       if (this.channelDeliveryIssue) return "degraded";
       if ((this.presenceWriteFailure?.consecutiveFailures ?? 0) >= 2) return "degraded";
-      if (!this._transportConnected) return "degraded";
+      if (!this._transportConnected || this.ep.acknowledgementRefusal() !== undefined) return "degraded";
       const held = this.automaticQueueStalledForMs();
       return held !== undefined && held >= AUTOMATIC_QUEUE_STALL_MS ? "stalled" : "ready";
     }
@@ -561,9 +560,11 @@ export class MeshAgent extends EventEmitter {
   private async connectLoop(retryMs: number): Promise<void> {
     const pause = startRetryPause(this, retryMs, this.config.userAuth !== undefined, (line) => this.log(line));
     while (!this._stopping) {
+      let joined = false;
       try {
         if (!this._connected) await this.ep.start(); // A manual reconnect can join during the pause.
         if (this._stopping) return;
+        joined = true;
         // _connected is set by the endpoint's "connection" event (fired inside start()), not here.
         this.log(
           `connected to ${this.config.servers} as ${peerLabel(this.config)} in space "${this.config.space}" on #${this.config.subscribe.join(", #")}`,
@@ -612,7 +613,7 @@ export class MeshAgent extends EventEmitter {
           : this._transportConnected
             ? `transport is connected but the mesh bind did not complete (${error.message})`
             : `mesh unreachable (${error.message})`;
-        await pause(diagnosis, error);
+        await pause(diagnosis, error, joined);
       }
     }
   }
@@ -1204,12 +1205,17 @@ export class MeshAgent extends EventEmitter {
   /** Take the permit to hand these turns to the harness, at the dispatch site, after every gate
    *  that can return without sending and right before the native send, with no await between. All
    *  or nothing for the once task among them: false means another caller holds it or its handoff
-   *  already ended, and the caller sends no once task. Run turns need no permit and are offered
+   *  already ended, and the caller sends no once task. One that an earlier process of this seat took,
+   *  or that cannot be marked, ends here and is reported. Run turns need no permit and are offered
    *  again as before. */
   claimTurns(goalIds: readonly string[]): boolean {
     // A once task settled since the caller's peek is still a once task: its handoff has ended, and
     // it takes no permit.
-    return claimOnceHandoff(this.onceUid(), goalIds.filter((id) => (this.activeTurns.get(id) ?? this.settledTurns.get(id))?.once !== undefined && !this.activeTurns.get(id)?.outlived));
+    const once = goalIds.filter((id) => (this.activeTurns.get(id) ?? this.settledTurns.get(id))?.once !== undefined && !this.activeTurns.get(id)?.outlived);
+    if (!claimOnceHandoff(this.onceUid(), once)) return false;
+    if (markOnceHandoff(this.options.onceMarks, this.onceUid(), once)) return true;
+    this.releaseTurns(once);
+    return false;
   }
 
   // ---- presence ------------------------------------------------------------
@@ -1480,6 +1486,7 @@ export class MeshAgent extends EventEmitter {
   endRunTurns(goalIds: readonly string[], failure?: string): void { return this.presence.endRunTurns(goalIds, failure); }
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }
   async setCondition(condition: PresenceCondition | null): Promise<void> { return this.presence.setCondition(condition); }
+  async clearCondition(source: string): Promise<void> { return this.presence.clearCondition(source); }
   async setCardMeta(changes: Readonly<Record<string, string | Readonly<Record<string, string>> | undefined>>): Promise<void> { return this.presence.setCardMeta(changes); }
   noteActivity(at?: number): void { return this.presence.noteActivity(at); }
   async setModel(model: string, variant?: string, provider?: string): Promise<void> { return this.presence.setModel(model, variant, provider); }

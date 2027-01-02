@@ -46,7 +46,8 @@ const stray: string[] = [];
 process.on("uncaughtException", (error) => { stray.push(error.stack ?? String(error)); });
 process.on("unhandledRejection", (error) => { stray.push(error instanceof Error ? error.stack ?? error.message : String(error)); });
 
-const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-claude-crash-")));
+// The folders above the project decide too, so a private TMPDIR of the runner must not be one of them.
+const root = realpathSync(mkdtempSync(join(process.platform === "linux" ? "/tmp" : tmpdir(), "cotal-claude-crash-")));
 const home = join(root, "home"), profile = join(root, "profile");
 for (const dir of [home, profile]) mkdirSync(dir, { recursive: true, mode: 0o700 });
 writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
@@ -190,17 +191,20 @@ try {
     earlyLaunches.length === 2 && earlyLaunches[1]?.spec === undefined && earlyLaunches[1]?.refused?.includes(early.pinned) === true && !agents.has("crash-early"),
     { launches: earlyLaunches.map((b) => ({ continueSession: b.opts.continueSession, args: b.spec?.args, refused: b.refused })) });
 
-  // 4. the project folder open to its group, on a host whose accounts the Manager cannot read
+  // 4. the project folder open to its group, where others may search the folders above it, on a host whose accounts the Manager cannot read
   const open = await seat("crash-open");
   writeTranscript(open.pinned);
   const tools = join(root, "tools"), path = process.env.PATH;
   mkdirSync(tools, { mode: 0o700 });
   writeFileSync(join(tools, "getent"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   process.env.PATH = `${tools}:${path}`;
+  const above = [root, profile, join(profile, "projects")];
+  for (const dir of above) chmodSync(dir, 0o755);
   chmodSync(projectDir, 0o775);
   crash("crash-open");
   await settle("crash-open");
   chmodSync(projectDir, 0o700);
+  for (const dir of above) chmodSync(dir, 0o700);
   process.env.PATH = path;
   const openLaunches = launchesOf("crash-open");
   check("4. a crash whose project folder its group can write is not relaunched where the Manager's own rule refuses it, and the refusal carries that rule's reason (connector launch refusal over a stand-in handle)",

@@ -1,12 +1,12 @@
 import { writeSync } from "node:fs";
 import { chatWildcard, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
-import { colorEnabled, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, isConnectRefusal, jsonFlag, plainFlag, presentationOf, recordOperationSpace, writeStreamRecord, targetFlags } from "@cotal-ai/workspace";
+import { colorEnabled, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, isConnectRefusal, jsonFlag, plainFlag, presentationOf, recordOperationSpace, targetFlags } from "@cotal-ai/workspace";
 import { MeshView, openObserver } from "@cotal-ai/workspace/view";
 import { spaceChoiceRemedy } from "../lib/choose-target.js";
 import { completingFlagValue } from "../lib/completion.js";
 import { connectOrThrow, userViewAuthOrThrow } from "../lib/connect.js";
 import { crossFolderRemedy, displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
-import { watchSetupFailureRecords } from "../lib/stream-setup-failure.js";
+import { exitAfterStreamSetupFailure, watchSetupFailureRecords } from "../lib/stream-setup-failure.js";
 import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { watchViews, type WatchFilter } from "../watch-data.js";
 export type { WatchFilter } from "../watch-data.js";
@@ -59,8 +59,7 @@ export async function watch(args: ParsedArgs): Promise<void> {
     if (failure) recordTelemetryFailure(failure.outcome, failure.code, refusal);
     const refusedSpace = refusal?.target?.space;
     const space = resolved.space ?? (typeof refusedSpace === "string" ? refusedSpace : undefined);
-    for (const record of watchSetupFailureRecords(args, failure, space)) writeStreamRecord(record);
-    process.exitCode = failure ? exitCode(failure.outcome, failure.code) : 5;
+    exitAfterStreamSetupFailure(watchSetupFailureRecords(args, failure, space), failure ? exitCode(failure.outcome, failure.code) : 5);
   }
 }
 

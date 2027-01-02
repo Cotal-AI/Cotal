@@ -26,9 +26,9 @@ import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { isCommandFailure } from "@cotal-ai/workspace";
 import { RestoreAdmissionPending } from "@cotal-ai/cli/update";
 import { managerViaDaemon, pendingHostedWorkflow } from "../daemon/client.js";
-import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
+import { DAEMON_PROTOCOL_VERSION, daemonPaths, EndpointRefusal } from "../daemon/endpoint.js";
 import { serveDaemon, type DaemonRequestWorker } from "../daemon/server.js";
-import { prepareRestoreFence } from "../daemon/update-restore-fence.js";
+import { checkHostedHandoff, prepareRestoreFence } from "../daemon/update-restore-fence.js";
 import { receiveRequestFrame, routeRequests } from "../daemon/worker-owner.js";
 import type { DaemonResponse, DaemonStatus } from "../daemon/protocol.js";
 import type { OwnerToWorker } from "../daemon/worker-protocol.js";
@@ -212,6 +212,29 @@ try {
       check("the restore fence keeps its own refusal within its own deadline",
         observed.error instanceof RestoreAdmissionPending && observed.ms >= RESTORE_DEADLINE_MS - 5000 && observed.ms < RESTORE_DEADLINE_MS * 2,
         { error: code(observed.error), ms: Math.round(observed.ms) });
+    } finally { await run.close(); }
+  }
+
+  // R6: an update that is taken back does not need the service of the release that did not start.
+  {
+    const dir = join(root, "no-service");
+    mkdirSync(join(dir, "h", "daemon"), { recursive: true, mode: 0o700 });
+    mkdirSync(join(dir, "r"), { recursive: true, mode: 0o700 });
+    const paths = daemonPaths({ XDG_RUNTIME_DIR: join(dir, "r") }, join(dir, "h"));
+    const back = await capture(() => checkHostedHandoff(paths, true));
+    check("with no service running, taking an update back goes on", back.error === undefined, { error: String(back.error) });
+    const forward = await capture(() => checkHostedHandoff(paths, false));
+    check("with no service running, an update that goes forward stops", forward.error instanceof EndpointRefusal && forward.error.code === "NOT_RUNNING", { error: String(forward.error) });
+  }
+
+  // R7: a service that answers and can't keep its Managers still stops both.
+  {
+    const run = await fixture("cannot-keep");
+    try {
+      run.lift();
+      run.replies({ ok: false, code: "MANAGER_UNAVAILABLE", message: "This service cannot retain all of its hosted Managers" });
+      const observed = await capture(() => checkHostedHandoff(run.paths, true));
+      check("a service that can't keep its Managers stops the way back", code(observed.error) === "MANAGER_UNAVAILABLE" && run.requests().length === 1, { error: String(observed.error), requests: run.requests() });
     } finally { await run.close(); }
   }
 } finally {

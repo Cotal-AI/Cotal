@@ -1,7 +1,7 @@
 /** The scheduled helper owns its job until native accounting proves it empty. */
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { UPDATE_HANDOFF_TIMEOUT, WINDOWS_HELPER_DRAIN_MS, windowsHelperEnd, windowsHelperLeft } from "./update-handoff-limit.js";
 import { handoffAttemptResult, windowsUpdaterExitResult } from "./update-handoff-attempt.js";
@@ -9,7 +9,7 @@ import { handoffAttemptResult, windowsUpdaterExitResult } from "./update-handoff
 const home = process.argv[3];
 if (process.platform !== "win32" || !home || !isAbsolute(home)) throw new Error("Windows automatic helper needs its exact recorded home");
 process.env.COTAL_HOME = home;
-const { admitWindowsUpdate, windowsAutomaticPrefix } = await import("./update-windows.js");
+const { admitWindowsUpdate, windowsAutomaticPrefix, windowsInstalledEntry } = await import("./update-windows.js");
 const { win32ProcessBinding, windowsCommandLine, windowsEnvironmentBlock, readUpdateSettings, UPDATE_HOUR_MS } = await import("@cotal-ai/workspace");
 const { writeSecretFile, writeSecretFileAtomic } = await import("@cotal-ai/core");
 const { captureWindowsAutomaticActivation } = await import("./update-windows-activation.js");
@@ -32,7 +32,7 @@ const failed = (error: unknown) => {
   process.exitCode = 1;
 };
 try {
-  const cliEntry = fileURLToPath(new URL("../cotal.js", import.meta.url));
+  const cliEntry = windowsInstalledEntry(fileURLToPath(new URL("../cotal.js", import.meta.url)));
   const prefix = windowsAutomaticPrefix(cliEntry);
   if (custody.receipt.env.npm_config_prefix !== prefix) throw new Error("Windows automatic update destination differs from its owned installation");
   process.argv[1] = cliEntry;
@@ -66,6 +66,9 @@ try {
     done = true;
     custody.complete(true);
     await activation.activate();
+    // The update is over and recorded. Whatever goes wrong from here only leaves the start to the service's own timer.
+    try { await activation.startNext(custody.receipt.deadline); }
+    catch (error) { appendFileSync(logPath, `The background service was not started at once: ${error instanceof Error ? error.message : String(error)}\n`); }
   }
 } catch (error) {
   if (!launched) drained = true;

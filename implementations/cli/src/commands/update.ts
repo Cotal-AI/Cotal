@@ -118,12 +118,12 @@ import {
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
 import { reportUpdateNotices } from "./update-notices.js";
 import { repairLocalSplitDelivery } from "./update-delivery-repair.js";
-import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./update-legacy-cutover-live.js";
+import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover, olderManagerLines } from "./update-legacy-cutover-live.js";
 import { enterUpdateFolder, updateServices } from "./update-services.js";
 import { preflightDetail, recordUpdateStop, standingUpdateRefusal, takeStandingStop, updateCheckRefusal, updateStopReason } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 export { noRestartNeededYet } from "./update-legacy-cutover-live.js";
-export { restartStep } from "./update-stay.js";
+export { keepsVersionLine } from "./update-stay.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
 export { UpdateStepTimeout } from "./update-failure-note.js";
@@ -912,6 +912,7 @@ async function reconcileCurrent(
 
   if (windows) {
     reportManagedPiUpdate(rt);
+    if (selfUpdate) for (const line of await olderManagerLines(target, current)) rt.out(line);
     const latest = selfUpdate ? undefined : latestVersion(rt);
     return finish(await refreshClients(rt), false, latest);
   }
@@ -1319,7 +1320,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   if (hangup) return 129;
   rt.out(`Reconciling installed cotal-ai@${targetVersion}`);
   updateStep("reconcile"); const reconcileStarted = Date.now();
-  const child = await rt.spawnGlobal(root, "reconcile", rt.nodePath, [entry, "update", ...targetArgv(target)], env, true);
+  const child = await stillWorking(rt.out, `finishing the update to cotal-ai@${targetVersion}`, () => rt.spawnGlobal(root, "reconcile", rt.nodePath, [entry, "update", ...targetArgv(target)], env, true), rt.stillWorkingEveryMs);
   if (hangup) return 129;
   rt.out(`✓ installed reconciliation finished (${((Date.now() - reconcileStarted) / 1000).toFixed(1)} s)`);
   if (child.stderr) rt.stderr(child.stderr);
@@ -1361,7 +1362,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     const verified = execution ? (execution.verify(version), version === targetVersion ? execution.entry : join(root, "cotal-ai", "dist/cotal.js")) : rt.verifyGlobalEntry(root, version);
     const repairEnv: NodeJS.ProcessEnv = { ...rt.env, ...(prefix ? { npm_config_prefix: prefix } : {}), [UPDATE_TARGET_ENV]: version, [UPDATE_PARENT_ENV]: String(rt.pid), ...(rt.env.COTAL_AUTO_UPDATE !== "1" ? { [UPDATE_PARENT_WAITS_ENV]: "1" } : {}) };
     delete repairEnv[EXT_UPDATE_PARENT_ENV];
-    const result = await rt.spawnGlobal(root, "reconcile", rt.nodePath, [verified, "update", ...targetArgv(target)], repairEnv, true);
+    const result = await stillWorking(rt.out, `finishing the update to cotal-ai@${version}`, () => rt.spawnGlobal(root, "reconcile", rt.nodePath, [verified, "update", ...targetArgv(target)], repairEnv, true), rt.stillWorkingEveryMs);
     if (result.stderr) rt.stderr(result.stderr);
     if (result.stdout) rt.stdout(result.stdout);
     if (result.status !== 0) return false;
@@ -1423,7 +1424,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     } catch (error) {
       if (keepRestorePending(error, current)) { rt.err(waitingRestore); return interrupted || failureStatus; }
       let installedVersion = "unknown";
-      try { installedVersion = JSON.parse(readFileSync(join(root, "cotal-ai", "package.json"), "utf8")).version ?? "unknown"; } catch { /* Report an unknown install instead of claiming the previous tree survived. */ }
+      try { installedVersion = rt.globalVersion?.(root) ?? "unknown"; } catch { /* Report an unknown install instead of claiming the previous tree survived. */ }
       const detail = `${reason}; repair failed: ${message(error)}`;
       const recovery = readUpdateRecovery();
       if (recovery) writeUpdateRecovery({ ...recovery, previous: current, target: targetVersion, installed: installedVersion, phase: "paused", reason: detail });

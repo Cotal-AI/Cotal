@@ -2,12 +2,16 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync, constants, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { acquireLock, acquireLockAsync, inspectLock, processStartToken, WaitBudget, type AcquireOptions, type HeldLock } from "./advisory-lock.js";
+import { macStartEvidence, processStartMatches, writeSecretFileAtomic } from "@cotal-ai/core";
+import { readLocalRecordSource } from "./local-record-source.js";
 import { extensionMutationLockPath } from "./extensions.js";
 import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync } from "./update-closure.js";
 import { readWindowsBinding, windowsProcesses } from "./win32-process.js";
 
 /** What npm does to the folder with the connectors, as its record names it. */
 const EXTENSION_NPM = "extension npm mutation";
+/** What npm does to its global folder during a self-update, as its record names it. */
+const GLOBAL_INSTALL = "global install";
 /** The lock waits' default poll interval, and so the grace of a budget they share. */
 const LOCK_POLL_MS = 200;
 
@@ -394,6 +398,14 @@ function beginProcessMutation(path: string, operation: string, intermediary: boo
         throw new Error(`${operation} marker changed before the child PID was published`);
       const start = processStartToken(pid);
       if (gated && !start) throw new Error(`cannot identify the ${operation} child`);
+      // Older versions reject extra marker keys, even after the child exits.
+      if (process.platform === "darwin") {
+        const { darwinStartMs } = macStartEvidence(pid);
+        if (darwinStartMs !== undefined) {
+          try { writeSecretFileAtomic(`${path}.utc`, JSON.stringify({ nonce, pid, darwinStartMs })); }
+          catch { /* Still publish the live PID. Without UTC, a running PID keeps the marker. */ }
+        }
+      }
       writeMarker(path, {
         phase: "live",
         owner: process.pid,
@@ -440,10 +452,11 @@ function beginProcessMutation(path: string, operation: string, intermediary: boo
 /** Refuse while a marked npm child is live. With a `budget`, wait for it first, in pauses charged to the
  *  budget, so a computer that sleeps during the wait does not spend it. */
 function assertNoProcessMutation(path: string, operation: string, budget?: WaitBudget): void {
+  if (process.platform === "win32" && clearWindowsNpmRun(path, operation, budget)) return;
   let marker = readMarker(path);
   const childAlive = (live: Extract<ProcessMutationRecord, { phase: "live" }>): boolean =>
     live.seedGroup ? process.platform !== "linux" || seedProcessGroupAlive(live.pid) :
-    sameProcessAlive(live.pid, live.start) || (process.platform === "linux" &&
+    sameProcessAlive(live.pid, live.start, childStartMs(path, live)) || (process.platform === "linux" &&
       (live.operation === "global install" || live.operation === "global reconcile") && processGroupAlive(live.pid));
   while (marker?.phase === "live" && childAlive(marker) && budget && budget.remaining() > 0) {
     const pause = Math.min(100, budget.remaining());
@@ -453,16 +466,6 @@ function assertNoProcessMutation(path: string, operation: string, budget?: WaitB
     marker = readMarker(path);
   }
   if (!marker) return;
-  const windowsConnectors = operation === EXTENSION_NPM && process.platform === "win32";
-  // Written once npm's output had ended. npm keeps that open until it ends itself, so it was over by then.
-  if (windowsConnectors && marker.phase === "ambiguous" && /^Windows npm intermediary exited \d+; descendant completion is unproved$/.test(marker.reason))
-    return removeMarker(path, marker.nonce);
-  if (windowsConnectors && marker.phase !== "ambiguous") {
-    const written = lstatSync(path, { throwIfNoEntry: false })?.mtimeMs;
-    if (written !== undefined && windowsNpmRuns(marker, written))
-      throw new Error(`${EXTENSION_NPM} is still running (pid ${marker.phase === "live" ? marker.pid : marker.owner}) - retry once it finishes`);
-    return removeMarker(path, marker.nonce);
-  }
   if (marker.phase === "ambiguous") {
     if (marker.custody) throw new Error(`${marker.operation ?? operation} ended ambiguously (${marker.reason}; ${path}). Run \`cotal update --self\` after its processes exit`);
     throw new Error(`${marker.operation ?? operation} ended ambiguously (${marker.reason}; ${path}) - if no descendant process is running, remove the marker and retry`);
@@ -486,6 +489,40 @@ function assertNoProcessMutation(path: string, operation: string, budget?: WaitB
     );
   }
   removeMarker(path, marker.nonce);
+}
+
+/** What is written only after an npm run has ended, when what it left could not be counted. npm keeps its output open until it ends itself. In a self-update
+ *  it runs in a job of a worker, and Windows ends everything in that job with the worker. */
+const WINDOWS_NPM_ENDED = {
+  [EXTENSION_NPM]: /^Windows npm intermediary exited \d+; descendant completion is unproved$/,
+  [GLOBAL_INSTALL]: /^Windows npm job completion could not be verified$/,
+};
+
+/** Remove the record of an npm run on Windows that is over. One that goes on is waited for within `budget`, then refused. False: this record does not say. */
+function clearWindowsNpmRun(path: string, claim: string, budget?: WaitBudget): boolean {
+  for (;;) {
+    const marker = readMarker(path);
+    if (!marker) return true;
+    const operation = claim === EXTENSION_NPM ? EXTENSION_NPM : marker.operation === GLOBAL_INSTALL ? GLOBAL_INSTALL : undefined;
+    if (!operation || marker.phase === "ambiguous" && !WINDOWS_NPM_ENDED[operation].test(marker.reason)) return false;
+    if (marker.phase !== "ambiguous") {
+      const written = lstatSync(path, { throwIfNoEntry: false })?.mtimeMs;
+      if (written === undefined) return true;
+      if (windowsNpmRuns(marker, written)) {
+        if (!budget || budget.remaining() <= 0)
+          throw new Error(`${operation} is still running (pid ${marker.phase === "live" ? marker.pid : marker.owner}) - retry once it finishes`);
+        const pause = Math.min(1_000, budget.remaining());
+        const started = Date.now();
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause);
+        budget.charge(pause, started, Date.now());
+        continue;
+      }
+      // Its owner has ended too, so nobody changes this record any more. What the owner wrote last counts.
+      if (JSON.stringify(readMarker(path)) !== JSON.stringify(marker)) continue;
+    }
+    removeMarker(path, marker.nonce);
+    return true;
+  }
 }
 
 /** The programs that an npm run on Windows consists of. */
@@ -513,16 +550,25 @@ function windowsNpmRuns(marker: Extract<ProcessMutationRecord, { phase: "pending
   return rows.some(({ pid, born }) => born !== undefined && (recorded(pid) ? born <= written + RECORD_LAG_MS : born >= written - RECORD_LAG_MS && born < reused));
 }
 
-function sameProcessAlive(pid: number, start: string | undefined): boolean {
+/** An old installer may have replaced the marker without knowing about the UTC record. */
+function childStartMs(path: string, marker: Extract<ProcessMutationRecord, { phase: "live" }>): number | undefined {
+  if (process.platform !== "darwin") return undefined;
+  try {
+    const bytes = readLocalRecordSource(`${path}.utc`, 512, true);
+    if (!bytes) return undefined;
+    const saved = JSON.parse(bytes.toString("utf8"));
+    return saved?.nonce === marker.nonce && saved.pid === marker.pid ? saved.darwinStartMs : undefined;
+  } catch { return undefined; }
+}
+
+function sameProcessAlive(pid: number, start: string | undefined, darwinStartMs?: number): boolean {
   try {
     process.kill(pid, 0);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ESRCH") return false;
     if ((e as NodeJS.ErrnoException).code !== "EPERM") throw e;
   }
-  if (start === undefined) return true;
-  const now = processStartToken(pid);
-  return now === undefined || now === start;
+  return processStartMatches(pid, start, darwinStartMs) !== false;
 }
 
 function processGroupAlive(pid: number): boolean {
@@ -625,5 +671,9 @@ function writeMarker(path: string, marker: ProcessMutationRecord): void {
 
 function removeMarker(path: string, nonce: string): void {
   const marker = readMarker(path);
-  if (marker?.nonce === nonce) rmSync(path, { force: true });
+  if (marker?.nonce !== nonce) return;
+  if (process.platform === "darwin") {
+    try { rmSync(`${path}.utc`, { force: true }); } catch { /* A later marker has a different nonce. */ }
+  }
+  rmSync(path, { force: true });
 }

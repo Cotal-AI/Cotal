@@ -14,7 +14,7 @@ import {
   MANAGER_DELIVERY_AWARE_MARKER, MANAGER_LOGFILE, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MANAGER_SPARE_CAPABILITY,
   type CommandReader, type LivenessProbe, type LocalProcess, type LocalProcessContext, type ManagerSpareSeats, type ProcessIdentityRecord,
   type ProcessRecord, type ProcessRecordState, type SeatCap,
-  parsePositiveIntegerFlag, seatCapText, seatRecordPath, spaceSegment, verifyIdentityPin, writePidPair,
+  parsePositiveIntegerFlag, seatCapText, seatRecordPath, startedMaxSessions, spaceSegment, verifyIdentityPin, writePidPair,
 } from "@cotal-ai/workspace";
 import { c } from "../ui.js";
 import { stopLocalProcess } from "./local-process-stop.js";
@@ -22,6 +22,7 @@ import { listManagerSeatsForSpare, printLegacyManagerSpareUncertainty, printSpar
 import { reportKeptStopSeatRecords } from "./held-seat-records.js";
 import { seedBeforeLaunch } from "../seed/launch.js";
 import { lastLoggedLine, type LogStart } from "./private-log.js";
+import { stillWorking } from "./still-working.js";
 import { withManagerName } from "./up-manager-name.js";
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
 import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
@@ -30,11 +31,11 @@ import { goneStandaloneDaemon } from "./update-manager-daemon-linux.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** The `--max-sessions` value a live `cotal supervise` argv is actually serving.
+/** The `--max-sessions` value a live `cotal supervise` argv was started with.
  *
  *  The manager reads that flag only at start. A refresh that records a different number while this
  *  process stays up is a durable lie: MeshEntry claims a ceiling the live plane is not enforcing.
- *  Absent from argv means the plane default of 64, not a recorded decision. */
+ *  `cotal manager set` changes the ceiling later and saves that beside the manager. Absent from argv means the plane default of 64, not a recorded decision. */
 export function maxSessionsFromSuperviseArgv(command: string): number | undefined {
   const tokens = command.trim().split(/\s+/);
   for (let i = 0; i < tokens.length; i++) {
@@ -52,11 +53,12 @@ export function maxSessionsFromSuperviseArgv(command: string): number | undefine
   return undefined;
 }
 
-/** True only when the live supervisor argv is proven to already be serving `requested`.
- *  An unreadable command line cannot prove that, so it is a refusal — persist would guess. */
-export function liveManagerWouldApplyMaxSessions(command: string | undefined, requested: number): boolean {
+/** True only when the live supervisor is proven to already be serving `requested`: by its argv, or by the
+ *  change `cotal manager set` saved over that. An unreadable command line cannot prove it, so it is a
+ *  refusal — persist would guess. */
+export function liveManagerWouldApplyMaxSessions(command: string | undefined, requested: number, context: LocalProcessContext): boolean {
   if (command === undefined) return false;
-  return maxSessionsFromSuperviseArgv(command) === requested;
+  return startedMaxSessions(context, maxSessionsFromSuperviseArgv(command)) === requested;
 }
 
 /** The space whose manager this folder's commands mean. Every helper below defaults to it, and the
@@ -498,7 +500,7 @@ export function assertManagerRecordReplaceable(
  *  record publishes its own capability, which says nothing about the started process, so losing the
  *  record refuses. No deadline: the manager bounds its own boot waits (the delivery-admin one alone
  *  runs to a minute), so a deadline here could only misreport a slow boot. */
-async function awaitManagerUp(space: string, started: ProcessIdentityRecord | { pid: number }, logStart?: LogStart): Promise<void> {
+async function managerCameUp(space: string, started: ProcessIdentityRecord | { pid: number }, logStart?: LogStart): Promise<void> {
   const manager = `the manager started for space "${space}" (pid ${started.pid})`;
   if (!("token" in started))
     throw new Error(`cannot read the start identity of ${manager}, so its readiness cannot be told apart from another manager's. Its log is ${managerLogPath(space)}`);
@@ -520,6 +522,11 @@ async function awaitManagerUp(space: string, started: ProcessIdentityRecord | { 
       throw new Error(`${manager} lost ${PID_PATH(space)} to another process before it came up, so it is not the manager serving the space. Its log is ${managerLogPath(space)}`);
     await sleep(200);
   }
+}
+
+/** {@link managerCameUp}, which prints nothing itself, with a line at intervals that names the wait and the manager's log. */
+function awaitManagerUp(space: string, started: ProcessIdentityRecord | { pid: number }, logStart?: LogStart): Promise<void> {
+  return stillWorking((line) => console.error(c.dim(line)), `waiting for the manager to start (log: ${managerLogPath(space)})`, () => managerCameUp(space, started, logStart));
 }
 
 /** Make the control plane available: reuse a manager already running for this folder, else start
@@ -561,6 +568,23 @@ export const MANAGER_PROCESS = {
   isOwnCommand: commandIsCotalSupervisor,
 } satisfies LocalProcess;
 
+/** Refuse to signal the process of a root-scoped record unless it reads as this folder's manager. That
+ *  record names no space and holds no process identity, so its pid may belong to another manager by now.
+ *  Its command must not name another space, and on Linux it must run in this folder. Elsewhere the
+ *  folder of a process cannot be read, so its command has to name this space. */
+function assertOldRecordIsOurs(pid: number, pidPath: string, space: string, root: string): void {
+  const read = readProcessCommand(pid);
+  const named = read.kind === "command" ? /(?:^|\s)--space(?:=|\s+)(\S+)/.exec(read.command)?.[1] : undefined;
+  let ours = named === space;
+  if (process.platform === "linux") {
+    let folder: string | undefined;
+    try { folder = readlinkSync(`/proc/${pid}/cwd`); } catch { /* not readable, so not proven */ }
+    ours = folder === realpathSync(root) && (named === undefined || ours);
+  }
+  if (!ours)
+    throw new Error(`pid ${pid} in ${pidPath} is not proven to be the manager of space "${space}" in this folder, so no signal was sent. Inspect it with \`ps\`; if it is that manager, stop it by hand, then run the command again.`);
+}
+
 /** Stop the space's manager. This is the one manager stop: `cotal down`, every `cotal up` teardown and
  *  the delivery cutover preflight run it, so each holds the stop reservation, refuses a concurrent stop,
  *  and escalates a wedged manager to SIGKILL. A default stop signals only a manager that published the
@@ -594,6 +618,8 @@ export async function stopManager(
         // the newer spare capability. Destructive down uses the helper's reduced-guarantee
         // pid + reservation-inode handoff. A present pin still takes the fully identity-bound
         // paths below, and a mismatching pin was already refused before this hook.
+        const pidPath = PID_PATH(space, root);
+        if (pidPath !== canonicalLocalProcessPath(MANAGER_PIDFILE, context)) assertOldRecordIsOurs(attempt.target.pid, pidPath, space, root);
         if (!withAgents)
           console.error(c.dim("could not verify that this legacy manager can spare its managed agents; signalling it for upgrade compatibility"));
       }

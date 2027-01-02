@@ -21,10 +21,11 @@
  */
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { connect as connectTcp, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { encodeUser } from "@nats-io/jwt";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
@@ -275,6 +276,29 @@ async function checkHistoryReaderDial(): Promise<void> {
   } finally {
     for (const socket of peers) socket.destroy();
     await new Promise<void>(resolve => relay.close(() => resolve()));
+  }
+}
+
+/** A server that opens the websocket and then says nothing, and never answers the closing handshake. */
+async function checkWatchOverSilentWebSocket(): Promise<void> {
+  const peers = new Set<Socket>();
+  const silent = createHttpServer().on("connection", socket => { peers.add(socket); socket.on("error", () => {}); }).on("upgrade", (request, socket) => {
+    const accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.resume();
+  });
+  await new Promise<void>(resolve => silent.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = silent.address();
+    if (!address || typeof address === "string") throw new Error("the silent websocket fixture did not bind a TCP port");
+    const watched = await run(["watch", "--json", "--space", openSpace, "--server", `ws://127.0.0.1:${address.port}`], shell, {}, 60_000);
+    const records = watched.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { type: string; data: { code?: string; reason?: string } });
+    check("watch --json exits after a websocket server stays silent, without waiting for the socket to close",
+      peers.size > 0 && watched.status === 2 && watched.stderr === "" && records.map(record => record.type).join() === "error,end" &&
+      records[0]?.data.code === "TARGET_UNAVAILABLE" && records[1]?.data.reason === "setup-failed", { connections: peers.size, ...shown(watched) });
+  } finally {
+    for (const socket of peers) socket.destroy();
+    await new Promise<void>(resolve => silent.close(() => resolve()));
   }
 }
 
@@ -715,6 +739,7 @@ try {
   await seedChannelRegistry({ servers, space, creds: provisionerCreds, file: { channels: { general: { replay: true, replayWindow: "24h" }, ops: { replay: false } } } });
   await setupSpaceStreams({ servers: openServers, space: openSpace });
   await checkHistoryReaderDial();
+  await checkWatchOverSilentWebSocket();
   await setupSpaceStreams({ servers: openServers, space: dottedSpace });
   const watchedSpace = `histwatch-${randomUUID().slice(0, 8)}`;
   await setupSpaceStreams({ servers: openServers, space: watchedSpace });

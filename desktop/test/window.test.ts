@@ -8,6 +8,8 @@ import { account, agent, CLOUD, connected, host, listed, nothingSetUp, refused, 
 
 const texts = (it: Stage) => it.app.window.get().notices.map(notice => notice.text);
 const browsed = (it: Stage) => it.called("open_browser").map(args => args.url);
+/** Cotal Cloud's pages open in the app (cloud.test.ts). */
+const opened = (it: Stage) => it.called("open_cloud").map(args => args.url);
 
 test("opening reads everything once and changes nothing", async context => {
   const it = await started(context);
@@ -215,11 +217,11 @@ test("every button that offers a restart or a removal asks first, and Cancel kee
 test("the dashboard opens for the account that is signed in, and without one the person is told", async context => {
   const it = await started(context);
   await it.emit("desktop-open-dashboard");
-  assert.deepEqual(browsed(it), ["https://cotal.cloud/machines"]);
+  assert.deepEqual([opened(it), browsed(it)], [["https://cotal.cloud/machines"], []]);
   it.status = nothingSetUp();
   await it.app.service.read();
   it.app.openDashboard();
-  assert.equal(browsed(it).length, 1);
+  assert.deepEqual([opened(it).length, browsed(it)], [1, []]);
   assert.equal(texts(it).at(-1), "Sign in first. The dashboard opens with your account.");
   it.status = stoppedByYou();
   await it.app.service.read();
@@ -258,12 +260,13 @@ test("the tray opens the account's own page, and the window the space that was a
   await it.app.spaces.add(it.app.home.get().rows.find(row => row.space === "launch")!);
   await settle();
   it.app.openDashboard();
+  await settle();
   await it.emit("desktop-open-dashboard");
-  assert.deepEqual(browsed(it), ["https://cotal.cloud/machines?space=catalog-launch", "https://cotal.cloud/machines"]);
+  assert.deepEqual(opened(it), ["https://cotal.cloud/machines?space=catalog-launch", "https://cotal.cloud/machines"]);
 });
 
 test("a page that doesn't open is said", async context => {
-  const it = await started(context, undefined, it => { it.commands.open_browser = () => new Error("No browser is set up."); });
+  const it = await started(context, stoppedByYou(), it => { it.commands.open_browser = () => new Error("No browser is set up."); });
   it.app.openDashboard();
   await settle();
   assert.match(texts(it)[0]!, /No browser is set up\./);
@@ -511,7 +514,7 @@ test("after a space was added its dashboard opens, and a link stays until its sp
   await it.app.spaces.add(it.app.home.get().rows.find(row => row.space === "launch")!);
   assert.equal(it.app.window.get().link, undefined, "the space is here now");
   it.app.openDashboard();
-  assert.equal(browsed(it).at(-1), "https://cotal.cloud/machines?space=catalog-launch");
+  assert.equal(opened(it).at(-1), "https://cotal.cloud/machines?space=catalog-launch");
 });
 
 test("one agent is stopped and its terminal opened by its own id, beside everything else", async context => {

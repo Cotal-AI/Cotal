@@ -958,9 +958,9 @@ When that `up`, `team boot` or `down` ran to its end and exited 3 with its outco
 warning says it ended with its outcome unconfirmed instead. The journal records a team boot's start
 as an `up`, so the warning calls either one a stack start.
 A running `stack-manager` gets one
-probe of its manager endpoint, and the selected space's `Manager` row reads `answering`,
+probe at its own address, and the selected space's `Manager` row reads `answering`,
 `not answering · stack-manager pid <pid>`, or `endpoint not checked` when the probe could not be
-made or another manager instance answered. If the operating system reports that the local manager
+made. If the operating system reports that the local manager
 is suspended and it does not answer, Next suggests `kill -CONT <pid>` to resume it. The JSON report
 includes `stackManager.suspended: true` in that case. For an unresponsive manager with no observed
 suspension, Next suggests `kill -KILL <pid>` if it stays unresponsive. Once that process is gone,
@@ -1192,6 +1192,11 @@ A discovered entry belongs to the normalized IdP origin and proved subject that 
 teardown, cleanup, and liveness pruning do not remove it. A manual or locally started entry with the
 same name wins and remains untouched; that discovered name is reported as a collision. Logging out
 removes only the discovered entries owned by that account.
+
+In [Cotal Desktop](computers.mdx#sign-in-to-spaces), a person can let the account's space have the
+name of an entry added by hand. Desktop asks first. It then replaces the entry and keeps a copy of it
+in the registry folder, in a file whose name contains `.aside.`. If that space was the default,
+`cotal use` has to choose one again. No command does this, and an agent can't ask for it.
 
 
 ### Required event planes

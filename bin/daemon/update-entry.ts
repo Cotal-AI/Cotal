@@ -22,8 +22,8 @@ import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdat
 import { reportIndependentUpdateService } from "./update-service-owner.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
 import { independentServiceAdmissionReason } from "./execution-preinstall.js";
-import { connectorConfigDir, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath, spaceFromSegment } from "@cotal-ai/workspace";
-import { hasUnreadMappedUpdateManager, noRestartNeededYet, reportRunningManagers, restartStep, UpdateCensusRefusal } from "@cotal-ai/cli/update";
+import { connectorConfigDir, executionIdentity, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath, spaceFromSegment } from "@cotal-ai/workspace";
+import { hasUnreadMappedUpdateManager, keepsVersionLine, noRestartNeededYet, reportRunningManagers, UpdateCensusRefusal } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
 import { boundedLinuxUpdater, recheckLinuxUpdate } from "./update-linux.js";
 import { legacyStopConsentHint, linuxUpdateStopConsent, releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
@@ -35,7 +35,7 @@ import { daemonEndpointFailure, daemonServiceRequirement, foreignDaemonUpdateRep
 import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartupReceiptForUpdate } from "./startup-recovery.js";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { activateDeferredUpdate, declinedAgentStop } from "./update-deferred-activation.js";
-import { prepareRestoreFence } from "./update-restore-fence.js";
+import { checkHostedHandoff, prepareRestoreFence } from "./update-restore-fence.js";
 import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
@@ -43,6 +43,17 @@ import { giveServiceOwnNode, removeOldServiceNodes, type RunningService } from "
 import { observeService } from "./update-service-down.js";
 import { serviceDownLeft, settleServiceDown } from "./update-service-start.js";
 import { readSourceEdit } from "./install-source-edit.js";
+
+/** Whether the new version goes, or lies already, beside the one that runs. On Windows npm has to own this copy. An update that began in place there
+ *  ends in place, and without `--self` the place of the installed version decides. */
+function newVersionBeside(self: boolean, recovery: ReturnType<typeof readUpdateRecoveryState>): boolean {
+  const identity = executionIdentity();
+  if (!identity || updateRuntime.checkout()) return false;
+  if (process.platform !== "win32") return process.platform === "linux" || process.platform === "darwin";
+  if (process.env.COTAL_UPDATE_PARENT) return recovery.kind === "valid" && recovery.record.execution !== undefined;
+  if (!self) return identity.loadedEntry !== identity.logicalEntry;
+  try { return updateRuntime.installPrefix() !== undefined; } catch { return false; }
+}
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
  *  from before that marker never waits there, so its child keeps the line. */
@@ -624,7 +635,7 @@ const composed: Command = { ...command, async run(args) {
   let legacyRepair = false;
   let unrepaired: unknown;
   let admission: UpdateAdmission | undefined;
-  const staged = Boolean(logicalExecutionEntry() && !updateRuntime.checkout() && (process.platform === "linux" || process.platform === "darwin"));
+  const staged = newVersionBeside(args.values.self === true, recoveryState);
   const standaloneReconcile = args.values.self !== true && !process.env.COTAL_UPDATE_PARENT;
   const recoveryAdmission = recoveryState.kind === "valid" ? recoveryState.record : undefined, inheritedAdmission = journaledAdmission(recoveryAdmission, updateRuntime.version());
   if (inheritedAdmission && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && recoveryAdmission?.owner?.pid === process.ppid) {
@@ -649,7 +660,7 @@ const composed: Command = { ...command, async run(args) {
   };
   const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean | string> => {
     if (admission?.disposition !== "consent-stop") return false;
-    if (usesHostedGenerationWatcher() && !linuxUpdateStopConsent(flags["stop-agents"])) {
+    if (usesHostedGenerationWatcher(staged) && !linuxUpdateStopConsent(flags["stop-agents"])) {
       const reason = waitForLegacySeats;
       deferActivation(reason, admission.occupied);
       return reason;
@@ -734,7 +745,7 @@ const composed: Command = { ...command, async run(args) {
     },
     finishDeferredActivation(version: string) {
       const entry = logicalExecutionEntry();
-      if (usesHostedGenerationWatcher() && entry) releaseWatcherActivation(entry, version);
+      if (usesHostedGenerationWatcher(staged) && entry) releaseWatcherActivation(entry, version);
     },
     async collectCompletedConnectorSets(version: string) { connectorSetsCollected = true; await collectConnectorSets(args.values, version); },
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => repairAmbiguousUpdate(repairService, () => { repairServiceStopped = true; }) } : {}) }),
@@ -769,7 +780,7 @@ const composed: Command = { ...command, async run(args) {
       recoverExecution: recoverExecutionUpdate,
     } : {}), async prepareReconciliation(flags: Record<string, unknown>) {
     const entry = logicalExecutionEntry();
-    if (!entry || updateRuntime.checkout() || !["linux", "darwin"].includes(process.platform) || process.env.COTAL_UPDATE_PARENT || readUpdateRecovery()) return;
+    if (!entry || !staged || process.env.COTAL_UPDATE_PARENT || readUpdateRecovery()) return;
     let hostedInstances = new Set<string | undefined>();
     if (standaloneReconcile) intendedHostedSpaces = intendedHostedUpdateSpaces();
     if (hasUpdateDaemonLifetime() || intendedHostedSpaces.length) {
@@ -800,7 +811,7 @@ const composed: Command = { ...command, async run(args) {
       const known = await noRestartNeededYet(manager, flags, updateRuntime.version());
       if (known === "answered-later") console.log(`Manager ${manager.instanceId} comes after the connectors.`);
       if (known) continue;
-      console.log(`Manager ${manager.instanceId} keeps its agents on the previous version and takes the installed version at its next restart. When their work is finished, restart from its recorded folder: ${restartStep(manager)}`);
+      console.log(keepsVersionLine(manager));
     }
   }, onOfflineVersionCheckSkipped() { packageCheck = "offline"; }, isCurrent() {
     packageCheck = updateRuntime.isCurrent?.() ? "current" : undefined;
@@ -850,8 +861,7 @@ const composed: Command = { ...command, async run(args) {
     if (admission?.disposition === "deferred" || admission?.disposition === "retain-hosted") {
       if (!restoring && admission.disposition === "deferred" && !isWorkflowUpdateWait(admission.reason) && linuxUpdateStopConsent(args.values["stop-agents"]))
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", admission.reason);
-      if (process.platform === "win32" && paths && admission.disposition === "retain-hosted")
-        await whileWorkerSwitches(paths, () => managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true }));
+      if (process.platform === "win32" && paths && admission.disposition === "retain-hosted") await checkHostedHandoff(paths, restoring);
       targetAdmissionChecked = true;
       return async () => {};
     }
@@ -892,7 +902,7 @@ const composed: Command = { ...command, async run(args) {
     if (admission?.disposition === "deferred") {
       if (admission.serviceDown) return targetReceipt ? serviceDownLeft(version) : undefined;
       const entry = logicalExecutionEntry();
-      if (usesHostedGenerationWatcher() && entry && (!recoveryAdmission || recoveryAdmission.phase !== "restoring")) releaseWatcherActivation(entry, version);
+      if (usesHostedGenerationWatcher(staged) && entry && (!recoveryAdmission || recoveryAdmission.phase !== "restoring")) releaseWatcherActivation(entry, version);
       // The reconcile child must finish successfully. The publishing parent owns the final outcome.
       if (!systemdActivationDeferred() || !targetReceipt?.daemon) return;
       const pid = targetReceipt.daemon.pid;
@@ -1064,7 +1074,7 @@ const composed: Command = { ...command, async run(args) {
     }
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     if (blockedAgents.length) {
-      if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
+      if (usesHostedGenerationWatcher(staged)) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
       const consent = await consentToStop(flags, () => summary);
       if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { native: { code: "SEATS_ACTIVE" }, remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });

@@ -25,6 +25,8 @@ const running = working({ agents: [seats("acme", agent("writer"))] });
 const plan = { digest: "a".repeat(64), steps: [{ step: "service-running", outcome: "fix", found: "The background service is stopped." }] };
 const signOut = { kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] };
 
+const NAME_TAKEN = { space: "team", label: "Team", provider: CLOUD, held: "by-hand", permit: { owner: "a".repeat(64), id: "catalog-team", entry: "b".repeat(64) } } as const;
+
 interface Case { readonly status?: Parameters<typeof started>[1]; readonly op: string; readonly key: string; /** What the button reads. */ readonly looks: string; readonly given?: (it: Stage) => void; readonly press: (it: Stage) => unknown; /** The whole request, where the same `op` could also be another change. */ readonly sends?: Request }
 const answered = (what: "stop" | "restart" | "remove") => (it: Stage) => { it.app.ask(what); it.app.answer(); };
 const CASES: Readonly<Record<string, Case>> = {
@@ -39,6 +41,7 @@ const CASES: Readonly<Record<string, Case>> = {
   "turn a space on": { op: "setup", key: "space:launch", looks: "status", press: it => it.app.spaces.add(row(it, "launch")) },
   "turn a space off": { op: "service-disconnect", key: "space:acme", looks: "service-disconnect-review", given: it => { it.replies["service-disconnect-review"] = { kind: "service-disconnect-review", space: "acme", agents: [] }; }, press: it => it.app.spaces.askRemove(row(it, "acme")) },
   "move a space to this account": { status: one({ observed: "not-requested", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } }), op: "space-recover", key: "space:acme", looks: "status", press: async it => { await it.app.spaces.fix(row(it, "acme")); await it.app.spaces.move(row(it, "acme")); } },
+  "use the account's space for a name that is taken": { op: "space-replace", key: `taken:team ${CLOUD}`, looks: "spaces", given: it => { it.replies.spaces = { spaces: [listed("acme"), listed("launch")], refresh: "partial", collisions: 1, collisionSpaces: ["team"], taken: [NAME_TAKEN] }; }, press: it => it.app.spaces.take(it.app.spaces.get().taken[0]!), sends: { op: "space-replace", space: "team", ...NAME_TAKEN.permit } },
   "start a space": { status: one({ observed: "unavailable" }, { state: "stopped" }), op: "manager-start", key: "space:acme", looks: "status", press: it => it.app.spaces.start(row(it, "acme")) },
   "stop an agent": { status: running, op: "agent-stop", key: "agent:acme:uid-writer", looks: "status", press: it => it.app.agents.stop(it.app.agents.inventory()!.agents[0]!) },
   "open an agent's terminal": { status: running, op: "agent-terminal", key: "agent:acme:uid-writer", looks: "status", press: it => it.app.agents.terminal(it.app.agents.inventory()!.agents[0]!) },
@@ -117,5 +120,5 @@ test("every change the window can send is one of these", () => {
   // Giving an account its own files back ends in one of the cells above: its button sends nothing itself.
   covered.add("logout-repair");
   assert.deepEqual(TAKEN.filter(body => !reads(body) && !covered.has(body.op)), []);
-  assert.equal(Object.keys(CASES).length, 25);
+  assert.equal(Object.keys(CASES).length, 26);
 });

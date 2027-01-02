@@ -110,15 +110,17 @@ function uniqueLines(lines: ServiceLine[]): ServiceLine[] {
   });
 }
 
-/** Stop and the service screen name a starting agent host, and each running agent with its space. `outside` are the agents a restart leaves running. */
+/** Stop and the service screen name a starting agent host, and each running agent with its space. `outside` are the agents a restart leaves running.
+ *  Null when the list is missing or incomplete: a service that is changing its worker answers without it, and its agents go on. */
 function listedAgents(status: StatusBody, outside?: ReadonlySet<string>): ServiceLine[] | null {
+  if (!status.agents) return null;
   const lines: ServiceLine[] = [];
   for (const manager of status.managers ?? []) {
     if (manager.state !== "starting" || typeof manager.space !== "string" || !manager.space) continue;
     const title = recordedSpaceName(manager.space) ?? manager.space;
     lines.push({ id: lineId("host", manager.space), label: `${title}'s agent host`, kind: "host" });
   }
-  for (const inventory of status.agents ?? []) {
+  for (const inventory of status.agents) {
     if (inventory.state !== "read" || !Array.isArray(inventory.agents)) return null;
     const space = typeof inventory.space === "string" && inventory.space ? inventory.space : undefined;
     const title = space ? recordedSpaceName(space) ?? space : undefined;

@@ -61,6 +61,7 @@ const { assertRecordIdentity, canonicalLocalProcessPath, findMesh, identityRecor
 const { managerServiceChild } = await import("../../implementations/manager/src/service-child.js");
 const { serviceInstanceStore, serviceInstances } = await import("../../implementations/cli/src/lib/service-instances.js");
 const { serviceDefinitionStore } = await import("../../implementations/cli/src/lib/service-definitions.js");
+const { planBareDownServices } = await import("../../implementations/cli/src/commands/down-services.js");
 await import("@cotal-ai/manager");
 
 const { check, finish } = createSuite();
@@ -751,10 +752,32 @@ try {
         && liveState() === "running" && await isReachable(SERVER) && findMesh(SPACE) !== undefined, out(refused));
     const stop = cotal(stopCommand.split(" ").slice(1));
     check("the stop the refusal names stops the service", stop.status === 0 && liveState() === "stopped", out(stop));
+
+    // A start whose wait ran out leaves its record `unknown`; here its manager then dies on its own.
+    const again = cotal(["service", "start", "mgr", "--space", SPACE]);
+    const restarted = serviceInstances(SPACE, "mgr").find((row) => row.record.value.state === "running");
+    const store = serviceInstanceStore(SPACE), id = restarted?.name ?? "", pid = restarted?.record.value.process?.pid;
+    const planned = () => planBareDownServices(SPACE).find((row) => row.instanceId === id);
+    const recorded = (state: "unknown" | "stopping") => {
+      const row = store.read(id)!, { adapterReadiness: _confirmed, ...value } = row.record.value;
+      store.commit(id, row, { ...value, state, readiness: "not-checked" });
+    };
+    if (pid) {
+      recorded("unknown");
+      check("an unconfirmed start whose process runs blocks bare down", planned()?.action === "blocked", planned());
+      process.kill(pid, "SIGKILL");
+      for (const until = Date.now() + 10_000; planned()?.process === "running" && Date.now() < until;) await new Promise((r) => setTimeout(r, 50));
+      recorded("stopping");
+      const unsettled = planned();
+      check("an unsettled stop of a gone process blocks bare down and names the stop that settles it",
+        unsettled?.action === "blocked" && unsettled.remedy === `settle it with \`cotal service stop mgr --instance ${id} --space ${SPACE} --yes\``, unsettled);
+      recorded("unknown");
+      check("an unconfirmed start whose process is gone does not block bare down", planned()?.action === "already-stopped", planned());
+    } else check("the service starts again for the unconfirmed start", false, out(again));
     const down = cotal(["down", "--yes"]);
     stackUp = down.status !== 0;
     check("bare down skips the stopped service and stops the broker",
-      down.status === 0 && !out(down).includes("Service stopped") && !out(down).includes("Service was not running") && liveState() === "stopped"
+      down.status === 0 && !out(down).includes("Service stopped") && !out(down).includes("Service was not running") && (liveState() === "stopped" || live?.name === id)
         && !(await isReachable(SERVER)) && findMesh(SPACE) === undefined, out(down));
     check("  and keeps the saved definition", serviceDefinitionStore(SPACE).read("mgr") !== undefined);
   }

@@ -5,7 +5,7 @@ import { readDocument } from '@cotal-ai/docs-content';
 import { assertPlainMarkdown } from './assert-plain-markdown.mjs';
 
 const artifact = path => readFileSync(new URL(`../dist/${path}`, import.meta.url), 'utf8');
-const agentSlugs = ['chats-and-channels', 'agents', 'templates', 'workflows'];
+const agentSlugs = ['chats-and-channels', 'agents', 'templates', 'own-skills', 'workflows'];
 const integrationSlugs = ['integrations', 'integration-github', 'integration-linear', 'endpoints'];
 const attr = (node, name) => node.attrs?.find(attribute => attribute.name === name)?.value;
 const elements = (node, result = []) => {

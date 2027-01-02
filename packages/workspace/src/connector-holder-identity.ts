@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { processStartToken } from "./advisory-lock.js";
+import { macStartEvidence, processStartMatches, processStartToken } from "@cotal-ai/core";
 import { probeLiveness } from "./liveness.js";
 import { nativeWin32CreationToken, readWindowsBinding, windowsHolderEvidence } from "./win32-process.js";
 
@@ -8,7 +8,7 @@ export interface ConnectorHolder {
   v: 1;
   manager: string;
   agent: string;
-  custody?: { pid: number; start: string; boot: string };
+  custody?: { pid: number; start: string; boot: string; darwinStartMs?: number };
   /** The connector copy the holding process loaded from. Older holders omit it and keep every copy in their set. */
   root?: string;
 }
@@ -43,10 +43,25 @@ export function bootIdentity(): string | undefined {
   return value;
 }
 
-export function holderStart(pid: number): string | undefined {
+export function holderCustody(pid: number): ConnectorHolder["custody"] {
+  const boot = bootIdentity(), start = holderStart(pid);
+  return boot && start ? { pid, start, boot, ...macStartEvidence(pid) } : undefined;
+}
+
+function holderStart(pid: number): string | undefined {
   if (process.platform !== "win32") return processStartToken(pid);
   try { return nativeWin32CreationToken(pid); }
   catch { return undefined; }
+}
+
+/** Whether Windows shows that the process with this number and creation time has ended. The same number with the same creation time is the same
+ *  process, whatever the boot number says: nothing shows that Windows keeps that number while a process lives. Without a creation time only a
+ *  number that no process has shows it. What can't be read shows nothing. */
+export function windowsProcessEnded(pid: number, start: string | undefined): boolean {
+  try {
+    const now = windowsHolderEvidence(pid);
+    return now.exited || (!!start && !!now.start && now.start !== start);
+  } catch { return false; }
 }
 
 export function holderDead(holder: ConnectorHolder): boolean {
@@ -54,14 +69,10 @@ export function holderDead(holder: ConnectorHolder): boolean {
   if (!c || !Number.isSafeInteger(c.pid) || c.pid <= 0 || typeof c.start !== "string" || !c.start || !isBootIdentity(c.boot)) return false;
   if (process.platform === "win32") {
     if (!/^[1-9]\d{0,19}$/.test(c.start) || BigInt(c.start) > 0xffffffffffffffffn) return false;
-    try {
-      const { boot, start, exited } = windowsHolderEvidence(c.pid);
-      return !!start && (String(boot) !== c.boot || start !== c.start || exited);
-    } catch { return false; }
+    return windowsProcessEnded(c.pid, c.start);
   }
   const boot = bootIdentity()?.toLowerCase();
   const storedBoot = c.boot.toLowerCase();
-  const start = processStartToken(c.pid);
   return (boot !== undefined && boot !== storedBoot) || probeLiveness(c.pid) === "dead" ||
-    (boot === storedBoot && start !== undefined && start !== c.start);
+    (boot === storedBoot && processStartMatches(c.pid, c.start, c.darwinStartMs) === false);
 }

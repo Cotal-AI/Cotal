@@ -129,7 +129,7 @@ jobs:
 
   smoke:
     if: ${{ github.event_name != 'workflow_dispatch' }}
-    needs: [workspace-native, seat-native-linux-x64, seat-native-linux-arm64]
+    needs: [workspace-native, workspace-native-mac, seat-native-linux-x64, seat-native-linux-arm64]
     timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
@@ -333,19 +333,22 @@ jobs:
       - name: Transport liveness unit baseline
         run: pnpm smoke:transport-liveness
 
-  # The Windows identity binding needs an MSVC Developer Command Prompt, so it is built once here and
-  # downloaded by the Windows platforms leg, as windows.yml does. The smoke shards take both
-  # architectures of the Windows and the macOS bindings: their pack suites pack @cotal-ai/workspace
-  # and @cotal-ai/seat, whose prepacks require them all.
+  # Only the Windows platform tests download native helpers. The Mac and Linux tests build
+  # theirs locally. The smoke and pack jobs need both architectures from both builders.
   workspace-native:
     if: ${{ github.event_name != 'workflow_dispatch' }}
     uses: ./.github/workflows/workspace-native.yml
+
+  workspace-native-mac:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    uses: ./.github/workflows/workspace-native.yml
     with:
+      windows: false
       darwin: true
 
   platforms:
     if: ${{ github.event_name != 'workflow_dispatch' }}
-    needs: workspace-native
+    needs: [workspace-native]
     name: platforms (${{ matrix.os }})
     timeout-minutes: 45
     runs-on: ${{ matrix.os }}
@@ -421,16 +424,12 @@ jobs:
           "$HOME\nats-bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build
         run: pnpm build
-      # --keep-going runs every suite in the list and exits 20 if any failed, instead of stopping
-      # at the first. This job's partition is one shard of eight suites on three operating
-      # systems, and a red here costs a whole CI round per suite without it: on 2026-12-20 both
-      # Windows and macOS stopped at the second suite and reported "NEVER RAN — 6 of 8", so two
-      # fixes bought one more suite of visibility per platform and left six still unmeasured. The
-      # job is red either way; the flag only decides whether one round names one failure or all of
-      # them.
+      # --keep-going reports all failures in one run and exits 20 if any suite failed.
       - name: Platform suites
         env:
           COTAL_CI_SUITES: bin/smoke/platform-suites.txt
+          # The preceding build covers every platform pre-script. smoke:ci-suites checks the hooks.
+          PNPM_CONFIG_ENABLE_PRE_POST_SCRIPTS: 'false'
         run: node bin/smoke/shard.mjs 0 1 --keep-going
 
   # Native linux-x64 and linux-arm64 SO_PEERCRED helpers, then one pack on x64
@@ -484,7 +483,7 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' }}
     name: seat pack (assembled)
     timeout-minutes: 20
-    needs: [seat-native-linux-x64, seat-native-linux-arm64, workspace-native]
+    needs: [seat-native-linux-x64, seat-native-linux-arm64, workspace-native, workspace-native-mac]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

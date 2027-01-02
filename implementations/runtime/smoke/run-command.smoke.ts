@@ -492,6 +492,77 @@ const takeoverRun = startedId()!;
   c("show --json still carries the long value whole", amendedRow?.amendments?.at(-1)?.value === long, amendedRow?.amendments?.length);
 }
 
+// ── 6b) an answer to a run whose driver is gone ───────────────────────────────────────────────
+// The driver is a process of its own and is killed while the checkpoint is open. The answer is
+// accepted all the same, so the view has to say that the run did not go on with it.
+{
+  let said = "";
+  const driver = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "../../../bin/cotal.ts"), "run", "start", "--file", CHECKPOINT,
+    "--local", "--space", SPACE, "--admit-read", "none", "--admit-publish", "none"], {
+    cwd: root, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, HOME: home, DO_NOT_TRACK: "1", COTAL_SKIP_CONNECTOR_SEED: "1" },
+  });
+  teardownOnSignal(driver);
+  const gone = new Promise<void>((resolve) => driver.once("exit", () => resolve()));
+  driver.stdout.on("data", (chunk: Buffer) => { said += chunk.toString("utf8"); });
+  driver.stderr.on("data", (chunk: Buffer) => { said += chunk.toString("utf8"); });
+  let rid = "", open = false;
+  for (let i = 0; i < 300 && !open; i += 1) {
+    await wait(200);
+    rid = /starting run (run-[0-9a-f]+) on endpoint/.exec(said)?.[1] ?? "";
+    if (rid === "") continue;
+    const back = await journal(rid).catch(() => undefined);
+    const step = back?.records.findLast((r) => r.record.kind === "step")?.record;
+    const entry = step?.kind === "step" ? step.entry as JournalEntry : undefined;
+    const token = entry?.kind === "checkpoint" && entry.state === "pending" ? entry.requestId : undefined;
+    open = token !== undefined && await asOperator(rid, async ({ nc }) => (await readCheckpointStatus(await openRecordsBucket(nc, SPACE), { endpoint: EP, token }))?.value.state === "waiting");
+  }
+  driver.kill("SIGKILL");
+  await gone;
+  c("a run's driver is killed while its checkpoint is open", open && (await record(rid))?.status?.value.state === "running", said);
+  const key = "/checkpoint:approve#0";
+  reset();
+  await wf(["journal", rid]);
+  c("before the answer the checkpoint needs one, and nothing is said about a missing driver",
+    captured().includes("Needs an answer") && captured().includes("cotal r answer") && !captured().includes("not recorded yet"), captured());
+  reset();
+  await wf(["answer", rid, key], { by: "smoke", value: "7" });
+  c("the answer is accepted with no driver there", captured().includes("Answer accepted"), captured());
+  reset();
+  await wf(["journal", rid]);
+  c("after it the view lists the answer as not recorded yet and offers no second answer",
+    rendered(key, "pending") && !captured().includes("Needs an answer") && !captured().includes("cotal r answer")
+      && lines().some((l) => l.includes(key) && l.includes("not recorded yet") && l.includes("7") && l.includes("smoke")) && !captured().includes("The run acted on"), captured());
+  c("and it says how the run goes on",
+    captured().includes(`The run has not recorded the answer to ${key} yet.`) && captured().includes("Start the manager that had it again, or resume the run."), captured());
+  const row = ((await envelopeOf(["journal", rid]))?.result as { view?: { journal?: Array<JournalRowJson & { state?: string }> } } | undefined)?.view?.journal?.findLast((r) => r.step === key);
+  c("show --json carries the answer on the step's pending row", row?.state === "pending" && row.answer?.value === 7 && row.answer.by === "smoke", row);
+  const again = await wf(["answer", rid, key], { by: "smoke", value: "8" }).then(() => undefined, (e: unknown) => e);
+  c("a second answer is refused as settled", isCommandFailure(again) && again.message.includes("already settled"), again);
+  reset();
+  const resumed = await Promise.race([wf(["resume", rid]).then(() => "completed"), wait(20_000).then(() => "still-paused")]);
+  c("a resume goes on with the first answer and completes the run", resumed === "completed" && captured().includes(`run ${rid}: completed`), { resumed, output: captured() });
+  reset();
+  await wf(["journal", rid]);
+  c("then the answer reads as acted on",
+    lines().some((l) => l.includes(key) && l.includes("answered") && l.includes("7")) && !captured().includes("not recorded yet"), captured());
+  // The hosted view names the command that continues the run; a released run needs no second look.
+  const waitingView = (state: "running" | "released"): RunStatusView => ({ runId: rid, endpoint: EP, spec: {} as never, status: { state } as never,
+    journal: [{ n: 1, kind: "step", step: key, effect: "checkpoint", name: "approve", state: "pending", outcome: "pending", startedAt: 1, asks: "Ship it?", answer: { answerId: "a1", value: 7, by: "smoke", at: 2 } }] });
+  reset();
+  printRunDetail(SPACE, waitingView("running"), { space: SPACE, on: "m".repeat(26) });
+  c("the hosted view offers the resume on the same manager", captured().includes(`cotal r resume ${rid} --space ${SPACE} --on ${"m".repeat(26)}`), captured());
+  reset();
+  printRunDetail(SPACE, waitingView("released"), { space: SPACE });
+  c("a released run is told to resume at once", captured().includes("Resume it, and it goes on with that answer.") && captured().includes(`cotal r resume ${rid} --space ${SPACE}`) && !captured().includes("read the run again first"), captured());
+  const revokedText = (["running", "released"] as const).map((state) => {
+    reset();
+    printRunDetail(SPACE, { ...waitingView(state), revoked: { by: "smoke-operator", reason: "withdrawn" } }, { space: SPACE });
+    return captured();
+  });
+  c("a revoked run keeps its answer and is never told to resume or to start its manager again",
+    revokedText.every((text) => text.includes(`The answer to ${key} is saved, but the run's admission is revoked`) && !/resume the run|resume it|cotal r resume|start the manager/i.test(text)), revokedText);
+}
+
 // ── 6a) a race names the branch it took, and a losing branch's answer is not acted on ─────────
 // F380: run show listed every answered pause as acted on and named no race winner, and an answer a
 // losing branch's pause accepted before it was cancelled was listed nowhere.
@@ -1323,6 +1394,7 @@ const takeoverRun = startedId()!;
       epoch: 1, state: "ready", observedSpecRevision: spec,
     })));
     const seen: string[] = [];
+    let late = false;
     const sub = fixture.subscribe(`cotal.${openSpace}.ep.>`);
     const answering = (async () => {
       for await (const msg of sub) {
@@ -1331,10 +1403,17 @@ const takeoverRun = startedId()!;
         seen.push(parsed.command);
         if (parsed.command !== "describe") continue;
         const req = JSON.parse(new TextDecoder().decode(msg.data)) as { id?: unknown };
+        if (late && seen.filter((command) => command === "describe").length > 1) continue;
+        if (late) await wait(7_000);
         fixture.publish(deriveReplySubject(openSpace, parsed, { instanceId: instance, epoch: 1 }), new TextEncoder().encode(JSON.stringify({
           v: 1, id: req.id, ok: true,
           data: { public: true, descriptor: { endpoint: "manager", owner: "open", clusters: [{ digest: cluster.closureDigest, commands: ["run-ps"] }] } },
         })));
+        if (!late) continue;
+        // The reads after this answer then get none until the command's own time is over.
+        await fixture.flush();
+        openBroker.kill("SIGSTOP");
+        setTimeout(() => openBroker.kill("SIGCONT"), 4_000);
       }
     })();
     await fixture.flush();
@@ -1365,6 +1444,16 @@ const takeoverRun = startedId()!;
       isCommandFailure(already) && already.code === "OPERATION_FAILED" && already.remedy === "a read changes nothing, so it is safe to run again"
       && seen.filter((command) => command === "run-ps").length === 4,
       { seen, remedy: isCommandFailure(already) ? already.remedy : already });
+    late = true;
+    seen.length = 0;
+    const unread = await listed({ json: true });
+    late = false;
+    c("a manager that answers so late that its contract cannot be read any more fails the verb by name, and nothing was sent",
+      isCommandFailure(unread) && unread.outcome === "failed" && unread.code === "OPERATION_FAILED"
+      && unread.message === "the manager's contract could not be read within 10 seconds, so the request was not sent"
+      && unread.remedy === "nothing changed, so it is safe to run the same command again"
+      && !seen.includes("run-ps"), { seen, unread: isCommandFailure(unread) ? { message: unread.message, native: unread.native } : String(unread) });
+    await wait(1_500);
     const malformed = await envelopeOf(["ps"], { server: openServers, space: openSpace, endpoint: "not_dns" });
     c("a name that is not DNS-shaped lists nothing and says the view holds no run record",
       (malformed?.result as { items?: unknown[] } | undefined)?.items?.length === 0
@@ -1431,7 +1520,7 @@ Kvm.prototype.open = async function (...args) {
 
 // The sentinel: a skipped block above would exit green while running fewer cells than the suite
 // declares, and a count is the only reader that can see that.
-const DECLARED = 176;
+const DECLARED = 189;
 if (ok + fail !== DECLARED) {
   fail += 1;
   console.error(`  ✗ FAIL: the suite declares ${DECLARED} cells but ran ${ok + fail - 1}`);

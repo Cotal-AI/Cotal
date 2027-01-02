@@ -1,0 +1,2 @@
+# A space of an account whose name an entry added by hand has: what the app is told, and the one yes that gives the name away.
+smoke:taken-space-name

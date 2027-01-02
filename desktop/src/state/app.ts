@@ -3,7 +3,7 @@ import { Bridge, codeOf, uncertain } from "../lib/bridge";
 import type { Native } from "../lib/native";
 import { Operations, progressing, type Page } from "../lib/operations";
 import { Store } from "../lib/store";
-import { approvalUrl, canonicalProvider, COTAL_CLOUD_IDP, hasDashboard, holdsSignIn, hostOf, isCotalCloudIdp, machinesUrl, onboardingLink, sameProvider } from "../model";
+import { approvalUrl, canonicalProvider, COTAL_CLOUD_IDP, hasDashboard, holdsSignIn, hostOf, isCotalCloudIdp, machinesUrl, onboardingLink, sameProvider, type Frame } from "../model";
 import type { RemainingComputerSpaces, ServiceAction } from "../service-manage";
 import { accountsOf, refusedConnectors, type Status } from "../space-rows";
 import { releaseUrl, serviceInstall, serviceUpdates } from "../updates";
@@ -12,6 +12,7 @@ import { Accounts } from "./accounts";
 import { Agents } from "./agents";
 import { Approvals } from "./approvals";
 import { Apps } from "./apps";
+import { Cloud } from "./cloud";
 import type { Context, Facts } from "./context";
 import { Fixes } from "./fixes";
 import { FullAccess } from "./full-access";
@@ -59,6 +60,7 @@ export class App implements Context {
   readonly agents: Agents;
   readonly presence: Presence;
   readonly fullAccess: FullAccess;
+  readonly cloud: Cloud;
   readonly logs: Logs;
   readonly updates: Updates;
   readonly home: Home;
@@ -93,6 +95,7 @@ export class App implements Context {
     this.agents = new Agents(this, this.service);
     this.presence = new Presence(this);
     this.fullAccess = new FullAccess(this);
+    this.cloud = new Cloud(this, this.service, url => this.browse(url));
     this.logs = new Logs(this);
     this.updates = new Updates(this, this.service);
     this.home = new Home(this, this.service, this.spaces, () => this.update());
@@ -220,9 +223,13 @@ export class App implements Context {
   }
   openDashboard(anywhere = false): void {
     const page = this.dashboard(anywhere);
-    if ("url" in page) this.browse(page.url);
-    else { this.open("home"); this.tell(page.why); }
+    if ("url" in page && !this.cloud.takes(page.url)) return this.browse(page.url);
+    // How it goes stands on Home.
+    if (anywhere || !("url" in page)) this.open("home");
+    if ("url" in page) void this.cloud.open(page.url); else this.tell(page.why);
   }
+  /** Whether that page opens in the app itself. */
+  dashboardIsHere(): boolean { const page = this.dashboard(); return "url" in page && this.cloud.takes(page.url); }
 
   browse(url: string): void { void this.native.invoke("open_browser", { url }).catch(error => this.tell(String(error), true)); }
 
@@ -376,6 +383,7 @@ export class App implements Context {
       native.listen("desktop-presence-error", tell(true)),
       native.listen("desktop-open-settings", () => this.open("settings")),
       native.listen("desktop-open-dashboard", () => this.openDashboard(true)),
+      native.listen<Frame>("desktop-cloud-closed", said => { this.open("home"); this.cloud.closed(said); }),
       native.listen("desktop-stop-service", () => this.ask("stop")),
       native.listen("desktop-update", view => this.updates.pushed(view)),
       native.listen("desktop-update-service", record => this.updates.recorded(record as never)),

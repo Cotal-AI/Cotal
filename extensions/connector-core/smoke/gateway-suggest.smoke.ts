@@ -2,7 +2,7 @@
  *  left out, and an explicit empty list alone is the baseline request. The tool and field text are the approved wording. */
 import assert from "node:assert/strict";
 import { CONVERSATION_BASELINE } from "@cotal-ai/core";
-import { ApprovalRequired, type GatewayHost, type GatewayOptions } from "../src/gateway.js";
+import { alreadyConnected, ApprovalRequired, type GatewayConnection, type GatewayHost, type GatewayOptions } from "../src/gateway.js";
 import { inProcessGatewayTools } from "../src/gateway-inproc.js";
 
 const ID = "a".repeat(26);
@@ -76,4 +76,16 @@ check("the field text keeps the old sentence word for word and appends the appro
   fieldOf(stock) === FIELD_OLD + FIELD_NEW);
 check("without the opt-in neither text changes",
   !description({ selection: true }).includes("already ticked") && fieldOf({ selection: true }) === FIELD_OLD);
+
+// An agent that is not told the price disconnects as a clean-up step, and the person has to approve it again.
+const leave = (savedApproval?: GatewayHost["savedApproval"]) => inProcessGatewayTools(savedApproval ? { ...host, savedApproval } : host, "fixture", stock)
+  .find((t) => t.name === "cotal_disconnect")!.description;
+const native = leave(async () => undefined);
+check("a native disconnect says that the next connect needs the person's approval again", native.includes("its next cotal_connect there needs their approval again"));
+check("a native disconnect says that a restart keeps the approval and names the tool for a hung connection",
+  native.includes("Do not call it before a restart or as a clean-up step") && native.includes("keeps its approval") && native.includes("call cotal_reconnect instead"));
+check("a gateway without saved approvals promises and threatens none", !leave().includes("approval"));
+const second = alreadyConnected("this conversation", { id: "held", agent: { displayName: "probe" }, config: { space: "demo" } } as unknown as GatewayConnection).message;
+check("a second connect names the connection to use and what a disconnect gives up",
+  second.includes("with connection_id held. Use that connection_id.") && second.includes("that gives up any approval the person gave for it"));
 console.log(`gateway-suggest: ${count} checks passed`);

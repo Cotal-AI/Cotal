@@ -15,6 +15,10 @@
  * down before the stops ran, and the control retires connections whose transport is UP, which was
  * fast before and must stay fast and still drain.
  *
+ * Parts 3 and 4 restart the broker itself. It loses what it keeps only in memory, the presence and membership stores, and in
+ * a space with credentials no agent may create them. A running Manager creates them again once it is connected, and a
+ * starting Manager does it before its first write.
+ *
  * Needs nats-server on PATH.
  * Run: pnpm smoke:serve-stop-outage
  */
@@ -24,7 +28,8 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { createSpaceAuth, mintCreds, newIdentity, setupSpaceStreams } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { createSpaceAuth, dialerFor, membershipBucket, mintCreds, newIdentity, presenceBucket, setupSpaceStreams, standaloneConnectOpts } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { bootBroker } from "./_boot-broker.js";
@@ -38,9 +43,9 @@ const check = (name: string, cond: boolean, detail?: unknown): void => {
   console.log(`  ✗ FAIL  ${name}${detail === undefined ? "" : `: ${JSON.stringify(detail)}`}`);
 };
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const until = async (pred: () => boolean, ms: number): Promise<boolean> => {
+const until = async (pred: () => boolean | Promise<boolean>, ms: number): Promise<boolean> => {
   const end = Date.now() + ms;
-  while (Date.now() < end) { if (pred()) return true; await wait(50); }
+  while (Date.now() < end) { if (await pred()) return true; await wait(50); }
   return pred();
 };
 
@@ -84,7 +89,8 @@ const stepsOf = (inside: Inside): Step[] => [
 const OUTAGE_MS = 8_000;
 const space = `serve-stop-${randomUUID().slice(0, 8)}`;
 const auth = await createSpaceAuth(space);
-const { servers: BROKER, stop: stopBroker } = await bootBroker(auth);
+const broker = await bootBroker(auth);
+const BROKER = broker.servers;
 const relayPort = await pickFreePort();
 const proxy = relay(Number(new URL(BROKER).port), relayPort);
 const roots: string[] = [];
@@ -138,9 +144,45 @@ try {
     check(`2.${i + 1} retiring a ${s.label} connection whose transport is up is fast and drains it`, ctlMs < OUTAGE_MS / 2 && s.nc.isClosed(), { ctlMs, closed: s.nc.isClosed() });
   }
   await ctl.stop({ withAgents: true });
+
+  console.log("\n3. the broker restarts under a running Manager");
+  const stores = [`KV_${presenceBucket(space)}`, `KV_${membershipBucket(space)}`];
+  /** Which of the two stores the broker has, asked beside the relay. Any refusal other than "stream not found" ends the suite. */
+  const held = async (): Promise<string[]> => {
+    const nc = await dialerFor(BROKER)({ servers: BROKER, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "provisioner"), tls: false }) });
+    try {
+      const jsm = await jetstreamManager(nc), found: string[] = [];
+      for (const stream of stores) {
+        try { await jsm.streams.info(stream); found.push(stream); }
+        catch (e) { if (!/stream not found/.test(String(e))) throw e; }
+      }
+      return found;
+    } finally { await nc.close(); }
+  };
+  const onRoster = (manager: Manager): boolean => {
+    const ep = manager["ep"];
+    return ep.presenceView().state === "current" && ep.getRoster().some((peer) => peer.card.id === ep.ref().id && peer.status !== "offline");
+  };
+  const back = await bootManager();
+  check("3.1 SETUP: the broker has both stores, and the Manager is on the roster", (await held()).length === 2 && await until(() => onRoster(back), 10_000), await held());
+  proxy.cut();
+  await broker.interrupt(async () => {});
+  check("3.2 SETUP: the restarted broker has neither store", (await held()).length === 0, await held());
+  proxy.restore();
+  check("3.3 the Manager creates both stores again once it is connected", await until(async () => (await held()).length === 2, 30_000), await held());
+  check("3.4 and it is on the roster again", await until(() => onRoster(back), 30_000), back["ep"].presenceView());
+  await back.stop({ withAgents: true });
+
+  console.log("\n4. the broker restarted while no Manager ran");
+  await broker.interrupt(async () => {});
+  check("4.1 SETUP: the restarted broker has neither store", (await held()).length === 0, await held());
+  const next = await bootManager();
+  check("4.2 the next Manager starts, and both stores are there", (await held()).length === 2, await held());
+  check("4.3 and it is on the roster", await until(() => onRoster(next), 10_000), next["ep"].presenceView());
+  await next.stop({ withAgents: true });
 } finally {
   proxy.close();
-  await stopBroker();
+  await broker.stop();
   for (const r of roots) rmSync(r, { recursive: true, force: true });
 }
 console.log(failed === 0

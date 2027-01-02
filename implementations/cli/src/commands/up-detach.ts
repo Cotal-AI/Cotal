@@ -26,10 +26,13 @@ import {
   assertUserAuthInfo,
   authDir,
   soleSpaceOf,
+  hasPinnedIdp,
   hasUserAuthState,
+  retainedLegacyBroker,
   listSpaceAccounts,
   canonicalRoot,
   findMesh,
+  forgetManagerMaxSessions,
   findPreparedSpace,
   homeCotalDir,
   getCurrent,
@@ -422,6 +425,8 @@ export async function serveReadyListener(l: {
   // Read the prior host and session limit before replacing the registry entry on resume.
   const attachHost = attachHostFor(space, l.host);
   const maxSessions = maxSessionsFor(space, l.maxSessions);
+  // A ceiling named now counts, also when an earlier manager changed it with `cotal manager set`.
+  if (l.maxSessions !== undefined) forgetManagerMaxSessions({ root: cotalRoot(), space });
   const serve = setup?.serve;
   try {
     recordOurMesh({
@@ -689,8 +694,14 @@ export async function assertBrokerAddressFree(server: string, command: Parameter
   });
 }
 
+/** Whether the stack without a journal in `root` last ran `space` with user auth, as its broker file and the IdP pinned in its
+ *  user-auth state say. A start that names no mode then starts with user auth, under that IdP. */
+export function lastRanWithUserAuth(root: string, space: string): boolean {
+  return readStackJournal(root, true) === undefined && retainedLegacyBroker(root)?.open === false && hasPinnedIdp(root, space);
+}
+
 /** THE FLIP: a start without `--user-auth` must never boot a broker over a root whose space has
- *  user-auth state on disk. `--open` would serve the space's existing JetStream store to anyone and
+ *  user-auth state on disk. {@link lastRanWithUserAuth} names the start that takes user auth over instead. `--open` would serve the space's existing JetStream store to anyone and
  *  re-record the mesh "open" over its user entry; a static start would boot without the callout that
  *  state belongs to. Refused before the store, the space claim or the trust is touched, so the
  *  refusal is a refusal and not an unconfirmed outcome. authSetup keeps the same rule for the
@@ -700,7 +711,7 @@ export function refuseStartOverUserState(open: boolean, userAuth: boolean, space
   const stateDir = userAuthStateDir(cotalRoot(), space);
   throw localDiagnostic(new CommandFailure("refused", "CONFLICT", `space "${space}" has user auth enabled (state under ${stateDir})${open ? ", and --open would serve its streams without auth" : ""}; nothing was started`, {
     target: { root: cotalRoot(), space },
-    remedy: `${open ? "replace --open with --user-auth" : "add --user-auth"} to start it with user auth, or remove ${shellWord(stateDir)} deliberately to disable user auth (existing logins and grants die with it)`,
+    remedy: `${!hasPinnedIdp(cotalRoot(), space) ? `no IdP is pinned there: run ${codeSpan(`${displayCmd()} up --user-auth --idp <auth base URL>`)}` : open ? "replace --open with --user-auth" : "add --user-auth"} to start it with user auth, or remove ${shellWord(stateDir)} deliberately to disable user auth (existing logins and grants die with it)`,
   }));
 }
 

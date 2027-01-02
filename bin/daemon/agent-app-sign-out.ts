@@ -52,7 +52,8 @@ const running = (rows: readonly HostedAgents[] | undefined, app: string): AppSig
 
 type SignOutInventory = { readonly rows?: readonly HostedAgents[]; readonly notice?: string };
 
-function unconfirmedSupervisor(root: string, space: string): boolean {
+/** Whether a Manager that was started in a terminal may still run for a space. */
+export function unconfirmedSupervisor(root: string, space: string): boolean {
   return localProcessPathCandidates(MANAGER_PIDFILE, { root, space }).some(file => {
     try {
       const record = readContainedRecord(root, file);

@@ -20,7 +20,8 @@ import { renderScheduledTask, scheduledTaskName } from "../daemon/install-win32.
 import { holdLifetime, observeLifetimeRecord, processBirth } from "../daemon/lifetime.js";
 import { manageDesktopService, restartDesktopService } from "../daemon/service-manage.js";
 import { startInstalled, stopInstalled } from "../daemon/service-stop.js";
-import { windowsGenerationLifecycle } from "../daemon/update-generation-win32.js";
+import { nextWindowsGeneration, windowsGenerationLifecycle } from "../daemon/update-generation-win32.js";
+import { automaticUpdateOutsideDaemon } from "../daemon/update-scope.js";
 import { cleanWindowsUpdate, renderWindowsUpdateTask } from "../daemon/update-windows.js";
 import { WINDOWS_TASK_NO_LIMIT } from "../daemon/update-handoff-limit.js";
 import { captureWindowsAutomaticActivation } from "../daemon/update-windows-activation.js";
@@ -274,6 +275,27 @@ async function stoppedServiceStaysStopped() {
   });
 }
 
+type Ending = "the old service ends" | "a person stopped it meanwhile" | "the timer was faster" | "the old service lives on";
+
+/** After an automatic update the helper waits for the old service and starts the next one. */
+async function helperStartsTheNext(what: Ending) {
+  const home = join(root, `next-${what.replaceAll(" ", "-")}`), paths = daemonPathsFor(home), task = serviceFixture(paths, home);
+  const service = await startStubborn(home, "true");
+  try {
+    return await withTaskScheduler(task, async scheduler => {
+      const next = await nextWindowsGeneration(paths);
+      const began = performance.now(), started = next.start(what === "the old service lives on" ? 4_000 : 60_000);
+      await delay(2_000);
+      const early = scheduler.mutations.length;
+      if (what === "a person stopped it meanwhile") writeSecretFile(join(paths.state, "service-stopped-by-you"), "stopped\n");
+      if (what !== "the timer was faster" && what !== "the old service lives on") scheduler.instances = 0;
+      if (what !== "the old service lives on") await service.end();
+      await started;
+      return { early, mutations: [...scheduler.mutations], lives: service.lives(), took: performance.now() - began };
+    });
+  } finally { await service.end(); }
+}
+
 async function desktopRestartsStoppedService() {
   const home = join(root, "desktop-restart-stopped");
   const paths = daemonPathsFor(home);
@@ -365,6 +387,10 @@ async function interruptedActivation(home: string) {
   writeSecretFile(receipt, JSON.stringify({ v: 1, nonce, name, source, argv, bootId, failures: 0,
     sha256: createHash("sha256").update(bytes).digest("hex"), revoked: true, env: {},
     owner: { pid: process.pid, start: "0", bootId }, drained: true, done: true }));
+  const finished = automaticUpdateOutsideDaemon();
+  writeSecretFile(receipt, readFileSync(receipt, "utf8").replace('"done":true', '"done":false'));
+  const unfinished = automaticUpdateOutsideDaemon();
+  writeSecretFile(receipt, readFileSync(receipt, "utf8").replace('"done":false', '"done":true'));
   writeSecretFile(join(home, "update-attempt.json"), JSON.stringify({ version: targetVersion, failures: 0, result: "updated", next: now }));
   const activation = activationRecord(home);
   writeSecretFile(activation, JSON.stringify({ v: 1, nonce, install: "verified", source: sourceVersion, target: sourceVersion,
@@ -376,7 +402,7 @@ async function interruptedActivation(home: string) {
     scheduler.instances = 0;
     const custody = cleanWindowsUpdate();
     assert.ok(!existsSync(receipt) && !existsSync(source), "cleanup must retire its own updater task files");
-    return { custody, activation: readActivation(home).activation, mutations: [...scheduler.mutations] };
+    return { custody, activation: readActivation(home).activation, mutations: [...scheduler.mutations], finished, unfinished, gone: automaticUpdateOutsideDaemon() };
   }, name);
 }
 
@@ -456,7 +482,10 @@ try {
   await cell("the Windows generation watcher honors the deferred activation", watcherLeavesOldServiceRunning,
     result => result.waiting && result.restarts === 0);
   await cell("s5-9: cleanup resolves a dead helper's activation without enabling an ambiguous disabled task", () => interruptedActivation(home),
-    result => result.custody === "completed" && result.activation === "interrupted" && result.mutations.length === 0);
+    result => result.custody === "completed" && result.activation === "interrupted" && result.mutations.length === 0
+      && result.finished && !result.unfinished && !result.gone);
+  for (const what of ["the old service ends", "a person stopped it meanwhile", "the timer was faster", "the old service lives on"] as const) await cell(`after an automatic update: ${what}`, () => helperStartsTheNext(what),
+    result => result.early === 0 && result.mutations.join() === (what === "the old service ends" ? "/Run" : "") && result.lives === (what === "the old service lives on") && result.took < 50_000);
   await cell("a completed Stop refuses CLI Restart and automatic activation without changing the disabled task", stoppedServiceStaysStopped,
     result => !result.enabled && result.mutations.length === 0 && result.lines.some(line => line.includes("you stopped the background service; it was not started")));
   await cell("confirmed Settings Restart starts a stopped service and clears the stop marker", desktopRestartsStoppedService,

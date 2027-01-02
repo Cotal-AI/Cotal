@@ -525,7 +525,7 @@ console.log("PASS a move that finds the Manager held or closed at the fence send
   assert.equal(refusedBeforeSend(connect), true, "the connection the broker refuses is a refusal before a send");
   assert.equal(refusedBeforeSend(exchange), true, "the exchange the auth service refuses is a refusal before a send");
   assert.equal(refusedBeforeSend(exchange.replace("✗ ", "")), true, "the exchange text without its leading mark is the same refusal");
-  assert.equal(refusedBeforeSend("unavailable: manager is in preserving mode; new lifecycle/control work is fenced"), false, "a typed fence refusal is a reply, not a thrown refusal, and is not matched here");
+  assert.equal(refusedBeforeSend("unavailable: manager is in preserving mode: it is being replaced or stopped, and takes no new requests until that is done"), false, "a typed fence refusal is a reply, not a thrown refusal, and is not matched here");
   assert.equal(refusedBeforeSend(exchange.replace("is not registered", "is not open")), false, "another gate verdict is not a gap and must fail the cell");
   assert.equal(refusedBeforeSend(exchange.replace("not registered", "not this owner's")), false, "a Manager that is not this owner's must fail the cell");
   assert.equal(refusedBeforeSend(exchange.replace('view "manager-caller"', 'view "admin"')), false, "another view must fail the cell");

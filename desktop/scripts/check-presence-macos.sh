@@ -33,7 +33,7 @@ end run
 APPLESCRIPT
 /usr/sbin/screencapture -x "$out/dmg-layout.png"
 /usr/bin/ditto "$mount/Cotal.app" "$app"
-hdiutil detach "$mount" -quiet
+bash desktop/scripts/detach-image.sh "$mount"
 /usr/bin/open "$app"
 for i in $(seq 1 40); do
   if pgrep -f '^/Applications/Cotal.app/Contents/MacOS/cotal-desktop' > /dev/null; then break; fi
@@ -44,12 +44,23 @@ pid=$(pgrep -f '^/Applications/Cotal.app/Contents/MacOS/cotal-desktop')
 # NSRunningApplication's public activationPolicy and CGWindowList independently verify foreground type and a window.
 cat > "$out/query.swift" <<'SWIFT'
 import AppKit
-let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "ai.cotal.desktop")
-guard apps.count == 1, apps[0].activationPolicy == .regular else { fatalError("Cotal is not one regular Dock application") }
-let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as! [[String: Any]]
-guard windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? Int32) == apps[0].processIdentifier && ($0[kCGWindowLayer as String] as? Int) == 0 }) else { fatalError("No visible Cotal window") }
-guard apps[0].isActive else { fatalError("Shown Cotal application did not regain focus") }
-print("regular activation policy, active application and visible top-level window", apps[0].processIdentifier)
+func copies() -> [NSRunningApplication] { NSRunningApplication.runningApplications(withBundleIdentifier: "ai.cotal.desktop") }
+func missing() -> String? {
+  let apps = copies()
+  guard apps.count == 1, apps[0].activationPolicy == .regular else { return "Cotal is not one regular Dock application" }
+  let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+  guard windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? Int32) == apps[0].processIdentifier && ($0[kCGWindowLayer as String] as? Int) == 0 }) else { return "No visible Cotal window" }
+  return apps[0].isActive ? nil : "Shown Cotal application did not regain focus"
+}
+// A slow machine can need much longer than a fast one to open the app, so all three facts have a minute to become true.
+let end = Date().addingTimeInterval(60)
+while let fault = missing() {
+  guard Date() < end else { fatalError("\(fault) after a minute. Copies of Cotal that run: \(copies().count)") }
+  // NSRunningApplication reads a change only while the run loop turns.
+  RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+  Thread.sleep(forTimeInterval: 0.3)
+}
+print("regular activation policy, active application and visible top-level window", copies().first?.processIdentifier ?? 0)
 SWIFT
 sleep 4
 swift "$out/query.swift" | tee "$out/visible-before.txt"

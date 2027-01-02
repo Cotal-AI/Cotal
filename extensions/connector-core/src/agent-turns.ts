@@ -4,7 +4,6 @@
  *  state a suite reaches into, and one forwarder per member called from outside the family. */
 import {
   assertLifecycleToken,
-  type EpCaller,
   type ControlReply,
   turnNoticeFilter,
   renderOnceTask,
@@ -17,6 +16,7 @@ import {
   exitOnceSeat,
   onOnceHandoffTimeout,
   onceHandoffState,
+  onceMarked,
   sealOnceHandoff,
   stopOnceHandoffTimer,
 } from "./once.js";
@@ -367,10 +367,10 @@ export class AgentTurns {
       if (uid === this.onceUid() && sealOnceHandoff(uid, goalId)) void this.reportUnconfirmed(goalId);
     });
     if (!this.turnNoticeArmed) {
-      let caller: EpCaller;
-      try { caller = this.port.call.serviceRailCaller(); }
+      let notices: string;
+      try { notices = turnNoticeFilter(this.config.space, this.config.managerInstanceId!, this.port.call.serviceRailCaller()); }
       catch (e) { this.log(`the run-turn relay cannot name this seat's reply rail (${(e as Error).message}); no turn will reach this seat`); return; }
-      this.port.call.tap(() => this.requestTurnPull(), turnNoticeFilter(this.config.space, this.config.managerInstanceId!, caller));
+      this.port.call.tap(() => this.requestTurnPull(), notices);
       this.turnNoticeArmed = true;
     }
     this.requestTurnPull();
@@ -439,6 +439,8 @@ export class AgentTurns {
         const once = t.once ? { spawner: onceSpawner(t.payload) } : undefined;
         const surfaced = once !== undefined && onceHandoffState(this.onceUid(), t.goalId) === "confirmed";
         this.activeTurns.set(t.goalId, { goalId: t.goalId, payload: t.payload, acceptedAt: t.acceptedAt, ...(t.deadlineAt !== undefined ? { deadlineAt: t.deadlineAt } : {}), ...(once ? { once } : {}), surfaced });
+        // An earlier process of this seat took it: the claim finds that mark, ends the handoff and reports it.
+        if (once !== undefined && !surfaced && onceMarked(this.options.onceMarks, this.onceUid(), t.goalId)) { this.claimTurns([t.goalId]); continue; }
         if (!surfaced) fresh += 1;
         if (once !== undefined && !surfaced && this.options.onceClaimBound) this.boundOnceClaim(t.goalId);
       }

@@ -23,12 +23,15 @@ export interface ServedStep {
   stopOnAccepted?: boolean;
   /** Retry a positively unexecuted unavailable authority check within the original deadline. */
   retryUnavailable?: boolean;
+  /** Until when to ask again after a Manager answered `unavailable` and that nothing ran, as while it is still taking over
+   *  the agent. Silence is not such an answer. */
+  refusedUntil?: number;
   now: () => number;
 }
 
 /** The step's own deadline came while its request was not served. Its pause ends at that instant and decides the outcome. */
 export class StepDue extends Error {
-  constructor() { super("the step's deadline came before its Manager served the request"); }
+  constructor(answer = "") { super(`the step's deadline came before its Manager served the request${answer && `: ${answer}`}`); }
 }
 
 /** Whether nobody received the request, so nothing ran (SPEC 13.3), or nobody answered a describe, which only reads. */
@@ -81,9 +84,11 @@ export async function whenServed<T extends ResolvedService | EpAttributedReply>(
       error = err;
     }
     const refusal = answer && "reply" in answer ? answer.reply.error : error;
-    if (step.retryUnavailable && typeof refusal === "object" && refusal !== null &&
+    if ((step.retryUnavailable || answer !== undefined && step.refusedUntil !== undefined) && typeof refusal === "object" && refusal !== null &&
         "code" in refusal && refusal.code === "unavailable" && "outcome" in refusal && refusal.outcome === "not-executed") {
-      await delay(Math.max(0, Math.min(backoff, rest())));
+      const left = step.retryUnavailable ? rest() : step.refusedUntil! - step.now();
+      if (left <= 0) throw new StepDue(answer && "reply" in answer ? answer.reply.error?.message : undefined);
+      await delay(Math.min(backoff, left));
       backoff = Math.min(1_000, backoff * 2);
       continue;
     }

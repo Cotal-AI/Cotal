@@ -86,7 +86,7 @@ function bytes(root, file, limit = LIMIT) {
 }
 const failure = error => ({ state: error?.code === 'ENOENT' ? 'missing' : error?.code === 'ETIMEDOUT' || error?.name === 'AbortError' ? 'timeout' : 'error', error: clean(error?.code === 'ERR_ASSERTION' ? error.message : error?.code ?? error?.message ?? 'diagnostic error') });
 
-export function inspectInstalledUpdateRoute(pkg, platform = process.platform) {
+export function inspectInstalledUpdateRoute(pkg) {
   const pkgRoot = realpathSync.native(resolve(pkg));
   directory(pkgRoot);
   const pkgManifestBytes = bytes(pkgRoot, join(pkgRoot, 'package.json'));
@@ -94,18 +94,7 @@ export function inspectInstalledUpdateRoute(pkg, platform = process.platform) {
   assert.equal(pkgManifest.name, 'cotal-ai', 'unexpected package');
   assert.match(pkgManifest.version, /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/);
   const packageManagerRecordVersion = pkgManifest.version;
-  if (platform === 'win32') {
-    return {
-      name: pkgManifest.name,
-      version: packageManagerRecordVersion,
-      selectedCliVersion: packageManagerRecordVersion,
-      packageManagerRecordVersion,
-      updateRoute: 'in-place',
-    };
-  }
-  const modulesDir = dirname(pkgRoot);
-  const libDir = dirname(modulesDir);
-  const storeRoot = join(libDir, '.cotal-generations');
+  const storeRoot = join(dirname(dirname(pkgRoot)), '.cotal-generations');
   const activeName = `.active-${createHash('sha256').update(pkgRoot).digest('hex')}.json`;
   const activePath = join(storeRoot, activeName);
   let activeText;
@@ -226,7 +215,7 @@ async function capture(options) {
   if (options.plan?.globalRoot) for (const name of ['.cotal-update.lock', '.cotal-update-child']) await file(name, options.plan.globalRoot, join(options.plan.globalRoot, name));
   else report.observations.push({ kind: 'global-update-owner', state: 'unavailable', reason: 'plan.globalRoot not supplied' });
   await add('installed-version', () => {
-    const value = inspectInstalledUpdateRoute(options.pkg, options.platform ?? process.platform);
+    const value = inspectInstalledUpdateRoute(options.pkg);
     return {
       state: 'archived',
       version: value.version,

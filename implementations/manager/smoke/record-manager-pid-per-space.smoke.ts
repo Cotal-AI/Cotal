@@ -14,14 +14,16 @@
  *     record is reclaimed as the manager records itself.
  *  3. A LIVE pre-upgrade record is refused rather than overwritten. The old code overwrote it and
  *     orphaned that manager; refusing is the only answer that does not lose a running process.
+ *  4. A managed child that is still starting already carries the marker: its start can wait for the
+ *     delivery daemon, and `cotal up` starts that daemon only beside a marked manager.
  *
  * Run: pnpm smoke:record-manager-pid-per-space
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalLocalProcessPath, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_PIDFILE } from "@cotal-ai/workspace";
-import { recordManagerPid } from "../src/commands.js";
+import { claimStartingManager, recordManagerPid } from "../src/commands.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 const { check, finish, passed, failed } = createSuite();
@@ -86,6 +88,29 @@ try {
     }
     check("...and nothing was written over it", readFileSync(join(root, ".cotal", "manager.pid"), "utf8") === String(process.pid));
     check("...and no canonical record was left behind by the refused start", !existsSync(record(MANAGER_PIDFILE, root, "alpha")), children(root));
+  }
+
+  console.log("\n4) a managed child that is still starting is already marked");
+  {
+    const root = makeRoot("starting");
+    const ctx = { root: realpathSync(root), space: "alpha" };
+    const pidPath = record(MANAGER_PIDFILE, ctx.root, "alpha"), marker = record(MANAGER_DELIVERY_AWARE_MARKER, ctx.root, "alpha");
+    const releaseStarting = claimStartingManager(ctx);
+    check("the starting slot and the marker name this process", readFileSync(pidPath, "utf8") === String(process.pid)
+      && readFileSync(marker, "utf8") === String(process.pid), children(root));
+    const releaseSettled = recordManagerPid(ctx.root, "alpha");
+    releaseSettled();
+    releaseStarting();
+    check("releasing the settled record and the starting slot leaves neither", !existsSync(pidPath) && !existsSync(marker), children(root));
+    if (process.platform !== "win32") {
+      const outside = join(root, "outside.txt");
+      writeFileSync(outside, "not yours");
+      symlinkSync(outside, marker);
+      let refused = false;
+      try { claimStartingManager(ctx); } catch { refused = true; }
+      check("a link at the marker refuses the start and frees the slot", refused && !existsSync(pidPath)
+        && readFileSync(outside, "utf8") === "not yours", children(root));
+    }
   }
 } finally {
   for (const root of roots) rmSync(root, { recursive: true, force: true });

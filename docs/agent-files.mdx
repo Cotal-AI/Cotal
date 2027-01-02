@@ -194,6 +194,8 @@ Definition sends no announcement unless `announce` names a channel.
 With `announce: <channel>`, the announcement goes only to that channel.
 A team channel limits the notice to the peers working there; the notice is not a request or authorization for other peers to spawn the persona.
 `cotal_personas` lists and shows the catalog over the wire with spawn capability and ownership checks.
+In a space with sign-in, only the identity that saved a persona on a Manager, or an admin, can start it by name.
+Your terminal and each of your agents are separate identities, so the refusal names the one that saved it.
 The local `cotal persona` command and legacy `cotal personas list` read the workspace catalog.
 Spawning a missing name fails.
 

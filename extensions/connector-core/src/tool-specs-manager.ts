@@ -76,16 +76,25 @@ type RunTarget = { endpoint?: string; instance?: string };
 type RunStatusArgs = RunTarget & { runId: string };
 type RunListArgs = RunTarget & { page?: z.infer<typeof runPageArg> };
 
+/** What a caller does when the run took an answer and its journal does not hold it yet. */
+const unrecordedAnswers = (runId: string, steps: Array<string | undefined>, revoked: boolean, instance?: string): string => revoked
+  ? `The answer to ${steps.join(", ")} is saved, but the run's admission is revoked, so the run is not resumed or taken back.`
+  : `The run has not recorded the answer to ${steps.join(", ")} yet. A running driver does that within seconds, so read the status again first. ` +
+    `If this stays, nothing may be driving the run: the manager that had it has to start again, or cotal_run(verb="resume", runId="${runId}"${instance ? `, instance="${instance}"` : ""}) continues it.`;
+
 async function readRunStatus(agent: MeshAgent, _config: AgentConfig, a: RunStatusArgs): Promise<ToolResult> {
   try {
     const reply = await agent.run("status", { runId: a.runId, endpoint: a.endpoint }, a.instance);
     if (!reply.ok) return err(renderRunRefusal("status", reply));
-    const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string; errorCode?: string; errorMessage?: string }> };
+    const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; revoked?: unknown; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; state?: string; outcome?: string; asks?: string; addressee?: string; answer?: unknown; errorCode?: string; errorMessage?: string }> };
+    // A pause takes its answer before the run's driver records the step.
+    const waiting = v.status?.state === "completed" || v.status?.state === "failed" ? [] : v.journal.filter((r) => r.state === "pending" && r.answer !== undefined);
     const head = `run ${v.runId} on ${v.endpoint}: ${v.status ? `${v.status.state}, holder ${v.status.holder}, epoch ${v.status.epoch}` : "(no status)"}`;
     const lines = v.journal.map((r) => r.kind === "activation"
       ? `#${r.n}  activation  holder=${r.holder} epoch=${r.epoch} replayedTo=${r.replayedTo}`
-      : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}${r.errorCode || r.errorMessage ? `\n      error: ${r.errorCode && r.errorMessage ? `${r.errorCode}: ${r.errorMessage}` : (r.errorCode ?? r.errorMessage)}` : ""}`);
-    return ok([head, ...(lines.length ? lines : ["(no journal records: never started, or retired)"])].join("\n"));
+      : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}${waiting.includes(r) ? "\n      answered, not recorded by the run yet" : ""}${r.errorCode || r.errorMessage ? `\n      error: ${r.errorCode && r.errorMessage ? `${r.errorCode}: ${r.errorMessage}` : (r.errorCode ?? r.errorMessage)}` : ""}`);
+    const unrecorded = waiting.length === 0 ? [] : [unrecordedAnswers(v.runId, waiting.map((r) => r.step), v.revoked !== undefined, a.instance)];
+    return ok([head, ...(lines.length ? lines : ["(no journal records: never started, or retired)"]), ...unrecorded].join("\n"));
   } catch (e) {
     return runFailure("cotal_run status", e);
   }

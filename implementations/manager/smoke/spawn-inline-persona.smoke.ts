@@ -1041,8 +1041,26 @@ try {
     });
     chmodSync(inlinePersonaDir(root), 0o700);
     check("a user-auth retirement that cannot remove the snapshot logs its path and leaves the file", existsSync(hostedPath) && lines.some((l) => l.includes("could not be removed") && l.includes(hostedPath)), lines);
-    // Files by default: the local ledger is read first, a hosted one cannot be.
     const launch = (U.mgr as unknown as { parts: { seatLaunch: SeatLaunch } }).parts.seatLaunch;
+    // A saved persona starts only for the identity that saved it. One person has several: the terminal and each agent.
+    const terminal = principalKey(owner, "cli").key;
+    const fromTerminal = await U.M.opDefinePersona({ name: "from_terminal", persona: "x" }, terminal, false);
+    const startOf = async (name: string, who: string) => {
+      const got = await launch.spawnPersona({ name }, who, undefined);
+      return "error" in got ? got.error : `starts ${got.ref}`;
+    };
+    const own = { agent: await startOf("contested", rival), terminal: await startOf("from_terminal", terminal) };
+    check("control: each identity starts the persona it saved", fromTerminal.ok && own.agent === "starts contested" && own.terminal === "starts from_terminal", own);
+    const byAgent = await startOf("contested", terminal), byTerminal = await startOf("from_terminal", rival);
+    check("the terminal learns which agent of the same person saved the persona, and that it has to be started there",
+      byAgent === 'persona "contested" was saved under your sign-in by "rival", and only "rival" or an admin may start it. Start it from there, or save it again under another name', byAgent);
+    check("an agent learns that the persona was saved from the terminal of the same person",
+      byTerminal === 'persona "from_terminal" was saved under your sign-in by your terminal, and only your terminal or an admin may start it. Start it from there, or save it again under another name', byTerminal);
+    const elsewhere = principalKey(owner.replace("smoke", "other"), "cli").key;
+    const outside = { agent: await startOf("contested", elsewhere), terminal: await startOf("from_terminal", elsewhere), nobody: await startOf("from_terminal", "") };
+    check("another person, and a start without an identity, still learn only that there is no such persona",
+      elsewhere !== terminal && outside.agent === 'no persona "contested"' && outside.terminal === 'no persona "from_terminal"' && outside.nobody === 'no persona "from_terminal"', outside);
+    // Files by default: the local ledger is read first, a hosted one cannot be.
     const asks = (actor: string, reported: string[] | undefined) =>
       launch.defaultCapabilities(reported, { kind: "exempt" }, principalKey(owner, actor).key, { enabled: false }).then((c) => JSON.stringify(c), (e: Error) => `threw ${e.message}`);
     for (const [actor, scope] of [["files_all", ["spawn", "artifacts"]], ["files_open", ["spawn", "artifacts-read"]], ["files_none", ["spawn"]], ["files_admin", ["admin"]]] as const)

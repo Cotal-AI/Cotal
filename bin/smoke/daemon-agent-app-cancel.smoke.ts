@@ -106,7 +106,7 @@ const stopped = (frame: Frame) => frame.ok === false && frame.error?.code === "U
 const install = (name: string) => ({ op: "agent-app-install", name });
 
 async function sideBySide() {
-  heldInstaller("claude.ai", "claude", true);
+  heldInstaller("claude.ai", "claude");
   heldInstaller("opencode.ai", "opencode");
   const claude = start(install("claude"));
   const opencode = start(install("opencode"), { end: true });
@@ -122,16 +122,14 @@ async function sideBySide() {
   const again = await start(install("opencode"), { end: true }).result;
   check("a second change of the same app is refused", again.ok === false && again.error?.code === "LIFECYCLE_BLOCKED" && curlCalls("opencode.ai") === 1, again);
 
-  const curlPid = Number(readFileSync(at("home", ".curl-claude.ai"), "utf8"));
-  const wasDownloading = running(curlPid);
   const stopAsked = Date.now();
   claude.stop();
   const end = await claude.result;
   const stopMs = Date.now() - stopAsked;
-  await until(() => ![...claudePids, curlPid].some(running) || undefined, "the stopped installer to end");
-  console.log(`  COUNT stop_install ms=${stopMs} was_downloading=${Number(wasDownloading)}`);
+  await until(() => !claudePids.some(running) || undefined, "the stopped installer to end");
+  console.log(`  COUNT stop_install ms=${stopMs}`);
   check("a stopped install says so", stopped(end) && end.error?.message === "You stopped the installation of Claude Code.", end);
-  check("its installer, the installer's own child and the download have ended", wasDownloading && ![...claudePids, curlPid].some(running));
+  check("its installer and the installer's own child have ended", !claudePids.some(running));
   check("nothing was installed", !existsSync(at("home", ".local", "bin", "claude")));
   check("the other install keeps running", openCodePids.every(running));
 
@@ -143,6 +141,20 @@ async function sideBySide() {
   writeFileSync(at("home", ".release-claude"), "");
   const retried = await start(install("claude"), { end: true }).result;
   check("a stopped install can be started again at once", retried.ok === true && retried.result?.app?.version === "9.8.7", retried);
+}
+
+/** The whole script has arrived, and its download is still open. */
+async function stopADownload() {
+  heldInstaller("jcode.sh", "jcode", true);
+  const installing = start(install("jcode"));
+  const curlFile = at("home", ".curl-jcode.sh");
+  const curlPid = await until(() => existsSync(curlFile) ? Number(readFileSync(curlFile, "utf8")) || undefined : undefined, "the download to start");
+  await delay(1_000);
+  const wasDownloading = running(curlPid);
+  installing.stop();
+  const end = await installing.result;
+  check("an install stopped during its download says so", stopped(end) && end.error?.message === "You stopped the installation of Jcode.", end);
+  check("the download has ended, and nothing of its script ran", wasDownloading && !running(curlPid) && !existsSync(at("home", ".pids-jcode")) && !existsSync(at("home", ".local", "bin", "jcode")));
 }
 
 async function stopACheck() {
@@ -162,16 +174,17 @@ async function stopACheck() {
 }
 
 async function beforeAnythingStarts() {
+  const earlier = curlCalls("jcode.sh");
   const together = await start(install("jcode"), { then: STOP }).result;
-  check("a stop sent with the request starts no download", stopped(together) && curlCalls("jcode.sh") === 0, together);
+  check("a stop sent with the request starts no download", stopped(together) && curlCalls("jcode.sh") === earlier, together);
 
   await withServiceChange(paths, async () => {
     const waiting = start(install("jcode"));
     await delay(4_000);
-    const held = curlCalls("jcode.sh") === 0;
+    const held = curlCalls("jcode.sh") === earlier;
     waiting.stop();
     const end = await waiting.result;
-    check("an install that waits for a change of the service can be stopped", held && stopped(end) && curlCalls("jcode.sh") === 0, end);
+    check("an install that waits for a change of the service can be stopped", held && stopped(end) && curlCalls("jcode.sh") === earlier, end);
   });
 
   const idp = "https://example.test/api/auth";
@@ -180,11 +193,12 @@ async function beforeAnythingStarts() {
     check(`${body.op} can be stopped and has set up nothing`, stopped(end) && !existsSync(join(paths.state, "service-unit.json")), end);
   }
   const other = await start(install("jcode"), { then: '{"op":"status"}\n' }).result;
-  check("a second request on the same input is refused", other.ok === false && other.error?.code === "BAD_REQUEST" && curlCalls("jcode.sh") === 0, other);
+  check("a second request on the same input is refused", other.ok === false && other.error?.code === "BAD_REQUEST" && curlCalls("jcode.sh") === earlier, other);
 }
 
 try {
   await sideBySide();
+  await stopADownload();
   await stopACheck();
   await beforeAnythingStarts();
 } finally {

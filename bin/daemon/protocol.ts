@@ -453,6 +453,22 @@ export interface ServiceConnectionResult {
   readonly reason?: string;
 }
 
+/** A space of an account that isn't listed here, because something else on this computer has its name. */
+export interface TakenName {
+  readonly space: string;
+  /** What the account calls its space, and the address of the account's sign-in. */
+  readonly label: string;
+  readonly provider: string;
+  /** What has the name: an entry added by hand, a space that this computer runs itself, or a space of another account. */
+  readonly held: "by-hand" | "here" | "account";
+  /** Where the entry added by hand points. */
+  readonly server?: string;
+  /** Commands that name no space use this one. */
+  readonly selected?: true;
+  /** What the person's yes is for. Absent where the name can't change hands now. */
+  readonly permit?: { readonly owner: string; readonly id: string; readonly entry: string };
+}
+
 export interface DaemonSpaces {
   readonly kind: "spaces";
   readonly refresh: "not-requested" | "not-signed-in" | "complete" | "partial" | "failed";
@@ -460,6 +476,8 @@ export interface DaemonSpaces {
   readonly collisions: number;
   /** The listed space names a different local registration already holds. `collisions` counts them. */
   readonly collisionSpaces?: readonly string[];
+  /** The same spaces with what has each name. */
+  readonly taken?: readonly TakenName[];
   readonly failedProviders?: readonly string[];
   readonly signedInProviders?: readonly string[];
   readonly spaces: readonly { readonly space: string; readonly label: string; readonly catalogId?: string; readonly kind?: string; readonly role?: string; readonly mode: "auth" | "open" | "user"; readonly idp?: string }[];

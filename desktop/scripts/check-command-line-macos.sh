@@ -28,8 +28,9 @@ pid=
 mount=
 image=
 disk_image() {
-  local output status operation=$1
-  if output=$(hdiutil "$@" 2>&1); then return 0; else status=$?; fi
+  local output status operation=$1 command=(hdiutil "$@")
+  [ "$operation" != detach ] || command=(bash "$(dirname "$0")/detach-image.sh" "$2")
+  if output=$("${command[@]}" 2>&1); then return 0; else status=$?; fi
   printf 'hdiutil %s failed (exit %s): image %s, mount point %s\n%s\n' \
     "$operation" "$status" "$image" "$mount" "${output:-No diagnostic from hdiutil.}" >&2
   printf 'Attached disk images and mount points:\n' >&2

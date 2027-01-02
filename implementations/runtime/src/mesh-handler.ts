@@ -252,7 +252,8 @@ export class MeshHandler {
   }
 
   /**
-   * One command to the manager that started a seat the program did not place, on the class rail.
+   * One command to one manager instance, on the class rail: the one that started a seat the program did
+   * not place, or the one that accepted a turn.
    *
    * The class queue hands each request to one random member. {@link invokeRepairingSplit} describes
    * again before every try, so both trips have to reach that manager: one chance in m^2 per try in a
@@ -695,13 +696,16 @@ export class MeshHandler {
       // incarnation, and an incarnation the mapping no longer names is not running).
       if (reply.reply.ok) return;
       const code = reply.reply.error.code;
-      const unrun = replyRefusedBeforeEffect(reply.reply.error);
+      // A Manager that is still taking over the agent ran nothing either, and is asked again in a moment.
+      const waiting = code === "unavailable" && reply.reply.error.outcome === "not-executed";
+      const unrun = waiting || replyRefusedBeforeEffect(reply.reply.error);
       if (!unrun && code !== "not-found" && code !== "expired")
         throw new Error(`the spawn's agent could not be despawned: ${reply.reply.error.message}`);
       if (!unrun && (allocator === undefined || reply.responder.instanceId === allocator)) return;
       if (attempt === MANAGER_ROUTE_ATTEMPTS)
         throw new Error(`the spawn goal "${goalId}" was allocated by manager instance ${allocator ?? "(unrecorded)"}, but none of ${attempt + 1} despawns was answered by it, and neither another manager's miss nor a refusal that ran nothing means it is gone; the discharge stays open to retry`);
       this.managerServices.delete("despawn");
+      if (waiting) await delay(GOAL_POLL_MS);
     }
   }
 
@@ -1301,6 +1305,7 @@ export class MeshHandler {
     seatAddress: (name, uid) => this.seatAddress(name, uid),
     manager: (command, instanceId) => this.manager(command, instanceId),
     invokeManager: (service, command, args, opts) => this.invokeManager(service, command, args, opts),
+    invokeAllocator: (...args) => this.invokeAllocator(...args),
     relayManagerBeforeSubmit: (...args) => this.relayManagerBeforeSubmit(...args),
     allocatorOf: (uid) => this.allocatorOf(uid),
   });
@@ -1341,6 +1346,7 @@ export class MeshHandler {
     settle: (ref, signal, relayed) => this.settle(ref, signal, relayed),
     awayUntil: (until) => this.awayUntil(until),
     presenceDeath: (name, uid, watch, decided) => this.presenceDeath(name, uid, watch, decided),
+    turnProcessEnd: (...args) => this.seatWatch.turnProcessEnd(...args),
     relayToSeat: (...args) => this.relayToSeat(...args),
     withdrawCancelledRelay: (goalId, deadlineAt) => this.withdrawCancelledRelay(goalId, deadlineAt),
     recordTurnGoal: (handle, goalId) => this.recordTurnGoal(handle, goalId),

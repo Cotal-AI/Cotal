@@ -59,7 +59,7 @@ bounded() {
   return "$status"
 }
 attach() { bounded 120 "hdiutil attach $1" hdiutil attach "$1" -readonly -mountpoint "$mount" -nobrowse -quiet; }
-detach() { bounded 60 "hdiutil detach" hdiutil detach "$mount" -quiet; }
+detach() { bounded 60 "hdiutil detach" bash "$(dirname "$0")/detach-image.sh" "$mount"; }
 
 # Gatekeeper's state first: it decides whether phase 2 can say anything.
 bounded 30 "spctl --status" spctl --status 2>&1 | tee "$out/spctl-status.txt"

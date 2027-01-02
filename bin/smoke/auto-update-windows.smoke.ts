@@ -1,15 +1,15 @@
 import "../../implementations/cli/smoke/update-isolation.js";
 import strictAssert from "node:assert/strict";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 import { windowsBootDisposition, readWindowsUpdatePause, clearWindowsUpdateAfterManualSuccess, windowsUpdateManuallyCleared, WINDOWS_INTERRUPTED_UPDATE, readAutomaticUpdateNotice } from "@cotal-ai/workspace";
 import { handoffAttemptResult, windowsUpdaterExitResult } from "../daemon/update-handoff-attempt.js";
-import { renderAutomaticUpdateTask, renderWindowsUpdateTask, windowsAutomaticPrefix } from "../daemon/update-windows.js";
-import { WINDOWS_TASK_NO_LIMIT } from "../daemon/update-handoff-limit.js";
+import { renderAutomaticUpdateTask, renderWindowsUpdateTask, windowsAutomaticPrefix, windowsInstalledEntry } from "../daemon/update-windows.js";
+import { WINDOWS_SERVICE_START_WAIT_MS, WINDOWS_TASK_NO_LIMIT, windowsServiceStartWait } from "../daemon/update-handoff-limit.js";
 import { daemonServeArgv } from "../daemon/install.js";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
@@ -169,6 +169,11 @@ try {
   assert.match(runner, /captureWindowsAutomaticActivation/);
   assert.ok(runner.indexOf("custody.complete(true)") < runner.indexOf("await activation.activate()"));
   assert.ok(runner.indexOf("native.drain(WINDOWS_HELPER_DRAIN_MS)") < runner.indexOf("await activation.activate()"));
+  assert.match(runner, /await activation\.activate\(\);[^;]*?try \{ await activation\.startNext\(custody\.receipt\.deadline\); \}\s*catch \(error\) \{ appendFileSync\(logPath,/, "a start that fails is noted in the log and never fails the finished update");
+  assert.equal(windowsServiceStartWait(undefined), WINDOWS_SERVICE_START_WAIT_MS, "a receipt without a deadline keeps the full wait");
+  assert.equal(windowsServiceStartWait(1_000_000, 0), WINDOWS_SERVICE_START_WAIT_MS);
+  assert.equal(windowsServiceStartWait(50_000, 0), 20_000, "the wait ends half a minute before the helper's own deadline");
+  assert.equal(windowsServiceStartWait(10_000, 0), 0);
   const activation = readFileSync(new URL("../daemon/update-windows-activation.ts", import.meta.url), "utf8");
   assert.match(activation, /activation: "pending"/);
   assert.match(activation, /activation: target === source \? "not-needed" : "deferred"/);
@@ -180,6 +185,17 @@ try {
   writeFileSync(entry, "// fixture entry\n");
   writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "cotal-ai", bin: { cotal: "dist/cotal.js" } }));
   assert.equal(windowsAutomaticPrefix(entry), realpathSync(prefix));
+  const keptIn = (generation: string) => {
+    const kept = join(prefix, ".cotal-generations", generation, "cotal-ai", "dist", "cotal.js");
+    mkdirSync(dirname(kept), { recursive: true });
+    writeFileSync(kept, "// fixture entry\n");
+    return kept;
+  };
+  assert.equal(windowsInstalledEntry(entry), entry, "npm's own package is the installation");
+  assert.equal(windowsAutomaticPrefix(windowsInstalledEntry(keptIn("a".repeat(32)))), realpathSync(prefix), "a version beside npm's package updates the same npm folder");
+  const unfinished = keptIn(".installing-abcdef");
+  assert.equal(windowsInstalledEntry(unfinished), unfinished, "a folder that is no finished version does not name npm's package");
+  for (const source of [runner, custodySource]) assert.match(source, /windowsInstalledEntry\(fileURLToPath\(new URL\("\.\.\/cotal\.js", import\.meta\.url\)\)\)/);
   writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "foreign", bin: { cotal: "dist/cotal.js" } }));
   assert.throws(() => windowsAutomaticPrefix(entry), /cannot identify/);
   writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "cotal-ai", bin: { cotal: "dist/other.js" } }));
@@ -231,7 +247,7 @@ try {
   writeFileSync(join(desktopRoot, "package.json"), JSON.stringify({ name: "cotal-ai", bin: { cotal: "./dist/cotal.js" } }));
   writeFileSync(join(desktopRoot, "desktop-runtime.json"), JSON.stringify({ schema: 1, version: "0.0.0-desktop" }));
   assert.throws(() => windowsAutomaticPrefix(desktopEntry), /desktop app runtime/);
-  const runRelocatedStart = () => {
+  const runRelocatedStart = (runtimeRoot = desktopRoot) => {
     const result = spawnSync(
       process.execPath,
       [
@@ -261,7 +277,7 @@ try {
           'for (const key of Object.keys(process.env)) if (/^systemroot$/i.test(key)) delete process.env[key];',
           `process.env.SystemRoot = ${JSON.stringify(fakeSysRoot)};`,
           'let updateModule;',
-          `try { updateModule = await import(${JSON.stringify(pathToFileURL(join(desktopRoot, "dist", "daemon", "update-windows.js")).href)}); }`,
+          `try { updateModule = await import(${JSON.stringify(pathToFileURL(join(runtimeRoot, "dist", "daemon", "update-windows.js")).href)}); }`,
           'catch (error) { console.error(JSON.stringify({ before, after: facts() })); throw error; }',
           'const { startWindowsUpdate } = updateModule;',
           'Object.defineProperty(process, "platform", { value: "win32" });',
@@ -270,7 +286,7 @@ try {
         ].join("\n"),
       ],
       {
-        cwd: desktopRoot,
+        cwd: runtimeRoot,
         env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_HOME: desktopHome, COTAL_DAEMON_NATIVE_SERVICE: "1" },
         encoding: "utf8",
       },
@@ -321,5 +337,12 @@ try {
   assert.equal(existsSync(schtasksLog), false, "prefix refusal must create zero tasks");
   assert.equal(readFileSync(taskToolControl, "utf8"), "called\ncalled\n", "the callable control intercepted the task path in both child processes");
   assert.equal(existsSync(taskToolProbe), false, "both refusals precede all native calls");
+  const installed = join(home, "kept-start"), keptRoot = join(installed, ".cotal-generations", "b".repeat(32), "cotal-ai");
+  mkdirSync(dirname(keptRoot), { recursive: true });
+  cpSync(packageRoot, join(installed, "node_modules", "cotal-ai"), { recursive: true });
+  renameSync(desktopRoot, keptRoot);
+  const keptOutcome = runRelocatedStart(keptRoot);
+  assert.equal(keptOutcome.refused, true);
+  assert.doesNotMatch(keptOutcome.message ?? "", /cannot identify its installed global CLI prefix/, "a service that runs a kept version gets past its npm folder");
   emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally { rmSync(home, { recursive: true, force: true }); }

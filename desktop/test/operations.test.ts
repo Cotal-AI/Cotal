@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Operations, pagesOf, type Handle } from "../src/lib/operations.ts";
+import { GONE_MS, Operations, pagesOf, type Handle } from "../src/lib/operations.ts";
 import { DaemonRefusal } from "../src/model.ts";
 import { settle } from "./stage.ts";
 
@@ -132,7 +132,7 @@ test("a stop is said once, for a person who can't see the row change, and no oth
   assert.deepEqual(said(), { id: 1, text: "Installing was stopped." });
   await operations.run("app:claude", start, async () => { throw new DaemonRefusal("USAGE_INVALID", "You stopped this.", "CANCELLED"); });
   assert.equal(said(), undefined, "the same words in the same place are no change, so they go first");
-  await new Promise(resolve => setTimeout(resolve));
+  await new Promise(resolve => setTimeout(resolve, GONE_MS + 50));
   assert.deepEqual(said(), { id: 2, text: "Installing was stopped." }, "and are said again");
 });
 
@@ -226,7 +226,7 @@ test("dismissing touches only a failure", () => {
 
 test("each kind of operation is counted on the page that shows it", () => {
   for (const [key, pages] of [
-    ["app:claude", ["apps"]], ["apps", ["apps"]], ["space:acme", ["home"]], ["spaces", ["home"]], ["agent:uid", ["home"]], ["service", ["home", "settings"]],
+    ["app:claude", ["apps"]], ["apps", ["apps"]], ["space:acme", ["home"]], ["spaces", ["home"]], ["taken:acme https://cotal.cloud/api/auth", ["home"]], ["agent:uid", ["home"]], ["cloud", ["home"]], ["service", ["home", "settings"]],
     ["account:https://cotal.cloud/api/auth", ["home", "settings"]], ["fix", ["home", "settings"]], ["move", ["home", "settings"]], ["update", ["settings"]], ["log", ["settings"]], ["name", ["settings"]],
   ] as const) assert.deepEqual([...pagesOf(key)], [...pages], key);
 });

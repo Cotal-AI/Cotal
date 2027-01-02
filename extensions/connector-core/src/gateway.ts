@@ -59,7 +59,7 @@ export class NameTaken extends Error {
  *  interrupted `cotal_connect` finishes without a reader. Only for a host that knows which conversation asks. */
 export function alreadyConnected(who: string, { id, agent, config }: GatewayConnection): Error {
   return new Error(`${who} already has a connection as ${JSON.stringify(agent.displayName)} in space ${JSON.stringify(config.space)}, with connection_id ${id}. ` +
-    "Use that connection_id, or pass it to cotal_disconnect before connecting again");
+    "Use that connection_id. Only to connect under another name, space or permissions, pass it to cotal_disconnect first: that gives up any approval the person gave for it.");
 }
 
 const SPACE_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -886,7 +886,9 @@ export function registerCotalGatewayTools(
       title: "Cotal: disconnect this conversation",
       annotations: gatewayAnnotations("cotal_disconnect"),
       description: host.savedApproval
-        ? "Disconnect this native conversation and retire its saved signed-in approvals on this computer. Other conversations stay connected."
+        ? "Leave the mesh for good: this disconnects the conversation and gives up every approval the person gave it on a signed-in mesh, so its next cotal_connect there needs their approval again. " +
+          "Do not call it before a restart or as a clean-up step: a conversation or its tool server that closes or restarts keeps its approval. " +
+          "For a connection that hangs, call cotal_reconnect instead. Other conversations stay connected."
         : "Leave the mesh for this conversation's connection. Other conversations stay connected.",
       inputSchema: z.strictObject({ connection_id: CONNECTION_ID }),
     },

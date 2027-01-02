@@ -22,13 +22,13 @@ import {
 } from "./resume.js";
 import {
   authorizeSleepTarget, buildAsleepPsRow, preValidateWakeAuthority, relaunchSleepingSeat, wakeDidNotStart,
-  retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, type AsleepPsRow,
+  retireRecordedSeat, seatActorOf, seatIdOf, seatOwnerOf, type AsleepPsRow,
   renewSleepingStaticCredIfNeeded,
 } from "./sleep-relaunch.js";
 import { canonicalSleepSessionFile, claudeSleepFolderRefusal, inspectSleepSessionFile } from "./sleep-session-file.js";
 import { launchEvidence, originalProcessGroup, processHost, recordedProcessExited, stoppedOnEarlierBoot, stoppedProcessRefusal, stoppedScopeRefusal, UNRECORDED_SCOPE_END } from "./runtime/stopped-processes.js";
 import { EndingNote } from "@cotal-ai/seat";
-import { bindSeatEnding, matchingSeatEnding, requestStop, seatEndingOf, stopSeatRun, UNSAVED_STOP } from "./seat-ending.js";
+import { bindSeatEnding, matchingSeatEnding, requestStop, seatEndingOf, stoppedForGood, stopSeatRun, UNSAVED_STOP } from "./seat-ending.js";
 import { trackHeadlessGroup, UnverifiedHeadlessGroup } from "./runtime/headless-group-stop.js";
 import { custodyStopWasRequested } from "./runtime/custodial-pty.js";
 import { ChangedRetainedAuthority } from "./preserved-resume.js";
@@ -150,7 +150,9 @@ export class ManagerSleep {
   ): Promise<AsleepSeatRecord> {
     const sessionId = agent.launch.sessionId;
     if (!sessionId) throw new NotStartableAgain("there is no proved conversation to keep");
-    const integrity = this.m["inventoryReferenceError"](agent, true);
+    let unread = false;
+    const integrity = this.m["inventoryReferenceError"](agent, true, () => { unread = true; });
+    if (integrity && unread) throw new Error(integrity);
     if (integrity) throw new NotStartableAgain(integrity,
       usesInlineOpenCodePermission(agent) && integrity === INLINE_OPENCODE_PERMISSION_MISSING ? "permission-map-missing" : "launch-unavailable");
     try {
@@ -224,8 +226,11 @@ export class ManagerSleep {
       if (this.asleep.has(agent.name)) return true;
       if (this.m["agents"].has(agent.name)) return false;
       const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, agent.name, record.instanceId, agent.identity.lifecycleUid);
+      const released = () => readReleasedSeatReference(this.config.workspaceRoot, this.config.space, agent.name)?.lifecycleUid === agent.identity.lifecycleUid;
       if (ending?.row.state === "requested" && ending.row.cause !== "sleep") {
-        if (this.state.userMode) this.m["dropSeatRecord"]({ name: agent.name, lifecycleUid: agent.identity.lifecycleUid });
+        // A Manager can end after it noted a stop and before it wrote the retirement down. A stop that isn't for good leaves the agent to go on.
+        if (this.state.userMode && stoppedForGood(ending.row) && !released()) await retireRecordedSeat(this.m, this.config, this.state, agent.name, record);
+        else if (this.state.userMode) this.m["dropSeatRecord"]({ name: agent.name, lifecycleUid: agent.identity.lifecycleUid });
         return this.state.userMode;
       }
       if (!bootChanged) EndingNote.unasked(ending?.target, "unexplained", "same-boot-observed-exit", this.bootObservedAt);
@@ -239,16 +244,17 @@ export class ManagerSleep {
           ...(attempt ? { replacementProcesses: [replacementExecution(attempt)] } : {}),
         });
         await this.commitStoppedRecord(kept);
-        if (bootChanged) console.error(`! ${agent.name}: host restart: kept asleep; use cotal wake ${agent.name} to reopen it`);
+        if (bootChanged) console.error(`! ${agent.name}: host restart: kept asleep; use \`cotal wake ${agent.name}\` to reopen it`);
         return true;
       } catch (error) {
         console.error(`! ${agent.name}: not kept after ${bootChanged ? "host restart" : "its process ended"}: ${rejectionText(error)}`);
         // Nothing can start this run again, so its record must not keep the name. The record of a static
         // or a released seat goes with its retirement, which needs it until then.
-        if (this.state.userMode && (error instanceof NotStartableAgain || retainedAuthorityEnded(error)) &&
-            readReleasedSeatReference(this.config.workspaceRoot, this.config.space, agent.name)?.lifecycleUid !== agent.identity.lifecycleUid) {
+        if (this.state.userMode && (error instanceof NotStartableAgain || retainedAuthorityEnded(error)) && !released()) {
           if (bootChanged) this.recordHostRestartDrop(record, error instanceof NotStartableAgain ? error.dropReason : "authority-ended");
-          this.m["dropSeatRecord"]({ name: agent.name, lifecycleUid: agent.identity.lifecycleUid });
+          // The sign-in service refuses another start under the name until this lifecycle is retired there.
+          if (retainedLifecycleGone(error)) this.m["dropSeatRecord"]({ name: agent.name, lifecycleUid: agent.identity.lifecycleUid });
+          else await retireRecordedSeat(this.m, this.config, this.state, agent.name, record);
         }
         return false;
       }
@@ -304,7 +310,8 @@ export class ManagerSleep {
           priorProcesses: { boot: current.launchBoot, host: current.launchHost, group, workReference: current.launchWorkReference ?? handle.workReference },
         });
         if (live && (this.m["agents"].get(live.name) !== live || live.terminalizing)) return false;
-        await this.commitStoppedRecord(kept, live);
+        await this.commitStoppedRecord(kept, live); // The exit is known, so the wait below only closes the connection that keeps the custodian running.
+        void handle.waitForExit?.().catch((error: unknown) => console.error(`! ${record.agent.name}: the custodian of its ended terminal did not answer: ${rejectionText(error)}`));
         return true;
       } catch (error) {
         console.error(`! ${record.agent.name}: not kept after adoption: ${rejectionText(error)}`);
@@ -317,7 +324,11 @@ export class ManagerSleep {
     if (!agent.launch.sessionStatePath || !agent.launch.sessionId) throw new NotStartableAgain("the saved conversation was not proved");
     let state: ReturnType<SessionRecovery["readSessionStatePath"]>;
     try { state = this.m["sessionRecovery"].readSessionStatePath(agent.launch.sessionStatePath); }
-    catch (error) { throw new NotStartableAgain(rejectionText(error)); }
+    catch (error) {
+      // Only a missing or a damaged file proves that nothing was saved. Another read error can pass, and the next Manager looks again.
+      const code = ((error as Error).cause as NodeJS.ErrnoException | undefined)?.code;
+      throw code === undefined || code === "ENOENT" ? new NotStartableAgain(rejectionText(error)) : error;
+    }
     const pinned = agent.launch.connector === "claude" || agent.launch.connector === "hermes";
     if (state.status !== "running" || (pinned && state.sessionId !== agent.launch.sessionId))
       throw new NotStartableAgain("the connector did not record the same interrupted running session");
@@ -771,7 +782,7 @@ export class ManagerSleep {
       return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: rejectionText(error), outcome: "not-executed" };
     }
     if (!connector.supportsSleep && connector.name === "claude" && process.platform === "win32") {
-      return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on Windows; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
+      return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on Windows; use \`cotal stop ${name}\` to end the agent`, outcome: "not-executed" };
     }
     // A seat whose session is not proved (its launch named no state file, or its host never confirmed
     // the session the launch pinned) cannot continue it either.
@@ -1290,7 +1301,7 @@ export class ManagerSleep {
     }
     this.asleep.delete(entry.name);
     entry.stopTrackingGroup?.();
-    await retireFencedSleepingSeat(this.m, this.config, this.state, entry.name, entry.record);
+    await retireRecordedSeat(this.m, this.config, this.state, entry.name, entry.record);
     if (this.verifiesStops && !confirmedSeatRemoval(this.config.workspaceRoot, entry.record))
       return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: `${entry.name} ended, but its removal could not be confirmed on disk` };
     return { ok: true, data: { name: entry.name, stopped: true, graceful } };
@@ -1461,6 +1472,11 @@ const withCause = (error: unknown): unknown[] => [error, error instanceof Error 
 function retainedAuthorityEnded(error: unknown): boolean {
   return withCause(error).some((value) => (value instanceof RetainedAgentRefusalError && value.reason !== "unknown-lifecycle") ||
     (value instanceof EpEnvelopeError && value.code === "expired" && value.outcome === "not-executed"));
+}
+
+/** The authority service says that it has nothing left to retire. A revoked lifecycle can still be active there. */
+function retainedLifecycleGone(error: unknown): boolean {
+  return withCause(error).some((value) => value instanceof RetainedAgentRefusalError && (value.reason === "retired" || value.reason === "superseded"));
 }
 
 /** A different role, starter or principal also prevents using the retained record. */

@@ -90,6 +90,7 @@ for (const [action, choice, expected] of [
     await act(async () => { it.asked.filter(item => item.body.op === "full-access").at(-1)!.answer(saved); await settle(); });
     await act(async () => { enter(repeat); await settle(); });
     assert.deepEqual(changes(it).map(({ choice }) => choice), expected);
+    assert.equal(document.getElementById("full-access")!.textContent, "Full access: Not decided", "a screen reader hears what the choice is about");
     assert.ok(row.contains(document.activeElement) && !document.activeElement?.matches("button"));
   } finally {
     await act(async () => { root.unmount(); });

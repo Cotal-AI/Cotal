@@ -105,6 +105,16 @@ test("a new service that never answered is started where it is stopped, and rest
   assert.equal(view({ app, receipt }, windows, ready()).state, "current", "it answers now");
 });
 
+test("an update says nothing about a restart where nothing restarts the service", () => {
+  const app = { phase: "current" } as const;
+  for (const facts of [mac, linux, windows]) {
+    const after = (at: ServiceState["phase"]) => view({ app, receipt: installed }, facts, phase(at));
+    assert.deepEqual(after("stopped").ended, { text: `Updated to Cotal ${VERSION}.`, problem: false }, "the person stopped it");
+    for (const at of ["problem", "setup-interrupted"] as const) assert.deepEqual(after(at).ended, { text: `Cotal ${VERSION} is installed.`, problem: false }, at);
+    assert.equal(after("silent").progress?.text, "Restarting the background service…", "control: nobody stopped this one");
+  }
+});
+
 test("Windows: Settings says how the last install failed, also before the first check is back", () => {
   const failed = (code: number, reason: string): AppUpdateReceipt => ({ ...installed, target: NEXT, phase: "failed", code, reason }), other = failed(21, "Setup code 21: the installer's own words."), agent = failed(20, "Setup code 20: the installer's own words.");
   const says = (receipt: AppUpdateReceipt, app: UpdatesState["app"], facts = windows) => { const { before, summary } = view({ app, receipt }, facts); return [before, summary]; };

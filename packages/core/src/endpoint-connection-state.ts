@@ -45,6 +45,9 @@ export interface ConnectionState {
   /** Whether the current connection has a binding to report: the last `transport` edge, cleared
    *  when a reconnect is requested on it. Read by {@link nativeConnections}. */
   nativeBound: boolean;
+  /** The last acknowledgement the broker refused for its longer form, and the connection it was sent on.
+   *  Cleared when that connection comes back, because the broker can have been configured meanwhile. */
+  ackRefusal?: { nc: NatsConnection; at: number; reason: string };
   /** The durable consumers the current connection bound, by stream and name: the broker's creation
    *  time of each and the connection that bound it. A copy is answered only for a consumer recorded
    *  here on the connection the answer goes out on. */

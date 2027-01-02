@@ -10,6 +10,7 @@ import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync, installationWr
 import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
 import { comparePeerVersions } from "./import-diagnosis.js";
 import { connectorProcessHolds } from "./connector-process-holds.js";
+import { seedFolderReason } from "./connector-seed-folder.js";
 import { connectorSetKey, legacyRetentionEntryKey, retentionEntryKey, retentionKey, windowsRetentionKey } from "./connector-set-key.js";
 import { formatBytes, olderSetsSummary, recordSetSizes, setBytes } from "./connector-set-sizes.js";
 import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected-records.js";
@@ -17,8 +18,9 @@ import { CommandFailure } from "./output.js";
 import { restoreManifestAccess } from "./manifest-access.js";
 // extensions.js imports this module too; both only call each other's functions at run time, never while loading.
 import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
-import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
+import { holderCustody, holderDead, type ConnectorHolder } from "./connector-holder-identity.js";
 import { createConnectorHolderFile } from "./connector-holder-file.js";
+import { withRunningSeat, type SeatHolder } from "./running-records.js";
 import { claimDowngradeSource, sameConnectorTree } from "./connector-copy-source.js";
 import { hostedConnectorExecution, restoreHostedSelection } from "./hosted-connector-selection.js";
 import { parseSelection, UnreadableConnectorSelection, type Selection } from "./connector-selection-record.js";
@@ -65,8 +67,13 @@ export function connectorSetHeld(logicalEntry: string, version: string): boolean
   } catch { return true; }
 }
 
-/** Reserve before launch so even a Manager killed during spawn leaves a conservative holder. */
-export async function retainConnectorSeat(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
+/** Reserve before launch so even a Manager killed during spawn leaves a conservative holder. The record beside the kept versions comes first and
+ *  from the loaded program alone: a home without a connector selection runs its version just the same. */
+export function retainConnectorSeat(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
+  return withRunningSeat(() => retainConnectorSetSeat(manager, agent, localLaunch));
+}
+
+async function retainConnectorSetSeat(manager: string, agent: string, localLaunch: boolean): Promise<SeatHolder> {
   if (!windowsPin()) {
     const id = identity();
     if (!id || currentConfig(id) === undefined) return inactiveSeatHolder;
@@ -84,7 +91,6 @@ export async function retainConnectorSeat(manager: string, agent: string, localL
   } finally { release(); }
 }
 
-type SeatHolder = { active: boolean; launched(pid?: number): void; ended(): void };
 const inactiveSeatHolder: SeatHolder = Object.freeze({ active: false, launched() {}, ended() {} });
 
 function recordSeatHolder(set: string, root: string | undefined, manager: string, agent: string): SeatHolder {
@@ -96,9 +102,9 @@ function recordSeatHolder(set: string, root: string | undefined, manager: string
   return {
     active: true,
     launched(pid) {
-      const boot = bootIdentity(), start = pid === undefined ? undefined : holderStart(pid);
-      if (pid === undefined || !boot || !start) return;
-      holder.custody = { pid, start, boot };
+      const custody = pid === undefined ? undefined : holderCustody(pid);
+      if (!custody) return;
+      holder.custody = custody;
       const pending = `${file}.${randomBytes(8).toString("hex")}`;
       try {
         writeFileSync(pending, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
@@ -132,7 +138,8 @@ function durableSetReason(id: NonNullable<ReturnType<typeof identity>>, path: st
 
 function connectorWriterReason(config: string): string | undefined {
   ownedDirectory(config);
-  if (lstatSync(join(config, "seed"), { throwIfNoEntry: false })) ownedDirectory(join(config, "seed"));
+  const open = seedFolderReason(join(config, "seed"), ownedDirectory); // Right only after the line above: `config` is private.
+  if (open) return open;
   for (const file of [".extensions-promotion.json", ".extensions.lock.npm-child", "seed/reconcile.cursor.json", "seed/reconcile.child.json", "seed/reconcile.recovery.json"]) {
     if (lstatSync(join(config, file), { throwIfNoEntry: false })) return "connector writes or recovery are unfinished";
   }
@@ -1283,7 +1290,6 @@ function pinTo(id: { path: string }, root: string, held = false, holderSet = id.
     processPin = { set: id.path, root, config: resolve(globalConfigDir()), holder: holdConnectorRoot(holderSet, root) };
     return;
   }
-  const boot = bootIdentity(), start = holderStart(process.pid);
   if (processPin?.set === id.path && processPin.holder) {
     const file = processPin.holder, pending = `${file}.${randomBytes(8).toString("hex")}`;
     try {
@@ -1295,18 +1301,18 @@ function pinTo(id: { path: string }, root: string, held = false, holderSet = id.
     } catch { /* fall through to a fresh holder */ }
     finally { try { rmSync(pending, { force: true }); } catch { /* Stale holders retain the set. */ } }
   }
-  if (!boot || !start) {
+  const custody = holderCustody(process.pid);
+  if (!custody) {
     if (held) throw new Error("this process's identity can't be read, so no holder can keep its connector copy");
     processPin = { set: id.path, root };
     return;
   }
-  const file = writeProcessHolder(id.path, root, { pid: process.pid, start, boot });
+  const file = writeProcessHolder(id.path, root, custody);
   processPin = { set: id.path, root, holder: file };
 }
 
 function holdConnectorRoot(set: string, root: string): string {
-  const boot = bootIdentity(), start = holderStart(process.pid);
-  return writeProcessHolder(set, root, boot && start ? { pid: process.pid, start, boot } : undefined);
+  return writeProcessHolder(set, root, holderCustody(process.pid));
 }
 
 function writeProcessHolder(set: string, root: string, custody: ConnectorHolder["custody"]): string {

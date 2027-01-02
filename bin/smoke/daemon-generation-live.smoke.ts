@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -88,6 +88,25 @@ async function checkRetainedAppConnectors(): Promise<void> {
   assert.ok(launch);
   assert.equal(invoke(launch.node, launch.entry), app.selection, "the retained hosted Manager uses the app's selected connector set");
   console.log("daemon-generation-live: copied app Manager uses the app's own connector set");
+  if (process.platform !== "darwin") return;
+  // Homebrew's Node.js needs the files around it, so a copy of it doesn't start. A Manager on it runs on Homebrew's fixed path.
+  const brew = join(root, "brew"), keg = join(brew, "Cellar", "node", "24.0.0", "bin"), fixed = join(brew, "opt", "node", "bin", "node");
+  mkdirSync(keg, { recursive: true }); mkdirSync(join(brew, "opt"));
+  copyFileSync(process.execPath, join(keg, "node")); chmodSync(join(keg, "node"), 0o755);
+  symlinkSync(join("..", "Cellar", "node", "24.0.0"), join(brew, "opt", "node"));
+  const { programCopies } = await import("../daemon/manager-program.js");
+  const retain = programCopies(home, pathToFileURL(join(repo, "bin/dist/daemon/manager-runtime-worker.js")));
+  const node = process.execPath;
+  const kept = async (program: string) => {
+    process.execPath = program;
+    try { return (await retainedManagerRuntime(old.runtime, old.entry, old.entry, true, false, retain))!; } finally { process.execPath = node; }
+  };
+  const brewed = await kept(join(keg, "node"));
+  assert.equal(brewed.node, fixed);
+  assert.equal(existsSync(join(dirname(brewed.entry), "cotal-node")), false, "no copy of Homebrew's Node.js");
+  assert.equal(invoke(brewed.node, brewed.entry), old.selection);
+  assert.deepEqual(await kept(fixed), brewed, "the service runs on the fixed path, and its Managers keep their files");
+  console.log("daemon-generation-live: a Manager on Homebrew's Node.js runs on its fixed path without a copy");
 }
 
 if (connectorsOnly) {

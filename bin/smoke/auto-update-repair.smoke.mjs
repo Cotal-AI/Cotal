@@ -81,8 +81,8 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
   writeFileSync(baseInstall, readFileSync(baseInstall, 'utf8').replace("'OOMPolicy=continue',", ''));
   const baseUpdate = join(relDir, 'dist/daemon/update-entry.js');
   writeFileSync(baseUpdate, readFileSync(baseUpdate, 'utf8')
-   .replace(/function reconcileInstalledLinuxPolicy\(\)\s*\{[\s\S]*?\n\}\n/, '')
-   .replace(/\s*reconcileInstalledLinuxPolicy\(\);\n/, '\n'));
+   .replace(/(?:async )?function reconcileInstalledLinuxPolicy\(\)\s*\{[\s\S]*?\n\}\n/, '')
+   .replace(/\s*(?:await )?reconcileInstalledLinuxPolicy\(\);\n/, '\n'));
   assert.equal(readFileSync(baseUpdate, 'utf8').includes('reconcileInstalledLinuxPolicy'), false, 'baseline release must not contain candidate OOMPolicy step');
   assert.equal(spawnSync('npm', ['pack', '--ignore-scripts', '--offline', '--pack-destination', fixtureDir], { cwd: relDir, encoding: 'utf8' }).status, 0);
   archives[baseVersion] = readFileSync(join(fixtureDir, `cotal-ai-${baseVersion}.tgz`));

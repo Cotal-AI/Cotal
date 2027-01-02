@@ -1248,7 +1248,7 @@ function prepareDispatchSurface(
     if (!(error instanceof UnreadableConnectorSelection) || !builtin || !["version", "status", "down"].includes(builtin.name)) return false;
     if (builtin.name === "down") {
       const parsed = parseOrExit(builtin, ownWords(builtin));
-      if (parsed.positionals.length || parsed.values.file || parsed.values.run || parsed.values["with-agents"] || parsed.values["preserve-state"]) return false;
+      if (parsed.positionals.length || parsed.values.file || parsed.values.run || parsed.values["with-agents"] || parsed.values["keep-agents"] || parsed.values["preserve-state"]) return false;
     }
     // These built-ins can report or stop recorded state without loading extension commands.
     // Status still reports the unreadable inventory from its own readers.

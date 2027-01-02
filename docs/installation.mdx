@@ -256,7 +256,11 @@ Cotal moves the service to another major version of Node.js by itself in one cas
 
 A service that a version before 0.198.0 set up gets its copy with an update and uses it from its next start on. The update doesn't restart it for that. If Cotal can't give it a copy, the update says why. Such a service keeps a Node.js that your system looks after, such as `/usr/bin/node`, so the system's updates still reach it.
 
-A Node.js that needs files beside it, such as the one from conda, can't run the service. `cotal daemon install` then says so and sets nothing up. Put a Node.js from [nodejs.org](https://nodejs.org) or from your system's packages first on `PATH` and run it again.
+A Mac service uses the Node.js that set it up. With Homebrew's Node.js it uses the path that Homebrew keeps for every version, such as `/opt/homebrew/opt/node/bin/node`, so it goes on working when `brew upgrade` deletes the folder of the old version. A service that Cotal 0.256.0 or an older version set up still names the folder of one version. An update doesn't change that. It gets the lasting path with its next repair or set-up: once the folder is gone, `cotal daemon status` repairs the service.
+
+With Cotal 0.194.0 to 0.256.0, the background service can't start agents on a Mac with Homebrew's Node.js, and a space there stays on "starting". `cotal update --self` repairs such a Mac. It restarts the background service once, and only when no agent host runs. An automatic update installs the new version there, but the running service keeps the old one until your next login. Run `cotal update --self` to switch at once.
+
+On Linux, a Node.js that needs files beside it, such as the one from conda, can't run the service. `cotal daemon install` then says so and sets nothing up. Put a Node.js from [nodejs.org](https://nodejs.org) or from your system's packages first on `PATH` and run it again.
 If the destination launcher belongs to a different npm installation and a daemon service is recorded, both `--dry-run` and a normal shell install stop before making changes.
 Keep the npm installation and run `cotal update --self`, or stop your spaces and run `cotal daemon uninstall` from the installation that owns the service before switching.
 

@@ -14,7 +14,7 @@ Start, inspect, and stop a local mesh from a [prepared project](setup.mdx). For 
 
 `cotal up` starts a NATS broker and a Manager by default. Authenticated stacks also start a daemon for [durable delivery](delivery-daemon.mdx). User-auth stacks start an auth service that exchanges sign-in proofs for mesh credentials.
 
-Cotal requires nats-server 2.12 or newer. Use 2.14.5 or newer if you still have [file-backed presence](recover-a-mesh.mdx#presence-write-stuck).
+Cotal requires nats-server 2.12 or newer, up to 2.16. A 2.16 broker that you configure yourself needs `feature_flags { js_ack_fc_v2: false }` in its configuration. Without it the broker refuses every message acknowledgement and delivers the same messages again. An agent on such a broker reports `degraded` in `cotal_connection_status` and names the missing line. `cotal up` writes the line for the brokers it starts. Use 2.14.5 or newer if you still have [file-backed presence](recover-a-mesh.mdx#presence-write-stuck).
 
 ## Start the local stack
 

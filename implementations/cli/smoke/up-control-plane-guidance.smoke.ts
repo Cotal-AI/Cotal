@@ -1,5 +1,6 @@
 /** Exercise the retained launcher through the built, shipped CLI on owned loopback brokers. */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -48,6 +49,8 @@ try {
   writeFileSync(log, "✗ short\n");
   suite.check("a manager's startup quote does not read before its offset after truncation", lastLoggedLine(log, started.offset, started) === undefined);
   suite.check("the existing service quote still accepts ordinary diagnostic lines", lastLoggedLine(log, 0) === "✗ short");
+
+  if (process.platform !== "win32") await hangingManagerStart();
 
   for (const malformed of [true, false]) {
     const label = malformed ? "refused" : "clean";
@@ -142,4 +145,36 @@ try {
   if (cleaned) rmSync(sandbox, { recursive: true, force: true });
   else console.error(`retained owned test stores: ${sandbox}`);
   suite.finish();
+}
+
+/** A manager that hangs while it starts: the start says that it still waits and where the manager logs, and it finishes once the manager goes on. */
+async function hangingManagerStart(): Promise<void> {
+  const space = "guidance-hanging", root = join(sandbox, "hanging");
+  const anchor = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: xdg });
+  const pidfile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root, space });
+  const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  const child = spawn(process.execPath, [cli, "up", "--open", "--detach", "--space", space,
+    "--server", `nats://127.0.0.1:${await freePort()}`, "--store-dir", join(root, "store")], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  const closed = once(child, "close");
+  let stdout = "", stderr = "", manager: number | undefined;
+  child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+  child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+  try {
+    while (child.exitCode === null && manager === undefined) {
+      const recorded = existsSync(pidfile) ? Number.parseInt(readFileSync(pidfile, "utf8"), 10) : 0;
+      if (recorded > 0) { process.kill(recorded, "SIGSTOP"); manager = recorded; } else await pause(10);
+    }
+    const waits = /still waiting for the manager to start \(log: (.+)\), \d+ s so far/;
+    for (const until = Date.now() + 25_000; Date.now() < until && !waits.test(plain(stderr));) await pause(100);
+    if (manager !== undefined) process.kill(manager, "SIGCONT");
+    const [code] = await closed;
+    suite.check("a start whose manager hangs says that it still waits, and names the manager's log", existsSync(waits.exec(plain(stderr))?.[1] ?? ""), stdout + stderr);
+    suite.check("that start finishes once the manager goes on", code === 0 && manager !== undefined && probeLiveness(manager) === "alive" && /✓ running in the background: .*manager/.test(plain(stdout)), stdout + stderr);
+  } finally {
+    const args = ["down", "--yes"], options = { cwd: root, env, encoding: "utf8" as const, timeout: 60_000 };
+    assertSmokeSandboxDown(anchor, args, options);
+    const down = spawnSync(process.execPath, [cli, ...args], options);
+    suite.check("the hanging start's stack stops", down.status === 0, down.stdout + down.stderr);
+    if (down.status !== 0) cleaned = false;
+  }
 }

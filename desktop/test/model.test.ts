@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { addressToType, approvalUrl, canonicalProvider, collisionNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, typedProvider, unreadLists, unreadNotice } from "../src/model.ts";
+import { addressToType, approvalUrl, canonicalProvider, collisionNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, typedProvider, takenSpaces, unreadLists, unreadNotice } from "../src/model.ts";
 
 test("sign-out identifies one or several unconfirmed conversations and an unavailable check", () => {
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1, unconfirmedConversationsAllMemberSpaces: true }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space. Its space owner can end it.");
@@ -210,6 +210,17 @@ test("a list that was refreshed in part names the host that failed", () => {
   const taken = { refresh: "partial", collisions: 1, collisionSpaces: ["acme"] };
   assert.equal(notice(taken), "", "every account gave its list");
   assert.match(collisionNotice(taken), /^acme uses a name that another space on this computer already has/);
+});
+
+test("a taken name that the service explains has a row, and only the others are in the notice", () => {
+  const permit = { owner: "a".repeat(64), id: "catalog-acme", entry: "b".repeat(64) }, row = { space: "acme", label: "Acme Research", provider: COTAL_CLOUD_IDP, held: "by-hand", server: "nats://192.0.2.4:4222", selected: true, permit };
+  const result = { refresh: "partial", collisions: 2, collisionSpaces: ["acme", "lab"], taken: [row] };
+  assert.deepEqual(takenSpaces(result), [row]);
+  assert.match(collisionNotice(result), /^lab uses a name/);
+  assert.equal(collisionNotice({ ...result, collisions: 1, collisionSpaces: ["acme"] }), "");
+  assert.deepEqual(takenSpaces({ taken: [{ ...row, label: " ", server: 3, selected: "yes", permit: { ...permit, entry: undefined } }] }), [{ space: "acme", label: "acme", provider: COTAL_CLOUD_IDP, held: "by-hand" }], "what makes no sense is left out");
+  for (const held of ["here", "account"]) assert.deepEqual(takenSpaces({ taken: [{ space: "acme", label: "Acme", provider: COTAL_CLOUD_IDP, held, permit }] }), [{ space: "acme", label: "Acme", provider: COTAL_CLOUD_IDP, held }], `${held}: the name can't be given away`);
+  for (const other of [undefined, null, "acme", {}, [null, "acme", 3, {}, { ...row, held: "somebody" }, { ...row, space: "" }, { ...row, provider: undefined }]]) assert.deepEqual(takenSpaces({ taken: other }), []);
 });
 
 test("a sign-out that stopped at one space names what is still connected and what stopped", () => {

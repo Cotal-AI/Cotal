@@ -783,6 +783,8 @@ syncBuiltinESMExports();`);
   check("two kept releases stay separate files, whether or not the filesystem cloned one from the other", () => {
     const pair = join(scratch, "pair/lib/node_modules/cotal-ai");
     packageAt(pair, "0.1.0", "pair initial"); chmodSync(pair, 0o700);
+    const shipped = join(pair, "node_modules/dependency/same"); mkdirSync(join(pair, "node_modules/dependency"), { recursive: true });
+    writeFileSync(shipped, "same"); chmodSync(shipped, 0o600);
     const retain = (version: string, files: Record<string, [text: string, mode: number]>) => {
       const release = join(scratch, `pair-${version}/cotal-ai`), dependency = join(release, "node_modules/dependency");
       packageAt(release, version, `release ${version}`); mkdirSync(dependency, { recursive: true });
@@ -810,6 +812,8 @@ syncBuiltinESMExports();`);
     assert.throws(() => selectExecutionProgram(pair), /inventory differs/);
     assert.deepEqual(state(first), before, "a write to the newer release does not reach the older one");
     select(first);
+    writeFileSync(file(first, "same"), "written"); chmodSync(file(first, "same"), 0o700);
+    assert.deepEqual([readFileSync(shipped, "utf8"), (lstatSync(shipped).mode & 0o777).toString(8), lstatSync(shipped).nlink], ["same", "600", 1], "a write to the first kept release does not reach the installed package");
   });
   check("an account that cannot read another account's store runs the package its package manager installed", () => {
     if (typeof process.getuid !== "function" || process.getuid() === 0) return;

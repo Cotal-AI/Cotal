@@ -106,17 +106,21 @@ export async function checkManagerEndedEarly({ cotal, check, home, root, space, 
     await cotal(["stop", "--name", "early_neighbour", "--space", space]);
     await cotal(["stop", "--name", "early_tmux", "--space", space]);
 
-    // SIGTERM and then SIGKILL is what a service manager or a system shutdown sends to a Manager that takes too long.
-    const inside = await start("early_pty"), stopped = await cutShort("early_pty", (manager) => { process.kill(manager, "SIGTERM"); return undefined; });
-    const wentToo = inside.pid !== undefined && await until(() => !alive(inside.pid!), 20_000);
-    check("control: a Manager is told to end and killed before it is done, with an agent in its own terminal; the program ends with it, and nobody proved it",
-      stopped.written && stopped.stillUnproved && wentToo, { inside, stopped, wentToo });
-    const fourth = await nextManager(), freedInside = await again("early_pty");
-    check("the next Manager sees that this program ended and frees the name, and nobody deletes a file", freedInside.status === 0 && freedInside.pid !== undefined && freedInside.pid !== inside.pid, { fourth, freedInside });
+    // SIGTERM is what a service manager or a system shutdown sends. This agent's program saves no conversation, so nothing can start the agent again.
+    let inside = await start("early_pty");
+    for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+      const manager = Number(readFileSync(managerPid, "utf8").trim()), ended = inside.pid;
+      process.kill(manager, signal);
+      const wentToo = ended !== undefined && await until(() => !alive(manager) && !alive(ended), 30_000);
+      check(`control: a Manager gets ${signal}, with an agent in its own terminal; the program ends with it, and only its record stays`, wentToo && files().includes("early_pty.json") && !unproved("early_pty"), { ended, files: files() });
+      const next = await nextManager();
+      inside = await again("early_pty");
+      check("the next Manager can't keep this agent and frees the name, and nobody deletes a file", inside.status === 0 && inside.pid !== undefined && inside.pid !== ended, { next, inside });
+    }
 
     if (!realHerdr) {
       console.log("  • Herdr is not on PATH, so its three checks did not run");
-      return 9;
+      return 11;
     }
     const inHerdr = await start("early_herdr", "--runtime", "herdr"), opened = herdrPanes();
     const cutThere = await cutShort("early_herdr", () => cotal(["stop", "--name", "early_herdr", "--space", space]));
@@ -128,7 +132,7 @@ export async function checkManagerEndedEarly({ cotal, check, home, root, space, 
     const freedThere = await again("early_herdr", "--runtime", "herdr");
     check("and that name is free too, and nobody deletes a file", freedThere.status === 0 && freedThere.pid !== undefined && freedThere.pid !== inHerdr.pid, freedThere);
     await cotal(["stop", "--name", "early_herdr", "--space", space]);
-    return 12;
+    return 14;
   } finally {
     spawnSync(join(bin, "tmux"), ["kill-server"]);
     if (realHerdr) for (const act of ["stop", "delete"]) herdr("session", act, session);

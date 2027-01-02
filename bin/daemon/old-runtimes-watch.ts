@@ -15,14 +15,15 @@ export function cleanUpLine({ removed, kept, stopped }: RuntimeCleanUp): string 
   return kept.length > 1 ? `daemon: no old copy of Cotal could be removed. Kept: ${stays}` : undefined;
 }
 
-/** The service keeps a private copy of each version of Cotal that it runs. This removes the ones that nothing uses any more, once a day. */
-export function clearOldRuntimes(paths: DaemonPaths, home: string, log: (line: string) => void): { readonly close: () => void } {
+/** The service keeps a private copy of each version of Cotal that it runs. This removes the ones that nothing uses any more, once a day. On macOS and Windows
+ *  only the Managers run from copies, and `version` is the service's own. */
+export function clearOldRuntimes(paths: DaemonPaths, home: string, log: (line: string) => void, version?: string): { readonly close: () => void } {
   const entry = logicalExecutionEntry();
   let timer: ReturnType<typeof setTimeout> | undefined, closed = false, said: string | undefined;
   const again = (ms: number) => { if (!closed) timer = setTimeout(() => { void look(dirname(dirname(entry!))); }, ms).unref(); };
   const look = async (installed: string) => {
     const done = await new Promise<RuntimeCleanUp>((resolve, reject) => {
-      const worker = new Worker(new URL("./old-runtimes-worker.js", import.meta.url), { workerData: { home, state: paths.state, installed }, execArgv: [] });
+      const worker = new Worker(new URL("./old-runtimes-worker.js", import.meta.url), { workerData: { home, state: paths.state, installed, version }, execArgv: [] });
       worker.unref();
       worker.once("message", resolve);
       worker.once("error", reject);

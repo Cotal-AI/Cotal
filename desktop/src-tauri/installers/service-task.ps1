@@ -425,7 +425,13 @@ public static class HeldFiles {
       foreach($row in $ownedRows) { if ($apps.Contains([int]$row.parentPid) -and $apps.Add([int]$row.pid)) { $changed=$true } }
     } while($changed)
     $live=@($ownedRows | Where-Object { !$apps.Contains([int]$_.pid) })
-    if ($live.Count -ne 0) { throw 'Another program still uses the interrupted installation or could not be identified. Close it before running setup again.' }
+    if ($live.Count -ne 0) {
+      $names=@($live | ForEach-Object { '{0} ({1})' -f $_.name,$_.pid }) -join ', '
+      # The service is only called off where that was read: it ran before the earlier setup, and has no instance now.
+      $serviceOff=!$damaged -and $state.installed -and $state.running -and $owned -and !$owned.foreign -and $owned.task.GetInstances(0).Count -eq 0
+      $unfinished=$(if ($serviceOff) { 'An earlier setup did not finish, so the background service stays off until setup finishes.' } else { 'An earlier setup did not finish.' })
+      throw "Close programs using this installation before retrying: $names. $unfinished"
+    }
     if ($owned -and !$owned.foreign -and $owned.task.GetInstances(0).Count -ne 0) { throw 'The owned task still has a native instance. No replacement was authorized.' }
     if ($damaged) {
       $state=@{schema=1;installPath=$root;targetVersion=$env:COTAL_SETUP_VERSION;oldVersion=$null;installed=[bool]($owned -and !$owned.foreign);foreign=[bool]($owned -and $owned.foreign);taskEnabled=[bool]($owned -and !$owned.foreign -and $owned.task.Enabled);running=$false;receiptDigest=$(if($owned -and !$owned.foreign){$owned.receiptDigest}else{$null});skippedProcesses=@($scan.skipped);executableNames=@($scan.executableNames);phase='copying';recoveryMessage=$recoveryMessage}

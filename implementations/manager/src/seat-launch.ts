@@ -135,6 +135,15 @@ function inlinePersonaDef(name: string, raw: unknown): { def: AgentDef; save: bo
   return { def, save: rec.save === true };
 }
 
+/** The refusal of a saved persona that another identity owns. An identity of the same person learns which one saved it.
+ *  Anybody else learns no more than for a name the catalog lacks. */
+function withheldPersona(ref: string, savedBy: string, askedBy: string): string {
+  const saved = parsePrincipalKey(savedBy);
+  if (saved === null || saved.owner !== parsePrincipalKey(askedBy)?.owner) return `no persona "${ref}"`;
+  const who = saved.actor === CLI_USER_ACTOR ? "your terminal" : `"${saved.actor}"`;
+  return `persona "${ref}" was saved under your sign-in by ${who}, and only ${who} or an admin may start it. Start it from there, or save it again under another name`;
+}
+
 /** The refusal a user-auth mesh gives a persona that names `endpoints`. */
 export function userMeshEndpointsRefusal(door: "spawn" | "define-persona"): string {
   return `${door}: this mesh has per-user auth, where endpoint access comes from the service owner's grants and a persona cannot hand it on (SPEC 13.15). ` +
@@ -574,7 +583,7 @@ export class SeatLaunch {
         const personaCaller = acting === undefined ? spawner ?? "" : principalKey(acting.owner, acting.actor).key;
         const admin = authenticatedCaller !== undefined && await this.deps.epAdminReach(authenticatedCaller).catch((error: unknown) => { throw launchCredentialRefusal(error); });
         if (!this.deps.canReadPersona(def.owner, personaCaller, admin))
-          return { error: `no persona "${ref}"` };
+          return { error: withheldPersona(ref, def.owner, personaCaller) };
       }
     }
     return { ref, configPath, def, agent: resolveAgentType({ flag: opts.agent, pin: def?.agent, callerDefault: opts.defaultAgent }) };

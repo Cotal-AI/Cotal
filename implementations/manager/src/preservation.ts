@@ -12,7 +12,7 @@ import { credRenewIntervalMs } from "./credential-renewal.js";
 import { resumesRefusedFullAccess } from "./full-access.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
-import { readInlineOpenCodePermission, usesInlineOpenCodePermission } from "./inline-opencode-permission.js";
+import { readInlineOpenCodePermission, UnreadSnapshotError, usesInlineOpenCodePermission } from "./inline-opencode-permission.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 import { RELEASED_LIMIT_STEPS_MS, RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay, type ReleasedAdoptionOutcome } from "./released-adoption-retry.js";
@@ -329,6 +329,8 @@ export class Preservation {
   private adoptionScan?: Promise<void>;
   private adoptionRescan = false;
   private readonly releasedAdoptions = new Map<string, ReleasedAdoption>();
+  /** Lifecycles whose process has custody here while their seat record is held back. */
+  private readonly heldLifecycles = new Set<string>();
   private adoptionLimitUntil = 0;
   private adoptionLimitFailures = 0;
   private adoptionLimitedAt?: string;
@@ -624,7 +626,8 @@ export class Preservation {
     return undefined;
   }
 
-  inventoryIntegrityError(entry: ManagerResumeAgent): string | undefined {
+  /** `unread` is called where a file couldn't be read for another reason than that it is missing. Nothing follows from that about the file. */
+  inventoryIntegrityError(entry: ManagerResumeAgent, unread?: () => void): string | undefined {
     if (entry.launch.source.kind === "manifest" && !entry.launch.source.runId)
       return "resolved manifest launch has no retained runId";
     if (!entry.dependencies.some((path) => resolve(path) === resolve(entry.launch.source.configPath)))
@@ -646,6 +649,7 @@ export class Preservation {
         const st = lstatSync(path);
         if (!st.isFile() || st.isSymbolicLink()) return `retained reference is not a regular non-symlink file: ${path}`;
       } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") unread?.();
         return `retained reference unavailable: ${path} (${rejectionText(e)})`;
       }
     }
@@ -675,21 +679,25 @@ export class Preservation {
           return `manifest source changed since it became effective: ${specPath}`;
       }
     } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") unread?.();
       return `retained reference cannot be hashed: ${rejectionText(e)}`;
     }
     return undefined;
   }
 
-  inventoryReferenceError(entry: ManagerResumeAgent, forWake = false): string | undefined {
+  inventoryReferenceError(entry: ManagerResumeAgent, forWake = false, unread?: () => void): string | undefined {
     if (forWake && recordsLaunchOptions(this.config.workspaceRoot, this.managerInstanceId, entry))
-      return this.inventoryIntegrityError(withoutKeptOptions(this.config.workspaceRoot, entry));
+      return this.inventoryIntegrityError(withoutKeptOptions(this.config.workspaceRoot, entry), unread);
     const readSaved = usesInlineOpenCodePermission(entry) ? readInlineOpenCodePermission : usesClaudePermissionMode(entry) ? readClaudePermissionMode : undefined;
     if (forWake && readSaved) {
       try { readSaved(this.config.workspaceRoot, entry); }
-      catch (error) { return rejectionText(error); }
-      return this.inventoryIntegrityError(entry);
+      catch (error) {
+        if (error instanceof UnreadSnapshotError) unread?.();
+        return rejectionText(error);
+      }
+      return this.inventoryIntegrityError(entry, unread);
     }
-    return this.inventoryRelaunchError(entry) ?? this.inventoryIntegrityError(entry);
+    return this.inventoryRelaunchError(entry) ?? this.inventoryIntegrityError(entry, unread);
   }
 
   fileDigestOrEmpty(path: string): string {
@@ -930,28 +938,55 @@ export class Preservation {
   }
 
   /** Whether a seat this Manager does not hold may still be taken back: a scan is under way or paused, the seats could not
-   *  be listed, or this one waits for its next check. */
+   *  be listed, its record is held back, or it waits for its next check. A seat whose record could not be read names no
+   *  lifecycle, and waits too. */
   takingOver(name: string, lifecycleUid: string): boolean {
-    if (this.adoptionScan || Date.now() < this.adoptionLimitUntil || this.releasedAdoptions.has("")) return true;
-    const key = this.releasedAdoptions.get(name)?.key;
-    return !!key && (JSON.parse(key) as unknown[])[0] === lifecycleUid;
+    if (this.adoptionScan || Date.now() < this.adoptionLimitUntil || this.releasedAdoptions.has("") || this.heldLifecycles.has(lifecycleUid)) return true;
+    const waiting = this.releasedAdoptions.get(name);
+    return waiting !== undefined && (!waiting.key || (JSON.parse(waiting.key) as unknown[])[0] === lifecycleUid);
   }
+
+  /** Whether the agent a request names runs here and this Manager has yet to take it back. One that the service refused to
+   *  validate is not waited for. The records are read only while some seat waits. */
+  takingBackTarget(target: { owner: string; actor: string }): boolean {
+    if (!this.adoptionScan && !this.releasedAdoptions.size && Date.now() >= this.adoptionLimitUntil) return false;
+    let names: string[];
+    try { names = this.releasedSeats().names; } catch { return false; }
+    return names.some((name) => {
+      if (this.releasedAdoptions.get(name)?.refused) return false;
+      try {
+        const record = readPrivateSeatRecord(this.config.workspaceRoot, this.config.space, name);
+        const identity = record?.agent.identity;
+        return identity?.mode === "user" && identity.owner === target.owner && identity.actor === target.actor &&
+          record!.instanceId === this.managerInstanceId && !this.deps.retirementPending(identity.lifecycleUid) && this.takingOver(name, identity.lifecycleUid);
+      } catch { return false; }
+    });
+  }
+
+  /** The names of the seats to take back, and what custody holds under each name. */
+  private releasedSeats(): { names: string[]; custody: Map<string, CustodyRecord[]> } {
+    const names = releasedSeatNames(this.config.workspaceRoot, this.config.space);
+    const hosted = this.runningTakeoverAvailable();
+    const custody = names.length || hosted ? custodyBySeatName(this.config.space, this.managerInstanceId) : new Map<string, CustodyRecord[]>();
+    return { names: hosted ? [...new Set([...names, ...custody.keys()])].sort() : names, custody };
+  }
+
+  /** Whether any seat may still be taken back. */
+  takingBack(): boolean { return this.adoptionScan !== undefined || Date.now() < this.adoptionLimitUntil || this.releasedAdoptions.size > 0; }
 
   /** Try each released seat that is due. Returns when the next one is, or Infinity. */
   private async scanReleasedSeats(quiet: boolean): Promise<number> {
     if (Date.now() < this.adoptionLimitUntil) return this.adoptionLimitUntil;
     let names: string[], custody: Map<string, CustodyRecord[]>;
     try {
-      names = releasedSeatNames(this.config.workspaceRoot, this.config.space);
-      const hosted = this.runningTakeoverAvailable();
-      custody = names.length || hosted ? custodyBySeatName(this.config.space, this.managerInstanceId) : new Map();
-      if (hosted) names = [...new Set([...names, ...custody.keys()])].sort();
+      ({ names, custody } = this.releasedSeats());
     } catch (e) {
       return this.failedAdoption("", "the released seats could not be listed", e);
     }
     for (const name of this.releasedAdoptions.keys()) {
       if (!names.includes(name)) this.releasedAdoptions.delete(name);
     }
+    this.heldLifecycles.clear();
     if (!names.length) {
       this.clearAdoptionLimit();
       return Infinity;
@@ -992,8 +1027,10 @@ export class Preservation {
         }
         next = Math.min(next, attempt.retryAt);
       } catch (e) {
-        if (e instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, e);
-        else next = Math.min(next, this.failedAdoption(name, `${name}: the released seat was not adopted`, e));
+        if (e instanceof HeldSeatRecordError) {
+          reportHeldSeatRecord(this.state, e);
+          for (const seat of custody.get(name) ?? []) if (seat.lifecycleUid) this.heldLifecycles.add(seat.lifecycleUid);
+        } else next = Math.min(next, this.failedAdoption(name, `${name}: the released seat was not adopted`, e));
       }
     }
     this.clearAdoptionLimit();

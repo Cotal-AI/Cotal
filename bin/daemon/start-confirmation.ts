@@ -1,6 +1,6 @@
 import { dirname } from "node:path";
 import { logicalExecutionEntry } from "@cotal-ai/workspace";
-import { confirmExecutionStart, watchExecutionStart } from "../cotal.js";
+import { confirmExecutionStart, dismissExecutionStart, watchExecutionStart } from "../cotal.js";
 import { retireSupersededGenerations } from "../execution-retire.js";
 import { queryDaemon } from "./client.js";
 import type { DaemonPaths } from "./endpoint.js";
@@ -12,6 +12,14 @@ export function watchStartExit(): void {
   if (!entry) return;
   try { watchExecutionStart(dirname(dirname(entry))); }
   catch (error) { process.stderr.write(`the start guard is not watching this start: ${error instanceof Error ? error.message : String(error)}\n`); }
+}
+
+/** This start is refused because another process already serves this home, so it isn't counted as a failed start of this release. */
+export function dismissStart(): void {
+  const entry = logicalExecutionEntry();
+  if (!entry) return;
+  try { dismissExecutionStart(dirname(dirname(entry))); }
+  catch (error) { process.stderr.write(`this refused start is counted as a failed one: ${error instanceof Error ? error.message : String(error)}\n`); }
 }
 
 const RETIRE_AFTER_MS = 60_000;

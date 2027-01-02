@@ -1,1 +1,1 @@
-export { importAccountComputerSpace, prepareCatalogTargets, validateCatalogSnapshot, type SpaceCatalogSnapshot } from "./space-catalog.js";
+export { importAccountComputerSpace, prepareCatalogTargets, validateCatalogSnapshot, type NamePermit, type NameTake, type SpaceCatalogSnapshot } from "./space-catalog.js";

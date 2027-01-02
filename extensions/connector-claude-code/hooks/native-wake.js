@@ -1,4 +1,5 @@
-import { startCommandReader } from './commands.js';
+import { commandReaderUp, startCommandReader } from './commands.js';
+import { keepReader } from './server-back.js';
 import { endStreamSession } from './stream.js';
 import { release as releaseHold, resume as resumeHold } from './hold.js';
 
@@ -23,9 +24,17 @@ const wakeRows = new Set();
 const previews = new Map();
 let submitting = false;
 let paused = false;
+// Delivery was paused when the running turn began, so it pauses again when that turn ends.
+let pausedBefore = false;
 let active = false;
 let reader;
 let readerSession;
+// The reader ended and nothing here ended it, so this conversation still needs one.
+let readerLost = false;
+// Raised by each start and each stop of the reader. A start that waited finds out by it that a later
+// start or stop has decided since, and leaves the reader to that one.
+let readerTurn = 0;
+let keeping = false;
 let nativeBinding;
 
 function approvalLine(line) {
@@ -85,9 +94,7 @@ async function resumeInline($) {
     retries.delete(key);
   }
   if (reopen) {
-    await reader?.return();
-    reader = undefined;
-    readerSession = undefined;
+    await stopReader();
     void listen($);
   }
 }
@@ -186,7 +193,37 @@ async function submit($, inTurn = false) {
   }
 }
 
+// The reader is forgotten before it is ended, so that `listen` does not take its end for a loss.
+async function endReader() {
+  const last = reader;
+  reader = undefined;
+  readerSession = undefined;
+  await last?.return();
+}
+
+function stopReader() {
+  readerTurn += 1;
+  return endReader();
+}
+
+// Without its readers the conversation is not told about a message, and its person cannot send it
+// words from Cotal. Each is this plugin's own child, and nobody else starts it again.
+function keepReaders($) {
+  if (keeping) return;
+  keeping = true;
+  keepReader($, {
+    up: () => (readerLost ? false : reader ? true : undefined),
+    start: () => {
+      $.ui.log('Cotal: the process that brings messages to this conversation ended, so Cotal starts it again');
+      void listen($);
+    },
+  });
+  keepReader($, { up: commandReaderUp, start: () => startCommandReader($) });
+}
+
 async function listen($) {
+  const turn = ++readerTurn;
+  let mine;
   try {
     // Managed sessions already own a native channel and do not carry this CLI record.
     if (await $.env.get('COTAL_NAME') || await $.env.get('COTAL_LINK') || await $.env.get('COTAL_AGENT_FILE')) return;
@@ -196,12 +233,15 @@ async function listen($) {
       throw new Error('missing Cotal CLI record');
     }
     const session = await $.session.id();
-    if (reader && readerSession === session) return;
-    await reader?.return();
+    if (turn !== readerTurn || (reader && readerSession === session)) return;
+    await endReader();
+    if (turn !== readerTurn) return;
     readerSession = session;
-    reader = $.process.spawn({ argv: [record.node ?? record.argv[0], root + '/dist/monitor.cjs', '--native', '--session', session] });
+    mine = reader = $.process.spawn({ argv: [record.node ?? record.argv[0], root + '/dist/monitor.cjs', '--native', '--session', session] });
+    readerLost = false;
+    keepReaders($);
     let buffer = '';
-    for await (const piece of reader) {
+    for await (const piece of mine) {
       if (piece.stream !== 'stdout') continue;
       buffer += piece.text;
       for (let end; (end = buffer.indexOf('\n')) >= 0;) {
@@ -235,8 +275,12 @@ async function listen($) {
       if (buffer.length > 4120) throw new Error('invalid Cotal wake feed');
     }
   } catch {
-    await reader?.return();
+    await mine?.return();
     $.ui.log('Cotal incoming auto-wake is unavailable. Run cotal setup, then reopen Claude.');
+  }
+  if (mine && reader === mine) {
+    reader = undefined;
+    readerLost = true;
   }
 }
 
@@ -309,13 +353,23 @@ export function register(on) {
     // The engine stamps the person's input. Peer deliveries, timers and another plugin's prompt
     // must not restart work after Stop. Desktop and SDK hosts submit their own input as sdk.
     if (!result?.drop && ['composer', 'bridge', 'sdk'].includes(e.origin?.kind)) {
+      pausedBefore = false;
       paused = false;
       await resumeInline($);
     }
     return result;
   });
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) active = true;
+    if (e.agentId === undefined) {
+      active = true;
+      // This turn runs although delivery is paused, as a timer's does after Stop. What waits
+      // reaches it at its next tool call. It ends paused again, so a delivery starts no turn.
+      if (paused) {
+        pausedBefore = true;
+        paused = false;
+        void resumeInline($).catch(() => {});
+      }
+    }
     return next(e);
   });
   on('tool.call', async ($, e, next) => {
@@ -350,8 +404,9 @@ export function register(on) {
     const completed = await next(e);
     if (e.agentId !== undefined) return completed;
     active = false;
-    // Stop pauses both wake paths; only the host's next person-origin prompt resumes them.
-    if (e.isAborted) {
+    // Stop pauses both wake paths between turns; only the host's next person-origin prompt resumes them.
+    if (e.isAborted || pausedBefore) {
+      pausedBefore = false;
       paused = true;
       for (const frame of offers.values()) await deferInline($, frame);
       offers.clear();
@@ -362,10 +417,12 @@ export function register(on) {
   on('session.end', async ($, e, next) => {
     endStreamSession();
     await releaseHold($);
-    await reader?.return();
-    reader = undefined;
-    readerSession = undefined;
+    await stopReader();
+    readerLost = false;
     nativeBinding = undefined;
+    // A stop belongs to the conversation that ends here. The next one starts with delivery open.
+    paused = false;
+    pausedBefore = false;
     pending.clear();
     offers.clear();
     retries.clear();

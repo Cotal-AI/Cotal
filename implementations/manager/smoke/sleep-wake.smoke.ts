@@ -3282,7 +3282,8 @@ try {
     mgr = undefined;
     await wait(2_200); // ensure the 1-second static credential is expired before Manager restarts
 
-    mgr = new FixtureManager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
+    // A start option changes with this restart: the Manager's name.
+    mgr = new FixtureManager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs, name: "desk" });
     await checkWakeBeforeKeeper(mgr, peerA, staticWs, staticSpace, earlyName);
     await checkFailedCustodyClearAfterBoot(mgr, staticWs, staticSpace, clearFaultBoot);
     await checkWakeSessionScanFault(mgr, sandboxHome);
@@ -3305,6 +3306,9 @@ try {
     check("Cell 5d: sleeper-a wakes cleanly after Manager restart",
       wakeAfterRestart?.ok === true && (wakeAfterRestart.data as { lifecycleUid?: string } | undefined)?.lifecycleUid === initialUid,
       wakeAfterRestart);
+    check("Cell 5e: the Manager that woke it has the name its start changed",
+      peerA.getRoster().some((p) => p.card.name === "desk") && !peerA.getRoster().some((p) => p.card.name === "manager" && p.status !== "offline"),
+      peerA.getRoster().map((p) => [p.card.name, p.status]));
 
     const wakeExpiredStatic = await mgr.wake("expired-cred-seat");
     const renewedRecord = readSeatRecord(staticWs, staticSpace, "expired-cred-seat");
@@ -3898,7 +3902,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 207;
+const EXPECTED_CHECKS = 208;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
