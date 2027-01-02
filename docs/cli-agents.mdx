@@ -104,7 +104,13 @@ it. `cotal wake` then names both versions. Run `cotal update` to move the manage
 
 `cotal invoke manager sleep --name <name> --admin --args '{"check":true}'` asks whether an agent could
 sleep now. It gives the same refusal, except for running agents that this one started: it lists those
-you may put to sleep. It leaves the agent as it is.
+you may put to sleep. It also refuses while the agent's persona file differs from the one it started
+with, because a wake would fail. It leaves the agent as it is.
+
+An agent keeps its conversation when its persona file was edited, moved or deleted while it ran. That
+applies when you put it to sleep and when its program ends by itself. A wake needs the file as it was
+when the agent started. Until it is back, `cotal wake` names the file and the agent stays asleep. To
+use the changed file, start a new agent from it.
 
 Managed Hermes agents on Linux and macOS can sleep with their conversation profiles. A Hermes wake
 refuses if it cannot reopen the recorded profile.

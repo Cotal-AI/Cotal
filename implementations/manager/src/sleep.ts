@@ -150,11 +150,11 @@ export class ManagerSleep {
   ): Promise<AsleepSeatRecord> {
     const sessionId = agent.launch.sessionId;
     if (!sessionId) throw new NotStartableAgain("there is no proved conversation to keep");
-    const integrity = this.m["inventoryReferenceError"](agent, true);
+    const integrity = this.m["inventoryReferenceError"](agent, true, true);
     if (integrity) throw new NotStartableAgain(integrity,
       usesInlineOpenCodePermission(agent) && integrity === INLINE_OPENCODE_PERMISSION_MISSING ? "permission-map-missing" : "launch-unavailable");
     try {
-      const authority = await withTimeout(this.m["validateRetainedAuthority"](agent, stopped.reason === "requested" ? "stop" : "keep-stopped"), 8_000, "the authority did not answer");
+      const authority = await withTimeout(this.m["validateRetainedAuthority"](agent, stopped.reason === "requested" ? "stop" : "keep"), 8_000, "the authority did not answer");
       agent = { ...agent, role: (authority.role || undefined) === agent.role ? agent.role : undefined, launch: { ...agent.launch, ...authority.access } };
       const expiry = authority.rootExpiresAt;
       if (agent.identity.mode === "user" && expiry !== undefined && Number.isSafeInteger(expiry)) {
@@ -728,7 +728,7 @@ export class ManagerSleep {
   private async answerSleepCheck(
     a: ManagedAgent, { background, conversation }: { background: "none" | "unknown"; conversation?: QuiescedConversation }, callerOpts: SleepCaller | undefined,
   ): Promise<ControlReply> {
-    const kept = conversation && await this.keepableConversation(a, conversation);
+    const kept = conversation && await this.keepableConversation(a, conversation, false);
     if (kept && "refusal" in kept) return kept.refusal;
     const running = this.runningChildren(a), children: string[] = [];
     for (const child of running) {
@@ -885,7 +885,7 @@ export class ManagerSleep {
     wakeBy: number | undefined,
   ): Promise<ControlReply> {
     const asleepAt = Date.now();
-    const kept = await this.keepableConversation(a, quiesced);
+    const kept = await this.keepableConversation(a, quiesced, true);
     if ("refusal" in kept) return this.refusedSleep(a, kept.refusal);
     const { resumeAgent, sessionFile, sessionDigest } = kept;
     // As during a wake, the record names the process that may still run. It says `asleep` only after that process has exited.
@@ -992,7 +992,7 @@ export class ManagerSleep {
   }
 
   /** What plain sleep records of the agent and its conversation, or why it can't. It reads, and changes nothing. */
-  private async keepableConversation(a: ManagedAgent, quiesced: QuiescedConversation): Promise<
+  private async keepableConversation(a: ManagedAgent, quiesced: QuiescedConversation, keeping: boolean): Promise<
     { resumeAgent: ManagerResumeAgent; sessionFile?: string; sessionDigest?: string } | { refusal: ControlReply }
   > {
     if (a.agent === "claude" && !quiesced.sessionFile && !beginsAnew(a, quiesced)) {
@@ -1003,7 +1003,7 @@ export class ManagerSleep {
       const baseEntry = this.m["resumeEntryOf"](a);
       let sessionFile: string | undefined;
       let sessionDigest: string | undefined;
-      const referenceError = this.m["inventoryReferenceError"](baseEntry, true);
+      const referenceError = this.m["inventoryReferenceError"](baseEntry, true, keeping);
       if (referenceError) throw new Error(referenceError);
       if (baseEntry.identity.mode === "user") {
         const { access, role } = await withTimeout(this.m["validateRetainedAuthority"](baseEntry, "stop"), 8_000, "the authority did not answer");

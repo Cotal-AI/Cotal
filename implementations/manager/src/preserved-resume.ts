@@ -68,7 +68,7 @@ interface PreparedResume {
 
 type MaterializedResume = PreparedResume & { spec: LaunchSpec };
 type RetainedLaunchAuthority = Pick<LaunchOpts, "id" | "creds" | "userAuth" | "role"> & { access: RetainedAccess; rootExpiresAt?: number; starter?: string };
-type RetainedAuthorityPurpose = "relaunch" | "wake" | "adopt-running" | "keep-stopped" | "restart-in-process" | "stop";
+type RetainedAuthorityPurpose = "relaunch" | "wake" | "adopt-running" | "keep" | "keep-stopped" | "restart-in-process" | "stop";
 
 /** What {@link PreservedResume} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
@@ -725,7 +725,7 @@ export class PreservedResume {
   ): Promise<RetainedLaunchAuthority> {
     // Adoption already checked the references. In-process recovery has its own live launch options.
     const referenceError = purpose === "adopt-running" || purpose === "restart-in-process" ? undefined
-      : this.inventoryReferenceError(entry, purpose === "wake" || purpose === "keep-stopped" || purpose === "stop");
+      : this.inventoryReferenceError(entry, purpose !== "relaunch", purpose === "keep" || purpose === "stop");
     if (referenceError) throw new Error(`retained agent ${entry.name}: ${referenceError}`);
     const access = retainedAccess(entry.launch);
     this.validateRetainedEventChannels(entry, access);
@@ -772,7 +772,7 @@ export class PreservedResume {
     const expected = resolve(entry.identity.credential.path);
     if (!candidates.includes(expected))
       throw new Error(`retained credential reference for ${entry.name} is not a manager-owned path (expected ${candidates.join(" or ")})`);
-    if (purpose === "keep-stopped" || purpose === "stop") await this.assertStoppedStaticAuthority(entry);
+    if (purpose === "keep" || purpose === "keep-stopped" || purpose === "stop") await this.assertStoppedStaticAuthority(entry);
     let credentialText: string;
     try {
       // Check the file the child will read at launch and the stored value that supplies its identity.
@@ -834,7 +834,7 @@ export class PreservedResume {
       const sentinelCreds = await secrets.get(agentSecretKeyForFile(recordedSentinel, this.config.space));
       if (actorToken === undefined || sentinelCreds === undefined)
         throw new Error("the retained actor token / sentinel credential is not in the secret store");
-      const readExpiry = purpose === "keep-stopped" || purpose === "stop";
+      const readExpiry = purpose === "keep" || purpose === "keep-stopped" || purpose === "stop";
       const adopted = this.remoteAuthority
         ? await this.remoteAuthority.validateRetainedAgent({
             owner: entry.identity.owner,

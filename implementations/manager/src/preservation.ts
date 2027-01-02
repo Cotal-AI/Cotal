@@ -624,7 +624,10 @@ export class Preservation {
     return undefined;
   }
 
-  inventoryIntegrityError(entry: ManagerResumeAgent): string | undefined {
+  /** With `keeping` an agent that ends keeps its conversation whatever became of its persona file since the start. A wake checks
+   *  that file. */
+  inventoryIntegrityError(entry: ManagerResumeAgent, keeping = false): string | undefined {
+    const anyPersona = keeping && entry.launch.source.kind !== "inline";
     if (entry.launch.source.kind === "manifest" && !entry.launch.source.runId)
       return "resolved manifest launch has no retained runId";
     if (!entry.dependencies.some((path) => resolve(path) === resolve(entry.launch.source.configPath)))
@@ -636,7 +639,7 @@ export class Preservation {
       if (!entry.dependencies.some((path) => resolve(path) === resolve(specPath)))
         return `manifest source is not declared as a retained dependency: ${specPath}`;
     }
-    const required = [...entry.dependencies];
+    const required = entry.dependencies.filter((path) => !anyPersona || resolve(path) !== resolve(entry.launch.source.configPath));
     if (entry.identity.mode === "static") required.push(entry.identity.credential.path);
     if (entry.identity.mode === "user") {
       required.push(entry.identity.actorToken.path, entry.identity.sentinelCredential.path);
@@ -660,7 +663,7 @@ export class Preservation {
     }
     try {
       // An update replaces an untouched shipped persona. The agent keeps what its launch and its grant record, so that is no change to it.
-      const started = entry.launch.source.configSha256, now = this.fileDigest(entry.launch.source.configPath);
+      const started = entry.launch.source.configSha256, now = anyPersona ? started : this.fileDigest(entry.launch.source.configPath);
       if (now !== started && !shippedPersonaReplaced(started, now))
         return `launch config changed since it became effective: ${entry.launch.source.configPath}`;
       if (entry.identity.mode === "static" && this.fileDigest(entry.identity.credential.path) !== entry.identity.credential.sha256)
@@ -680,16 +683,16 @@ export class Preservation {
     return undefined;
   }
 
-  inventoryReferenceError(entry: ManagerResumeAgent, forWake = false): string | undefined {
+  inventoryReferenceError(entry: ManagerResumeAgent, forWake = false, keeping = false): string | undefined {
     if (forWake && recordsLaunchOptions(this.config.workspaceRoot, this.managerInstanceId, entry))
-      return this.inventoryIntegrityError(withoutKeptOptions(this.config.workspaceRoot, entry));
+      return this.inventoryIntegrityError(withoutKeptOptions(this.config.workspaceRoot, entry), keeping);
     const readSaved = usesInlineOpenCodePermission(entry) ? readInlineOpenCodePermission : usesClaudePermissionMode(entry) ? readClaudePermissionMode : undefined;
     if (forWake && readSaved) {
       try { readSaved(this.config.workspaceRoot, entry); }
       catch (error) { return rejectionText(error); }
-      return this.inventoryIntegrityError(entry);
+      return this.inventoryIntegrityError(entry, keeping);
     }
-    return this.inventoryRelaunchError(entry) ?? this.inventoryIntegrityError(entry);
+    return this.inventoryRelaunchError(entry) ?? this.inventoryIntegrityError(entry, keeping);
   }
 
   fileDigestOrEmpty(path: string): string {

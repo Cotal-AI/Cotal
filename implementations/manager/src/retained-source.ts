@@ -7,7 +7,9 @@
  */
 import type { MeshLaunchAgent } from "@cotal-ai/core";
 import { rejectionText } from "@cotal-ai/core";
-import { loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, mergeLaunchOptions, personaSkillChoice, type SkillChoice } from "@cotal-ai/workspace";
+import { loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, mergeLaunchOptions, personaSkillChoice, shippedPersonaReplaced, type SkillChoice } from "@cotal-ai/workspace";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
 import { readClaudePermissionMode, usesClaudePermissionMode } from "./claude-permission-mode.js";
 import { wakeLaunchOptions } from "./kept-launch-options.js";
 import { launchSpecForRun } from "./launch.js";
@@ -28,12 +30,27 @@ export interface RetainedSource {
 
 /** The source for a wake. What the start request named comes back over the source's own options, whole or not at all. */
 export async function readWakeSource(config: Pick<ManagerConfig, "workspaceRoot" | "space" | "secrets">, instanceId: string, entry: ManagerResumeAgent): Promise<RetainedSource | { refusal: string }> {
+  const changed = changedPersona(entry);
+  if (changed) return { refusal: changed };
   let named: Record<string, unknown> | undefined;
   try { named = await wakeLaunchOptions(config, instanceId, entry); }
   catch (e) { return { refusal: rejectionText(e) }; }
   if (!named) return readRetainedSource(config.workspaceRoot, config.space, entry, true);
   const read = readSource(config.workspaceRoot, config.space, entry, false);
   return "refusal" in read ? read : { ...read, launchOptions: mergeLaunchOptions(read.launchOptions, named), namedOptions: true };
+}
+
+/** An agent is kept also when its persona file changed or went away since its start. Its wake needs the original one. */
+function changedPersona({ launch: { source } }: ManagerResumeAgent): string | undefined {
+  if (source.kind === "inline") return undefined;
+  try {
+    const now = lstatSync(source.configPath).isFile() ? createHash("sha256").update(readFileSync(source.configPath)).digest("hex") : undefined;
+    if (now === source.configSha256 || (now && shippedPersonaReplaced(source.configSha256, now))) return undefined;
+  } catch (e) {
+    // The read of the file below names every other error.
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+  }
+  return `put its original persona file back, or remove the agent and start a new one from the file you want. Changed or missing since its start: ${source.configPath}`;
 }
 
 export function readRetainedSource(workspaceRoot: string, space: string, entry: ManagerResumeAgent, forWake = false): RetainedSource | { refusal: string } {

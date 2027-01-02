@@ -1057,6 +1057,57 @@ async function checkSleepAfterInstallation(manager: Manager, peer: CotalEndpoint
   }
 }
 
+/** A person edits, deletes or links an agent's persona file while it runs. The conversation is kept each time, and the wake needs the original file. */
+async function checkChangedPersona(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
+  const name = "changed-persona", text = `a message for ${name}`, agent = await startIdlePi(manager, peer, workspace, name);
+  const file = join(workspace, ".cotal", "agents", `${name}.md`), original = readFileSync(file, "utf8"), aside = `${file}.aside`;
+  const idle = () => until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle"));
+  const kept = () => manager["sleepComponent"].asleep.get(name)?.record;
+  const edit = () => writeFileSync(file, `${original}Be brief.\n`);
+  const says = wakeRefusalSays(name, `put its original persona file back, or remove the agent and start a new one from the file you want. Changed or missing since its start: ${file}`);
+  const staysAsleep = async (label: string) => {
+    const reply = await manager.wake(name);
+    check(label, !reply.ok && reply.outcome === "not-executed" && reply.error === says && kept()?.state === "asleep", reply);
+  };
+  const wakes = async (label: string) => {
+    rmSync(file, { force: true });
+    writeFileSync(file, original);
+    const reply = await manager.wake(name), data = reply.data as { sessionId?: string; conversation?: string } | undefined;
+    check(label, reply.ok && data?.sessionId === session && data.conversation === "same" && Boolean(await idle()), reply);
+  };
+  await sendPeerDm(peer, name, text);
+  assert.ok(await until(() => provider.turns.some((turn) => turn.allText.includes(text))) && await idle());
+  const session = manager["readManagedSession"](agent);
+  try {
+    edit();
+    const asked = await manager.sleep(name, undefined, { check: true });
+    check("a check refuses an agent whose edited persona file would stop its wake, and leaves it running",
+      !asked.ok && asked.outcome === "not-executed" && asked.error?.includes(file) === true && agent.handle.status() === "running", asked);
+    const slept = await manager.sleep(name);
+    check("a person can put that agent to sleep with its conversation", slept.ok && kept()?.sleep.sessionId === session, slept);
+    await staysAsleep("its wake names the file and both ways on");
+    await wakes("with the original file back it wakes in its conversation");
+
+    rmSync(file);
+    const forced = await manager.sleep(name, undefined, { now: true });
+    check("an agent whose persona file was deleted can be put to sleep at once", forced.ok && kept()?.stopped?.reason === "requested", forced);
+    writeFileSync(aside, original);
+    symlinkSync(aside, file);
+    await staysAsleep("a link in the place of the file does not wake it");
+    await wakes("and the file itself does");
+
+    edit();
+    const pid = manager["agents"].get(name)?.handle.pid;
+    if (pid) process.kill(pid, "SIGKILL");
+    await until(kept);
+    check("an agent that ends by itself after the edit is kept", kept()?.stopped?.reason === "killed", kept()?.stopped);
+    await wakes("and wakes in its conversation with the original file");
+  } finally {
+    rmSync(aside, { force: true });
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
 /** Refuse a sleep after the agent paused for it, once while the agent can't be told to go on and once while it can. */
 async function checkRefusedSleep(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
   const name = "sleep-refused-late", text = `a message after the refused sleep of ${name}`;
@@ -1980,7 +2031,7 @@ async function checkWakePersonaReadFault(manager: Manager, workspace: string, sp
     const left = readdirSync(root).filter((file) => file.startsWith(prefix));
     check("Cell 34b: a persona that can't be read when the wake starts is refused before a wake folder exists",
       !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
-      reply.error === wakeRefusalSays(name, `ENOENT: no such file or directory, lstat '${source}'`) &&
+      reply.error === wakeRefusalSays(name, `put its original persona file back, or remove the agent and start a new one from the file you want. Changed or missing since its start: ${source}`) &&
       moved && watching === true && seen.length === 0 && left.length === 0 && state === "asleep" && attempts === 0 && !manager["agents"].has(name),
       { reply, state, moved, watching, seen, left, attempts });
   } finally {
@@ -2695,6 +2746,7 @@ try {
     await checkCombinedWakeFenceFault(mgr, peerA, staticWs, staticSpace, (hook) => { onEviction = hook; });
     await checkRefusedSleep(mgr, peerA, staticWs);
     await checkSleepAfterInstallation(mgr, peerA, staticWs);
+    await checkChangedPersona(mgr, peerA, staticWs);
     await checkTurnDuringSleep(mgr, peerA, staticWs, staticSpace, staticBroker.servers, staticAuth);
     await checkKeeperFenceWords(mgr, peerA, staticWs,
       makeManagerEndpointHolderEvictor({ space: staticSpace, servers: staticBroker.servers, auth: staticAuth, log: () => {} }), (hook) => { onEviction = hook; });
@@ -3898,7 +3950,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 207;
+const EXPECTED_CHECKS = 216;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
