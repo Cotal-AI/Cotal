@@ -640,9 +640,12 @@ agent sleeps: it names what is busy, stops nothing and exits 2. Some
 [agents can't sleep](cli-agents.mdx#sleep-and-wake). It names them and stops nothing either.
 
 An agent can start a turn after others went to sleep. The command then waits for that agent, also without a
-terminal. If it ends there, the stack keeps running, exit 4. Run it again to go on, or run `cotal up` to wake
-the agents that sleep. `cotal status` in that folder names them until they are awake, also while the stack is
-stopped.
+terminal. At a terminal, Ctrl-C ends that wait with exit 4 and the stack keeps running. Run the command again to
+go on, or run `cotal up` to wake the agents that sleep. `cotal status` in that folder names them until they are
+awake, also while the stack is stopped.
+
+If you stop a foreground `cotal up` while it wakes them, the agents it has not woken yet stay asleep until the
+next `cotal up`.
 
 An agent you had put to sleep yourself stays asleep. The command needs a running manager and stops the whole
 stack, so it takes no service name, `--with-agents`, `--preserve-state` or `--dry-run`.

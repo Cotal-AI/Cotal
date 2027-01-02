@@ -369,6 +369,8 @@ export interface WakeDeps extends Pick<RestDeps, "ask"> {
   /** The start of an agent's present sleep, as the space shows it. Given when this run did not put the agents to sleep
    *  itself: only the recorded sleep is ended. */
   readonly sleepStart?: (lifecycleUid: string) => Promise<number | undefined>;
+  /** Whether the stack is to stop. No further agent wakes then, and the rest stay in the record. */
+  readonly stopped?: () => boolean;
 }
 
 /** How the agents of a finished update came back. */
@@ -377,6 +379,8 @@ export interface WakeOutcome {
   readonly asleep: readonly { readonly name: string; readonly reason: string }[];
   /** Agents the Manager does not list any more. */
   readonly gone: readonly string[];
+  /** Agents that stay in the record because a stop came before they were asked. */
+  readonly unasked?: readonly string[];
 }
 
 /** Wake the agents an update put to sleep, and no other. One that does not wake holds up none of the others and
@@ -385,6 +389,10 @@ export async function wakeRested(host: RestHost, deps: WakeDeps): Promise<WakeOu
   let left = readRestRecord(host);
   const awake: string[] = [], gone: string[] = [], asleep: { name: string; reason: string }[] = [];
   if (!left) return { awake, asleep, gone };
+  const outcome = (): WakeOutcome => {
+    const unasked = deps.stopped?.() ? left!.agents.flatMap(({ name }) => asleep.some((refused) => refused.name === name) ? [] : [name]) : [];
+    return { awake, asleep, gone, ...(unasked.length > 0 ? { unasked } : {}) };
+  };
   const drop = (agent: RestingAgent): void => { left = { ...left!, agents: left!.agents.filter((other) => other !== agent) }; saveRestRecord(host, left); };
   const rows = async (): Promise<Map<string, unknown> | undefined> => {
     const reply = await asked(deps, "ps", undefined, CHECK_MS);
@@ -393,8 +401,9 @@ export async function wakeRested(host: RestHost, deps: WakeDeps): Promise<WakeOu
     return new Map((reply.data as { lifecycleUid?: unknown; status?: unknown }[]).map((row) => [String(row.lifecycleUid), row.status]));
   };
   let listed = await rows();
-  for (const giveUpAt = Date.now() + LISTED_MS; (!listed || left.agents.some((agent) => !listed!.has(agent.lifecycleUid))) && Date.now() < giveUpAt; listed = await rows()) await deps.pause(1_000);
+  for (const giveUpAt = Date.now() + LISTED_MS; (!listed || left.agents.some((agent) => !listed!.has(agent.lifecycleUid))) && Date.now() < giveUpAt && !deps.stopped?.(); listed = await rows()) await deps.pause(1_000);
   const agents = left.agents;
+  if (deps.stopped?.()) return outcome();
   if (!listed) return { awake, gone, asleep: agents.map(({ name }) => ({ name, reason: `${name}: the agent host did not list its agents` })) };
   const wake = async (agent: RestingAgent): Promise<void> => {
     const { name, lifecycleUid } = agent, status = listed!.get(lifecycleUid);
@@ -405,22 +414,24 @@ export async function wakeRested(host: RestHost, deps: WakeDeps): Promise<WakeOu
       if (at === undefined) { asleep.push({ name, reason: `${name}: the space does not show since when it sleeps` }); return; }
       if (agent.asleepAt === undefined ? at < agent.askedAt : at !== agent.asleepAt) return drop(agent);
     }
+    if (deps.stopped?.()) return;
     const reply = await asked(deps, "wake", { name }, WAKE_MS);
     if (reply.ok || (await rows())?.get(lifecycleUid) === "running") { awake.push(name); return drop(agent); }
     asleep.push({ name, reason: refusal(name, reply) });
   };
   for (const round of [...new Set(agents.map((agent) => agent.round))].sort((a, b) => b - a)) {
     const waiting = agents.filter((agent) => agent.round === round);
-    while (waiting.length > 0) await Promise.all(waiting.splice(0, WAKES_AT_ONCE).map(wake));
+    while (waiting.length > 0 && !deps.stopped?.()) await Promise.all(waiting.splice(0, WAKES_AT_ONCE).map(wake));
   }
-  return { awake, asleep, gone };
+  return outcome();
 }
 
 /** What a person reads once the agents were woken. */
-export function wokenLines(space: string, { awake, asleep, gone }: WakeOutcome, by?: RestRecord["by"]): string[] {
+export function wokenLines(space: string, { awake, asleep, gone, unasked = [] }: WakeOutcome, by?: RestRecord["by"]): string[] {
   return [
     ...(awake.length > 0 ? [`Awake again in the space ${space}, each in its conversation: ${named(awake)}.`] : []),
     ...(gone.length > 0 ? [`The agent host for ${space} no longer lists ${named(gone)}, which the ${by ?? "update"} had put to sleep.`] : []),
+    ...(unasked.length > 0 ? [`Not woken, because a stop was requested: ${named(unasked)}. The next \`cotal up\` wakes ${unasked.length > 1 ? "them" : "it"}.`] : []),
     ...asleep.flatMap(({ name, reason }) => [`Still asleep: ${reason}`, `    cotal wake ${shellPath(name)} --space ${shellPath(space)}`]),
   ];
 }

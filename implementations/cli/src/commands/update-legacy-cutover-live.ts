@@ -133,12 +133,12 @@ async function restForMove(cut: LocalLegacyCutoverOptions, staying: StayingManag
 }
 
 /** Wake what an update or a stop put to sleep on this Manager, which serves the stack now. True when every agent is awake. */
-async function wakeOnNewVersion(manager: OwnUpdateManager, targetVersion: string, out: (line: string) => void, sleepStart?: WakeDeps["sleepStart"]): Promise<boolean> {
+async function wakeOnNewVersion(manager: OwnUpdateManager, targetVersion: string, out: (line: string) => void, more: Pick<WakeDeps, "sleepStart" | "stopped"> = {}): Promise<boolean> {
   const host: RestHost = { space: manager.space, root: manager.root, targetVersion };
   const record = readRestRecord(host);
   if (!record) return true;
   const { ask, end } = askerOver(manager, await signIn(manager));
-  const woken = await wakeRested(host, { ask, pause, ...(sleepStart ? { sleepStart } : {}) }).finally(end);
+  const woken = await wakeRested(host, { ask, pause, ...more }).finally(end);
   for (const line of wokenLines(manager.space, woken, record.by)) out(line);
   return woken.asleep.length === 0;
 }
@@ -148,8 +148,9 @@ const shownSleepStart = (manager: OwnUpdateManager): WakeDeps["sleepStart"] => a
   (await rosterOf({ space: manager.space, server: manager.server })).find((seen) => seen.lifecycleUid === lifecycleUid && seen.status === "asleep")?.sleep?.at;
 
 /** `cotal up` goes on from an update that ended while agents were asleep: it wakes them once the Manager has the installed
- *  version. Agents that `cotal down --keep-agents` put to sleep wake on whatever version serves the stack. The stack is up by then, so what goes wrong here is said and does not change the result of `up`. */
-export async function wakeAfterUp(root: string, version: string, out: (line: string) => void): Promise<void> {
+ *  version. Agents that `cotal down --keep-agents` put to sleep wake on whatever version serves the stack. The stack is up by then, so what goes wrong here is said and does not change the result of `up`.
+ *  Once `stopped` says that the stack is to stop, no further agent wakes and the rest stay in the record. */
+export async function wakeAfterUp(root: string, version: string, out: (line: string) => void, stopped: () => boolean = () => false): Promise<void> {
   for (const { space } of recordedLocalProcessPaths(REST_RECORD, root)) {
     if (space === undefined) continue;
     let by: "stop" | undefined;
@@ -157,7 +158,7 @@ export async function wakeAfterUp(root: string, version: string, out: (line: str
       const record = readRestRecord({ root, space });
       by = record?.by;
       const manager = (await selectUpdateManagers({ space })).managers.find((own) => canonicalRoot(own.root) === canonicalRoot(root));
-      if (manager && (by === "stop" || await managerToMove(manager, version) === "current")) await wakeOnNewVersion(manager, version, out, shownSleepStart(manager));
+      if (manager && (by === "stop" || await managerToMove(manager, version) === "current")) await wakeOnNewVersion(manager, version, out, { sleepStart: shownSleepStart(manager), stopped });
       else for (const line of restingLines(record, root)) out(line);
     } catch (error) {
       out(`The space ${space} is up. The agents ${by ? "the stop" : "an update"} had put to sleep there could not be woken: ${oneLine(error instanceof Error ? error.message : String(error))}. Run \`${by ? "cotal up" : "cotal update"}\` to wake them.`);
@@ -639,7 +640,7 @@ export async function cutoverLocalLegacyManagers(
       stayed = true;
       continue;
     }
-    if (found === "current" && !await wakeOnNewVersion(manager, targetVersion, out, shownSleepStart(manager))) stayed = true;
+    if (found === "current" && !await wakeOnNewVersion(manager, targetVersion, out, { sleepStart: shownSleepStart(manager) })) stayed = true;
     if (!found || typeof found === "string") continue;
     const { controlTarget, oldVersion, sourceEpoch } = found;
     const temp = unusableTempFolder();

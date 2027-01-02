@@ -9,6 +9,7 @@ import { cliVersion } from "../lib/version.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { askerOver, signIn, waitForAgents } from "./update-legacy-cutover-live.js";
 import { holderLines, named, readRestRecord, reopensAfterSleep, restAgents, type RestDeps, type RestHost, type RestOutcome } from "./update-rest.js";
+import { listedAgents } from "./update-stay.js";
 import { selectUpdateManagers } from "./update-target.js";
 
 const wakes = (asleep: readonly string[]): string => `\`cotal up\` wakes ${asleep.length > 1 ? "them in their conversations" : "it in its conversation"}`;
@@ -16,12 +17,23 @@ const wakes = (asleep: readonly string[]): string => `\`cotal up\` wakes ${aslee
 /** `hidden`: the agent host shows this sign-in only its own agents, so another person's agent could run unnamed. */
 type Rest = RestOutcome | { readonly kind: "hidden" };
 
-/** Whether this stop can see every agent. In a space with sign-in the host shows a person without `admin` only their own, and
- *  then leaves its limits out of its status. */
-export async function agentsHidden(ask: RestDeps["ask"]): Promise<Rest | undefined> {
-  const reply = await ask("managerStatus", undefined, 30_000);
-  if (!reply.ok) return { kind: "unread" };
-  return (reply.data as { slotLimit?: unknown } | undefined)?.slotLimit === undefined ? { kind: "hidden" } : undefined;
+/** Whether this stop can see every agent. In a space with sign-in the host lists a person without `admin` only their own, and
+ *  then leaves its limits out of its status. A host for a remote space never leaves them out, but it counts every agent, so
+ *  the count has to match the list. */
+async function agentsHidden(ask: RestDeps["ask"]): Promise<Rest | undefined> {
+  const listed = await ask("ps", undefined, 30_000), status = await ask("managerStatus", undefined, 30_000);
+  const seen = listed.ok ? listedAgents(listed.data) : undefined;
+  if (!seen || !status.ok) return { kind: "unread" };
+  const { slotLimit, agentCount } = (status.data ?? {}) as { slotLimit?: unknown; agentCount?: unknown };
+  return slotLimit !== undefined && agentCount === seen.running.length + seen.ended.length ? undefined : { kind: "hidden" };
+}
+
+/** Put every running agent to sleep. A person's sign-in has to show them all, before the first sleep and after the last: a
+ *  right that ended during the wait also hid the agents that started since. */
+export async function restAllSeen(host: RestHost, deps: RestDeps, personal: boolean): Promise<Rest> {
+  const hidden = async (): Promise<Rest | undefined> => personal ? await agentsHidden(deps.ask) : undefined;
+  const rest = await hidden() ?? await restAgents(host, deps);
+  return notAllAsleep(host, rest, []) ? rest : await hidden() ?? rest;
 }
 
 /** Why the stack is not stopped, or undefined when every agent sleeps. Those that sleep by now stay asleep and in the record. */
@@ -67,13 +79,8 @@ export async function stopWithAgentsAsleep({ root, space }: { readonly root: str
   const sleepers = (): string[] => readRestRecord(host)?.agents.map(({ name }) => name) ?? [];
   if (manager) {
     const signedIn = await signIn(manager), { ask, end } = askerOver(manager, signedIn), wait = waitForAgents();
-    const hidden = async (): Promise<Rest | undefined> => signedIn.auth.bearer ? await agentsHidden(ask) : undefined;
-    const sleep = async (): Promise<Rest> => {
-      const rest = await hidden() ?? await restAgents(host, { ask, watched: wait.watched, pause: wait.pause, out, self: process.env.COTAL_LIFECYCLE_UID, reopens: reopensAfterSleep });
-      // A right that ended during the wait also hid the agents that started since.
-      return notAllAsleep(host, rest, []) ? rest : await hidden() ?? rest;
-    };
-    const rest = await sleep().finally(() => { wait.close(); end(); });
+    const asking: RestDeps = { ask, watched: wait.watched, pause: wait.pause, out, self: process.env.COTAL_LIFECYCLE_UID, reopens: reopensAfterSleep };
+    const rest = await restAllSeen(host, asking, Boolean(signedIn.auth.bearer)).finally(() => { wait.close(); end(); });
     const refused = notAllAsleep(host, rest, sleepers());
     if (refused) {
       // A person who waited has read what holds the stop.
